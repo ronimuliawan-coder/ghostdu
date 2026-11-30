@@ -804,6 +804,7 @@ fn test_export_envelope_carries_version() {
     let back: ghostdu::fs::ExportEnvelope = serde_json::from_str(&json).unwrap();
     assert_eq!(back.format_version, ghostdu::fs::EXPORT_FORMAT_VERSION);
     assert_eq!(back.root.children.len(), 1);
+    assert!(back.root.is_complete, "a full scan round-trips as complete");
     back.check_format_version().unwrap();
 }
 
@@ -946,6 +947,34 @@ fn test_summary_columns_align_for_unicode_names() {
             assert_eq!(row[..category_start].width(), 79, "{row}");
         }
     }
+}
+
+#[test]
+fn test_summary_flags_truncated_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("payload.bin"), vec![0u8; 8192]).unwrap();
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ghostdu"))
+        .arg("--summary")
+        .arg("--depth")
+        .arg("1")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("PARTIAL SCAN"), "{stdout}");
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ghostdu"))
+        .arg("--summary")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!stdout.contains("PARTIAL SCAN"), "{stdout}");
 }
 
 #[test]

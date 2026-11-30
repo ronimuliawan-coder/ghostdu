@@ -611,7 +611,11 @@ impl App {
                 target.items_count,
                 Some(target.disk_usage),
                 self.cow && !self.imported,
-            );
+            )
+            .map(|mut info| {
+                info.is_complete = target.is_complete;
+                info
+            });
             self.previous_view = self.active_view;
             self.active_view = ActiveView::ItemInfoModal;
         }
@@ -1943,6 +1947,11 @@ impl App {
             entry.disk_usage = total_disk;
             entry.reclaimable = total_reclaimable;
             entry.items_count = total_items + 1;
+            // Recompute rather than merge: replacing a failed child with a
+            // complete rescan must clear the ancestor's partial marker. A
+            // directory-level read error still keeps it incomplete.
+            entry.is_complete =
+                !entry.has_err && entry.children.iter().all(|child| child.is_complete);
             // Same newest-content rule as the full scan, reseeded from the
             // directory's own mtime: incremental updates must refresh
             // ancestor staleness in both directions, or a replaced-older
@@ -2082,7 +2091,11 @@ impl App {
                     target.items_count,
                     Some(target.disk_usage),
                     self.cow && !self.imported,
-                );
+                )
+                .map(|mut info| {
+                    info.is_complete = target.is_complete;
+                    info
+                });
             }
         }
         let total = self.visible_children().len();
@@ -3351,6 +3364,40 @@ mod refresh_lookup_tests {
         app.cursor_index = 9999;
         app.refresh_all();
         assert!(app.cursor_index < 9999);
+    }
+
+    #[test]
+    fn completeness_propagates_through_updates_and_item_info() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("f.txt"), "x").unwrap();
+        let mut app = App::new(scanned(dir.path()));
+
+        let mut partial = scanned(&sub);
+        partial.is_complete = false;
+        app.replace_subtree(&sub, partial);
+        assert!(!app.find_entry(&sub).unwrap().is_complete);
+        assert!(
+            !app.root_entry.is_complete,
+            "partial child marks the ancestor"
+        );
+
+        app.cursor_index = app
+            .visible_children()
+            .iter()
+            .position(|e| e.name == "sub")
+            .unwrap();
+        app.open_item_info();
+        assert!(!app.item_info.as_ref().unwrap().is_complete);
+        app.cancel_modal();
+
+        app.replace_subtree(&sub, scanned(&sub));
+        assert!(app.find_entry(&sub).unwrap().is_complete);
+        assert!(
+            app.root_entry.is_complete,
+            "repair clears the ancestor marker"
+        );
     }
 
     #[test]

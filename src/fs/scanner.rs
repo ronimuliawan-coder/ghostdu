@@ -123,6 +123,9 @@ pub fn scan_directory_with_options(
             &bytes_counter,
             &last_progress,
         );
+    } else {
+        // The root's own totals cover none of its children.
+        root_entry.is_complete = false;
     }
     // Sort root children descending by disk usage
     sort_children(&mut root_entry.children);
@@ -169,6 +172,7 @@ fn scan_dir_recursive(
         Ok(e) => e,
         Err(_) => {
             parent_entry.has_err = true;
+            parent_entry.is_complete = false;
             return;
         }
     };
@@ -222,6 +226,7 @@ fn scan_dir_recursive(
                     safety,
                 );
                 err_entry.has_err = true;
+                err_entry.is_complete = false;
                 sub_entries.push(err_entry);
                 continue;
             }
@@ -276,10 +281,10 @@ fn scan_dir_recursive(
             // Depth cap keeps large trees explorable; totals cover scanned entries only.
             // max_depth counts listed levels below the root (1 = top level only).
             let within_depth = options.max_depth.is_none_or(|max| depth + 1 < max);
-            if (options.cross_mounts || !is_cross_mount)
+            let descended = (options.cross_mounts || !is_cross_mount)
                 && within_depth
-                && seen_inodes.insert((dev, ino))
-            {
+                && seen_inodes.insert((dev, ino));
+            if descended {
                 scan_dir_recursive(
                     &path,
                     &mut dir_node,
@@ -294,6 +299,10 @@ fn scan_dir_recursive(
                     bytes_counter,
                     last_progress,
                 );
+            } else {
+                // A mount boundary, depth cap, cycle or bind alias stopped
+                // descent: this node's totals exclude everything below it.
+                dir_node.is_complete = false;
             }
 
             // Sort child entries descending by disk usage
@@ -314,6 +323,7 @@ fn scan_dir_recursive(
     let mut total_items = 0usize;
     let mut total_safe_reclaimable = 0u64;
     let mut total_safe_items = 0usize;
+    let mut all_complete = parent_entry.is_complete;
 
     for child in &sub_entries {
         total_size = total_size.saturating_add(child.size);
@@ -323,6 +333,7 @@ fn scan_dir_recursive(
         total_safe_reclaimable =
             total_safe_reclaimable.saturating_add(child.safe_reclaimable_bytes());
         total_safe_items = total_safe_items.saturating_add(child.safe_items_count());
+        all_complete &= child.is_complete;
     }
 
     parent_entry.size = total_size;
@@ -335,6 +346,7 @@ fn scan_dir_recursive(
     // Reseed from the directory's own mtime (not the stored aggregate) so a
     // full rescan recomputes the same value from scratch.
     parent_entry.mtime_secs = parent_entry.own_mtime_secs.max(newest_child);
+    parent_entry.is_complete = all_complete;
     if parent_entry.delete_safety == DeleteSafety::Safe {
         parent_entry.safe_reclaimable = total_reclaimable;
         parent_entry.safe_items = 1;
@@ -463,6 +475,9 @@ pub(crate) fn rescan_entry(
             &Arc::new(Mutex::new(Instant::now())),
         );
         sort_children(&mut entry.children);
+    } else {
+        // The rescan stopped at the same boundary a full scan would hit.
+        entry.is_complete = false;
     }
     Ok(entry)
 }
@@ -922,6 +937,71 @@ mod coverage_tests {
         let root = scan_directory(dir.path(), None, stop()).unwrap();
         let locked = root.children.iter().find(|e| e.name == "locked").unwrap();
         assert!(locked.has_err);
+        assert!(!locked.is_complete, "an unreadable subtree is truncated");
+        assert!(!root.is_complete, "truncation propagates to the root");
+    }
+
+    #[test]
+    fn truncated_scans_mark_totals_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("outer").join("inner");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("payload.bin"), vec![7u8; 16384]).unwrap();
+
+        let full = scan_directory(dir.path(), None, stop()).unwrap();
+        assert!(full.is_complete);
+        let outer = full.children.iter().find(|e| e.name == "outer").unwrap();
+        assert!(outer.is_complete);
+
+        let one = scan_directory_with_options(
+            dir.path(),
+            None,
+            stop(),
+            ScannerOptions {
+                max_depth: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!one.is_complete);
+        let outer = one.children.iter().find(|e| e.name == "outer").unwrap();
+        assert!(!outer.is_complete);
+        assert!(outer.children.is_empty());
+
+        let zero = scan_directory_with_options(
+            dir.path(),
+            None,
+            stop(),
+            ScannerOptions {
+                max_depth: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!zero.is_complete);
+        assert!(zero.children.is_empty());
+    }
+
+    #[test]
+    fn rescan_stopped_by_depth_budget_is_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("f.txt"), "x").unwrap();
+        let dev = fs::symlink_metadata(&sub).unwrap().dev();
+        let entry = rescan_entry(
+            &sub,
+            dev,
+            &mut HashSet::new(),
+            &ScannerOptions {
+                max_depth: Some(0),
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+        assert!(!entry.is_complete);
+        assert!(entry.children.is_empty());
     }
 
     #[test]
