@@ -90,6 +90,10 @@ fn bind_mount_boundaries_and_ancestor_cycles() {
         )
         .unwrap();
         assert_eq!(tree.size, if cross_mounts { 21 } else { 7 });
+        assert!(
+            !tree.is_complete,
+            "skipped or aliased mounts leave the root partial"
+        );
         for mount in [&bind, &other_device] {
             let entry = tree
                 .children
@@ -97,6 +101,10 @@ fn bind_mount_boundaries_and_ancestor_cycles() {
                 .find(|entry| &entry.path == mount)
                 .unwrap();
             assert_eq!(entry.children.len(), usize::from(cross_mounts));
+            assert_eq!(
+                entry.is_complete, cross_mounts,
+                "a mount boundary is truncation unless cross_mounts scans it"
+            );
         }
         let cycle = tree
             .children
@@ -104,6 +112,7 @@ fn bind_mount_boundaries_and_ancestor_cycles() {
             .find(|entry| entry.path == ancestor)
             .unwrap();
         assert!(cycle.children.is_empty());
+        assert!(!cycle.is_complete, "an inode alias is not descended");
     }
     // Failure reconciliation must keep the original scan's mount exclusions.
     for target in [&bind, &ancestor, &other_device] {

@@ -146,6 +146,9 @@ pub struct DetailedItemInfo {
     pub is_zero_block: bool,
     pub apparent_size: u64,
     pub items_count: usize,
+    /// False when the scanned subtree total is a lower bound: the node sits
+    /// at a depth cap, mount boundary, inode alias, or read error.
+    pub is_complete: bool,
     pub blocks_512: u64,
     pub dev: u64,
     pub ino: u64,
@@ -185,6 +188,8 @@ fn is_zero_block_file(is_dir: bool, blocks: u64, apparent_size: u64) -> bool {
 /// `subtree_disk_usage` is the scanned total for a directory, or `None` when
 /// the caller has no tree entry (the entry was rescanned away). Passing it
 /// keeps the panel honest for directories without changing file semantics.
+/// Completeness cannot be derived from the live path; it starts true, and
+/// callers that pass a scanned total copy the tree entry's `is_complete`.
 pub fn get_detailed_item_info(
     path: &Path,
     items_count: usize,
@@ -259,6 +264,7 @@ pub fn get_detailed_item_info(
         is_zero_block,
         apparent_size,
         items_count,
+        is_complete: true,
         blocks_512: meta.blocks(),
         dev,
         ino,

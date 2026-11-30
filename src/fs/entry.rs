@@ -183,6 +183,21 @@ pub struct FileEntry {
     pub ghost_kind: GhostKind,
     pub delete_safety: DeleteSafety,
     pub has_err: bool, // e.g. permission denied
+    /// True when every visible entry beneath this node was scanned and counted.
+    /// Depth caps, mount boundaries, inode aliases and read errors leave the
+    /// totals a lower bound; `--exclude` and virtual filesystems are omitted
+    /// from the tree by design and do not count as truncation. Defaults to
+    /// false so a snapshot without the field never claims a complete total;
+    /// format-1 snapshots are rejected before import.
+    #[serde(default)]
+    pub is_complete: bool,
+    /// True when this node's own listing was cut short (read_dir/getdents
+    /// failure), as opposed to an incomplete child. Incremental recalc uses
+    /// it to keep the node partial after its children are repaired. Not
+    /// serialized: `is_complete` is the exported aggregate and imported
+    /// snapshots are browse-only.
+    #[serde(skip)]
+    pub own_incomplete: bool,
     /// Last modification time as unix seconds; 0 means unknown. Drives the
     /// age heatmap, age sorting, and the stale-only filter. Defaults to 0 so
     /// pre-mtime version-1 snapshots still deserialize (their trees simply
@@ -269,6 +284,8 @@ impl FileEntry {
             ghost_kind,
             delete_safety,
             has_err: false,
+            is_complete: true,
+            own_incomplete: false,
             mtime_secs: 0,
             own_mtime_secs: 0,
             children: Vec::new(),
@@ -299,6 +316,8 @@ impl FileEntry {
             ghost_kind,
             delete_safety,
             has_err: false,
+            is_complete: true,
+            own_incomplete: false,
             mtime_secs: 0,
             own_mtime_secs: 0,
             children: Vec::new(),
@@ -332,9 +351,9 @@ impl FileEntry {
     }
 }
 
-/// Versioned `--export` envelope (Phase 0). Bump on breaking tree-shape changes;
-/// planned `--import`/`diff` consumers will reject unknown versions.
-pub const EXPORT_FORMAT_VERSION: u32 = 1;
+/// Versioned `--export` envelope. Bump on breaking tree-shape changes;
+/// `--import`/`diff` reject unknown versions. Version 2 adds `is_complete`.
+pub const EXPORT_FORMAT_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportEnvelope {
@@ -489,6 +508,67 @@ mod coverage_tests {
         v.as_object_mut().unwrap().remove("mtime_secs");
         let back: FileEntry = serde_json::from_value(v).unwrap();
         assert_eq!(back.mtime_secs, 0);
+    }
+
+    #[test]
+    fn snapshot_without_completeness_parses_as_incomplete() {
+        let entry = FileEntry::new_file(
+            "f".to_string(),
+            PathBuf::from("/f"),
+            10,
+            10,
+            false,
+            1,
+            100,
+            GhostKind::None,
+            DeleteSafety::UserData,
+        );
+        let mut v = serde_json::to_value(&entry).unwrap();
+        v.as_object_mut().unwrap().remove("is_complete");
+        let back: FileEntry = serde_json::from_value(v).unwrap();
+        assert!(!back.is_complete);
+    }
+
+    #[test]
+    fn version_one_envelope_reports_the_version_error() {
+        let entry = FileEntry::new_file(
+            "f".to_string(),
+            PathBuf::from("/f"),
+            10,
+            10,
+            false,
+            1,
+            100,
+            GhostKind::None,
+            DeleteSafety::UserData,
+        );
+        let mut v = serde_json::to_value(ExportEnvelope::wrap(entry)).unwrap();
+        v["format_version"] = serde_json::json!(1);
+        fn strip_completeness(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    map.remove("is_complete");
+                    for child in map.values_mut() {
+                        strip_completeness(child);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for child in items {
+                        strip_completeness(child);
+                    }
+                }
+                _ => {}
+            }
+        }
+        strip_completeness(&mut v);
+        // Missing fields deserialize conservatively, so the version guard is
+        // what rejects the old snapshot, with its precise message.
+        let envelope: ExportEnvelope = serde_json::from_value(v).unwrap();
+        assert!(!envelope.root.is_complete);
+        let error = envelope.check_format_version().unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Unsupported export format version 1"));
     }
 
     #[test]

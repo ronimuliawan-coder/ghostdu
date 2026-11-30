@@ -2597,6 +2597,16 @@ fn render_item_info_modal(f: &mut Frame, app: &App, screen: Rect) {
             },
             Style::default().fg(Color::DarkGray),
         ),
+        // A truncated scan counted only the visible entries, so the total is
+        // a lower bound and must not read as a complete figure.
+        Span::styled(
+            if info.is_complete {
+                ""
+            } else {
+                "  ⚠ partial scan"
+            },
+            Style::default().fg(Color::LightYellow),
+        ),
     ]));
 
     lines.push(Line::from(vec![
@@ -3750,6 +3760,26 @@ mod render_sweep_tests {
         app.active_view = ActiveView::ItemInfoModal;
         let _ = render(&app, 100, 30);
         app.cancel_modal();
+    }
+
+    #[test]
+    fn item_info_marks_partial_totals() {
+        let mut fx = fixture();
+        let index = fx
+            .app
+            .visible_children()
+            .iter()
+            .position(|e| e.name == "sub")
+            .expect("sub visible");
+        fx.app.cursor_index = index;
+        fx.app.open_item_info();
+        assert!(fx.app.item_info.as_ref().unwrap().is_complete);
+        let complete = render(&fx.app, 100, 30);
+        assert!(!complete.contains("partial scan"), "{complete}");
+
+        fx.app.item_info.as_mut().unwrap().is_complete = false;
+        let partial = render(&fx.app, 100, 30);
+        assert!(partial.contains("⚠ partial scan"), "{partial}");
     }
 
     #[test]

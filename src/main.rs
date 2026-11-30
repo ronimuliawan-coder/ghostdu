@@ -809,6 +809,9 @@ fn print_headless_report(root_entry: &fs::FileEntry, live: bool) {
     let items = format_count(root_entry.items_count);
     println!("  📊 TOTAL DISK USAGE: {disk} (Apparent: {apparent})");
     println!("  📦 TOTAL ITEMS: {items}");
+    if !root_entry.is_complete {
+        println!("  ⚠ PARTIAL SCAN: totals cover scanned entries only");
+    }
     println!("{SECTION_RULE}");
     println!(
         "{:<4} {:<40} {:<12} {:<18} {:<12}",
@@ -1040,6 +1043,17 @@ mod cli_tests {
         let path = dir.path().to_string_lossy().into_owned();
         let cli = parse(&["ghostdu", "--summary", &path]);
         run(cli).expect("headless summary with many children");
+    }
+
+    #[test]
+    fn headless_summary_marks_partial_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/f.txt"), "x").unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        // A zero depth budget lists the root alone, so its total is partial.
+        run(parse(&["ghostdu", "--summary", "--depth", "0", &path]))
+            .expect("partial headless summary");
     }
 
     #[test]

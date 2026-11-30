@@ -611,7 +611,11 @@ impl App {
                 target.items_count,
                 Some(target.disk_usage),
                 self.cow && !self.imported,
-            );
+            )
+            .map(|mut info| {
+                info.is_complete = target.is_complete;
+                info
+            });
             self.previous_view = self.active_view;
             self.active_view = ActiveView::ItemInfoModal;
         }
@@ -1869,6 +1873,7 @@ impl App {
             &mut seen,
         );
         let mut reconciled = true;
+        let mut unverified_orphan = false;
         let mut updates = HashMap::new();
         for path in roots {
             // Depth relative to the scan root keeps the original budget;
@@ -1893,12 +1898,28 @@ impl App {
                 }
                 Err(_) => {
                     reconciled = false;
+                    // The rescan failed, so the cached subtree stays on
+                    // screen but its totals are no longer verified. Mark it
+                    // partial; a later successful refresh replaces it and
+                    // clears the ancestors through recalc.
+                    match self.find_entry(&path) {
+                        Some(cached) => {
+                            let mut stale = cached.clone();
+                            stale.is_complete = false;
+                            updates.insert(path, Some(stale));
+                        }
+                        None => unverified_orphan = true,
+                    }
                 }
             }
         }
         self.apply_tree_updates(updates);
         if !reconciled {
             self.root_entry.has_err = true;
+        }
+        if unverified_orphan {
+            // No cached entry could carry the marker, so downgrade the root.
+            self.root_entry.is_complete = false;
         }
         self.navigate_to_path(current_path);
         self.discard_changed_selections();
@@ -1943,6 +1964,11 @@ impl App {
             entry.disk_usage = total_disk;
             entry.reclaimable = total_reclaimable;
             entry.items_count = total_items + 1;
+            // Recompute rather than merge: replacing a failed child with a
+            // complete rescan must clear the ancestor's partial marker. A
+            // directory whose own listing failed stays partial regardless.
+            entry.is_complete =
+                !entry.own_incomplete && entry.children.iter().all(|child| child.is_complete);
             // Same newest-content rule as the full scan, reseeded from the
             // directory's own mtime: incremental updates must refresh
             // ancestor staleness in both directions, or a replaced-older
@@ -2082,7 +2108,11 @@ impl App {
                     target.items_count,
                     Some(target.disk_usage),
                     self.cow && !self.imported,
-                );
+                )
+                .map(|mut info| {
+                    info.is_complete = target.is_complete;
+                    info
+                });
             }
         }
         let total = self.visible_children().len();
@@ -2873,11 +2903,46 @@ mod reconciliation_tests {
         std::os::unix::fs::symlink("parent", &parent).unwrap();
         assert!(!app.reconcile_after_delete_failure(fixture.path(), &[(target, "failed".into())]));
         assert!(app.root_entry.has_err);
+        assert!(
+            !app.root_entry.is_complete,
+            "an unverified rescan cannot keep exact totals"
+        );
         assert_eq!(app.root_entry.children[0].children.len(), 1);
         assert_eq!(
             fs::read_to_string(fixture.path().join("original/target")).unwrap(),
             "keep"
         );
+
+        // Once the target is readable again, refreshing it clears the
+        // partial marker even though the root's error hint stays.
+        fs::remove_file(&parent).unwrap();
+        fs::rename(fixture.path().join("original"), &parent).unwrap();
+        assert!(app.refresh_path(&parent));
+        assert!(app.root_entry.is_complete);
+    }
+
+    #[test]
+    fn failed_rescan_outside_the_tree_marks_the_root_partial() {
+        let fixture = tempfile::tempdir().unwrap();
+        fs::write(fixture.path().join("keep.txt"), "x").unwrap();
+        let root = crate::fs::scanner::scan_directory(
+            fixture.path(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let mut app = App::new(root);
+        let loop_path = fixture.path().join("bogus");
+        std::os::unix::fs::symlink("bogus", &loop_path).unwrap();
+        // The path is absent from the tree, so no cached entry can carry the
+        // partial marker; the root must absorb it.
+        assert!(!app.reconcile_after_delete_failure(
+            fixture.path(),
+            &[(loop_path.join("inside"), "failed".into())]
+        ));
+        assert!(app.root_entry.has_err);
+        assert!(!app.root_entry.is_complete);
+        fs::remove_file(&loop_path).unwrap();
     }
 }
 
@@ -3351,6 +3416,59 @@ mod refresh_lookup_tests {
         app.cursor_index = 9999;
         app.refresh_all();
         assert!(app.cursor_index < 9999);
+    }
+
+    #[test]
+    fn completeness_propagates_through_updates_and_item_info() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("f.txt"), "x").unwrap();
+        let mut app = App::new(scanned(dir.path()));
+
+        let mut partial = scanned(&sub);
+        partial.is_complete = false;
+        app.replace_subtree(&sub, partial);
+        assert!(!app.find_entry(&sub).unwrap().is_complete);
+        assert!(
+            !app.root_entry.is_complete,
+            "partial child marks the ancestor"
+        );
+
+        app.cursor_index = app
+            .visible_children()
+            .iter()
+            .position(|e| e.name == "sub")
+            .unwrap();
+        app.open_item_info();
+        assert!(!app.item_info.as_ref().unwrap().is_complete);
+        app.cancel_modal();
+
+        app.replace_subtree(&sub, scanned(&sub));
+        assert!(app.find_entry(&sub).unwrap().is_complete);
+        assert!(
+            app.root_entry.is_complete,
+            "repair clears the ancestor marker"
+        );
+    }
+
+    #[test]
+    fn recalc_keeps_own_listing_failures_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        let child = sub.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join("f.txt"), "x").unwrap();
+        let mut app = App::new(scanned(dir.path()));
+
+        let mut partial = scanned(&sub);
+        partial.own_incomplete = true;
+        partial.is_complete = false;
+        app.replace_subtree(&sub, partial);
+        // A complete refresh below the truncated listing must not launder it.
+        app.replace_subtree(&child, scanned(&child));
+        assert!(!app.find_entry(&sub).unwrap().is_complete);
+        assert!(!app.root_entry.is_complete);
     }
 
     #[test]
