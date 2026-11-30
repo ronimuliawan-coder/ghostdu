@@ -25,6 +25,11 @@ exercise the release workflow's `verify` job and `download-artifact@v8` through 
 
 ### Fixed
 
+- Directory totals from a truncated scan no longer look complete. A scan stopped by `--depth`, a
+  mount boundary, a bind-mount alias, or an unreadable subtree now marks every affected directory
+  and its ancestors as partial; the item panel and `--summary` say so. Exported snapshots carry the
+  flag under format version 2, so **format-1 exports must be re-exported**: importing one fails
+  with the existing clear version error instead of presenting partial totals as complete. (#31)
 - Deleting a deeply nested directory no longer aborts the process. The destructive walk was
   recursive, holding a stack frame per level, and a deep enough tree overflowed the stack — with
   `panic = "abort"` in release that is a fatal signal mid-deletion, so no result was returned and
