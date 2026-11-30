@@ -173,6 +173,7 @@ fn scan_dir_recursive(
         Err(_) => {
             parent_entry.has_err = true;
             parent_entry.is_complete = false;
+            parent_entry.own_incomplete = true;
             return;
         }
     };
@@ -193,6 +194,8 @@ fn scan_dir_recursive(
             #[cfg(not(tarpaulin_include))]
             Err(_) => {
                 parent_entry.has_err = true;
+                parent_entry.is_complete = false;
+                parent_entry.own_incomplete = true;
                 continue;
             }
         };
@@ -938,7 +941,15 @@ mod coverage_tests {
         let locked = root.children.iter().find(|e| e.name == "locked").unwrap();
         assert!(locked.has_err);
         assert!(!locked.is_complete, "an unreadable subtree is truncated");
+        assert!(
+            locked.own_incomplete,
+            "the failure is the directory's own listing"
+        );
         assert!(!root.is_complete, "truncation propagates to the root");
+        assert!(
+            !root.own_incomplete,
+            "the root listed fine; only its child is truncated"
+        );
     }
 
     #[test]
@@ -966,6 +977,10 @@ mod coverage_tests {
         assert!(!one.is_complete);
         let outer = one.children.iter().find(|e| e.name == "outer").unwrap();
         assert!(!outer.is_complete);
+        assert!(
+            !outer.own_incomplete,
+            "a depth cap is not the node's own listing failure"
+        );
         assert!(outer.children.is_empty());
 
         let zero = scan_directory_with_options(

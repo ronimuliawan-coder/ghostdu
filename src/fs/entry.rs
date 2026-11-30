@@ -191,6 +191,13 @@ pub struct FileEntry {
     /// format-1 snapshots are rejected before import.
     #[serde(default)]
     pub is_complete: bool,
+    /// True when this node's own listing was cut short (read_dir/getdents
+    /// failure), as opposed to an incomplete child. Incremental recalc uses
+    /// it to keep the node partial after its children are repaired. Not
+    /// serialized: `is_complete` is the exported aggregate and imported
+    /// snapshots are browse-only.
+    #[serde(skip)]
+    pub own_incomplete: bool,
     /// Last modification time as unix seconds; 0 means unknown. Drives the
     /// age heatmap, age sorting, and the stale-only filter. Defaults to 0 so
     /// pre-mtime version-1 snapshots still deserialize (their trees simply
@@ -278,6 +285,7 @@ impl FileEntry {
             delete_safety,
             has_err: false,
             is_complete: true,
+            own_incomplete: false,
             mtime_secs: 0,
             own_mtime_secs: 0,
             children: Vec::new(),
@@ -309,6 +317,7 @@ impl FileEntry {
             delete_safety,
             has_err: false,
             is_complete: true,
+            own_incomplete: false,
             mtime_secs: 0,
             own_mtime_secs: 0,
             children: Vec::new(),
