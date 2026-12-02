@@ -1,7 +1,7 @@
-use std::ffi::CString;
+use std::ffi::{CString, OsString};
 use std::fs;
 use std::mem::MaybeUninit;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -65,62 +65,63 @@ fn usage_percent(used_bytes: u64, total_bytes: u64) -> f64 {
     }
 }
 
-/// Unescapes octal sequences (e.g. \040 -> ' ', \011 -> '\t', \012 -> '\n', \134 -> '\')
-/// used by Linux /proc/mounts and mntent for paths containing whitespace or special characters.
-pub fn unescape_mount_path(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            let mut octal = String::new();
-            for _ in 0..3 {
-                if let Some(&digit) = chars.peek() {
-                    if ('0'..='7').contains(&digit) {
-                        octal.push(chars.next().unwrap());
-                    } else {
-                        break;
-                    }
-                }
+/// Decodes octal escapes (e.g. `\040` -> `' '`, `\303\251` -> UTF-8 `"é"`)
+/// into raw path bytes so multi-byte sequences and non-UTF-8 mount paths are
+/// preserved without Latin-1 mojibake.
+fn decode_mount_bytes(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'\\'
+            && i + 3 < raw.len()
+            && raw[i + 1..i + 4].iter().all(|b| matches!(b, b'0'..=b'7'))
+        {
+            let val = (raw[i + 1] - b'0') as u16 * 64
+                + (raw[i + 2] - b'0') as u16 * 8
+                + (raw[i + 3] - b'0') as u16;
+            if let Ok(byte) = u8::try_from(val) {
+                out.push(byte);
+                i += 4;
+                continue;
             }
-            if octal.len() == 3 {
-                if let Ok(val) = u8::from_str_radix(&octal, 8) {
-                    out.push(val as char);
-                    continue;
-                }
-            }
-            out.push('\\');
-            out.push_str(&octal);
-        } else {
-            out.push(c);
         }
+        out.push(raw[i]);
+        i += 1;
     }
     out
 }
 
+/// Unescapes octal sequences (e.g. `\040` -> `' '`, `\011` -> `'\t'`, `\012` -> `'\n'`, `\134` -> `'\\'`)
+/// used by Linux `/proc/mounts` and `mntent` for paths containing whitespace or special characters.
+pub fn unescape_mount_path(s: &str) -> String {
+    String::from_utf8_lossy(&decode_mount_bytes(s.as_bytes())).into_owned()
+}
+
 fn resolve_mount_point(target_path: &Path) -> (String, PathBuf, String) {
+    let content = fs::read("/proc/mounts").unwrap_or_default();
+    resolve_mount_point_from(target_path, &content)
+}
+
+fn resolve_mount_point_from(target_path: &Path, mounts: &[u8]) -> (String, PathBuf, String) {
     let mut best_device = "unknown".to_string();
     let mut best_mount = PathBuf::from("/");
     let mut best_fstype = "unknown".to_string();
     let mut best_len = 0usize;
 
-    if let Ok(content) = fs::read_to_string("/proc/mounts") {
-        for line in content.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 3 {
-                let dev = parts[0];
-                let raw_mount = parts[1];
-                let unescaped = unescape_mount_path(raw_mount);
-                let mount = Path::new(&unescaped);
-                let fstype = parts[2];
-
-                if target_path.starts_with(mount) {
-                    let mount_len = mount.as_os_str().len();
-                    if mount_len >= best_len {
-                        best_len = mount_len;
-                        best_device = dev.to_string();
-                        best_mount = mount.to_path_buf();
-                        best_fstype = fstype.to_string();
-                    }
+    for line in mounts.split(|&b| b == b'\n') {
+        let parts: Vec<&[u8]> = line
+            .split(|&b| b == b' ' || b == b'\t')
+            .filter(|part| !part.is_empty())
+            .collect();
+        if parts.len() >= 3 {
+            let mount = PathBuf::from(OsString::from_vec(decode_mount_bytes(parts[1])));
+            if target_path.starts_with(&mount) {
+                let mount_len = mount.as_os_str().len();
+                if mount_len >= best_len {
+                    best_len = mount_len;
+                    best_device = String::from_utf8_lossy(parts[0]).into_owned();
+                    best_mount = mount;
+                    best_fstype = String::from_utf8_lossy(parts[2]).into_owned();
                 }
             }
         }
@@ -399,11 +400,47 @@ mod coverage_tests {
     #[test]
     fn unescape_handles_octal_and_literals() {
         assert_eq!(unescape_mount_path("/mnt/my\\040disk"), "/mnt/my disk");
+        assert_eq!(unescape_mount_path("/mnt/caf\\303\\251"), "/mnt/café");
         assert_eq!(unescape_mount_path("/plain/path"), "/plain/path");
         assert_eq!(unescape_mount_path("/x\\999y"), "/x\\999y");
+        assert_eq!(unescape_mount_path("/x\\777y"), "/x\\777y");
         assert_eq!(unescape_mount_path("/x\\4y"), "/x\\4y");
         assert_eq!(unescape_mount_path("/trailing\\"), "/trailing\\");
         assert_eq!(unescape_mount_path(""), "");
+    }
+
+    #[test]
+    fn resolve_mount_point_preserves_non_utf8_mounts_and_utf8_escapes() {
+        let mounts = b"/dev/sda1 / ext4 rw 0 0\n\
+                       /dev/sdb1 /mnt/bad\\040\xff btrfs rw 0 0\n\
+                       /dev/sdc1 /mnt/caf\\303\\251 ext4 rw 0 0\n";
+        let utf8_target = Path::new("/mnt/café/sub");
+        assert_eq!(
+            resolve_mount_point_from(utf8_target, mounts),
+            (
+                "/dev/sdc1".to_string(),
+                PathBuf::from("/mnt/café"),
+                "ext4".to_string()
+            )
+        );
+        let raw_target = PathBuf::from(OsString::from_vec(b"/mnt/bad \xff/file".to_vec()));
+        assert_eq!(
+            resolve_mount_point_from(&raw_target, mounts),
+            (
+                "/dev/sdb1".to_string(),
+                PathBuf::from(OsString::from_vec(b"/mnt/bad \xff".to_vec())),
+                "btrfs".to_string()
+            )
+        );
+        // Unrelated non-UTF-8 line never breaks matching `/` on UTF-8 paths.
+        assert_eq!(
+            resolve_mount_point_from(Path::new("/etc"), mounts),
+            (
+                "/dev/sda1".to_string(),
+                PathBuf::from("/"),
+                "ext4".to_string()
+            )
+        );
     }
 
     #[test]

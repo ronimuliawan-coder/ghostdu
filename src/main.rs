@@ -84,11 +84,11 @@ struct Cli {
     sort: Option<SortArg>,
 
     /// Write the scan tree as JSON to FILE and exit
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", conflicts_with = "import")]
     export: Option<PathBuf>,
 
     /// Load a snapshot FILE and browse it read-only instead of scanning
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", conflicts_with = "export")]
     import: Option<PathBuf>,
 
     /// Snapshot subcommand (compare two exports)
@@ -171,6 +171,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         excludes: cli.exclude.clone(),
         max_depth: cli.depth,
     };
+
+    if cli.command.is_some() && (cli.export.is_some() || cli.import.is_some()) {
+        return Err("Cannot combine diff with --export or --import".into());
+    }
 
     if let Some(Commands::Diff { before, after }) = &cli.command {
         return run_diff(before, after);
@@ -529,11 +533,30 @@ where
     }
 }
 
+/// Hard cap on imported snapshot files (128 MiB) so giant or special files
+/// cannot allocate unbounded memory before JSON validation runs.
+const MAX_SNAPSHOT_BYTES: u64 = 128 * 1024 * 1024;
+
 /// Reads a snapshot file into a verified tree root. Every line runs on the
 /// happy path; failures propagate with context.
 fn load_snapshot(path: &std::path::Path) -> Result<fs::FileEntry, Box<dyn std::error::Error>> {
-    let text = std::fs::read_to_string(path)?;
-    let envelope: fs::ExportEnvelope = serde_json::from_str(&text)?;
+    load_snapshot_with_limit(path, MAX_SNAPSHOT_BYTES)
+}
+
+fn load_snapshot_with_limit(
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> Result<fs::FileEntry, Box<dyn std::error::Error>> {
+    use std::io::{BufReader, Read};
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    BufReader::new(file)
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!("Snapshot exceeds {max_bytes} byte limit").into());
+    }
+    let envelope: fs::ExportEnvelope = serde_json::from_slice(&bytes)?;
     envelope.check_format_version()?;
     Ok(envelope.root)
 }
@@ -627,6 +650,14 @@ fn apply_cli_display(app: &mut App, cli: &Cli) {
     }
 }
 
+static STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_staging_path(export_file: &std::path::Path, stamp: u128, seq: u64) -> PathBuf {
+    let mut temp = export_file.as_os_str().to_os_string();
+    temp.push(format!(".tmp-{}-{stamp}-{seq}", std::process::id()));
+    PathBuf::from(temp)
+}
+
 fn export_scan(
     target_path: PathBuf,
     scan_options: &ScannerOptions,
@@ -645,9 +676,12 @@ fn export_scan(
     // a truncated destination, and the listing is never world-readable mid-write.
     // Exclusive creation fails closed if the staging name already exists (even as
     // a planted symlink) instead of following it and truncating its target.
-    let mut temp = export_file.clone().into_os_string();
-    temp.push(format!(".tmp-{}", std::process::id()));
-    let temp_path = PathBuf::from(temp);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = STAGING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp_path = next_staging_path(export_file, stamp, seq);
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -939,8 +973,19 @@ mod cli_tests {
         assert!(cli.print_manpage);
 
         assert!(Cli::try_parse_from(["ghostdu", "--ghost-only", "--hide-ghost"]).is_err());
+        assert!(
+            Cli::try_parse_from(["ghostdu", "--export", "a.json", "--import", "b.json"]).is_err()
+        );
         assert!(Cli::try_parse_from(["ghostdu", "--sort", "bogus"]).is_err());
         assert!(Cli::try_parse_from(["ghostdu", "--print-completions", "bogus"]).is_err());
+        assert!(run(parse(&[
+            "ghostdu", "--export", "a.json", "diff", "b.json", "c.json"
+        ]))
+        .is_err());
+        assert!(run(parse(&[
+            "ghostdu", "--import", "a.json", "diff", "b.json", "c.json"
+        ]))
+        .is_err());
     }
 
     #[test]
@@ -1005,12 +1050,23 @@ mod cli_tests {
         let snapshot = dir.path().join("snap.json");
         let snapshot_str = snapshot.to_string_lossy().into_owned();
         run(parse(&["ghostdu", "--export", &snapshot_str, &path])).unwrap();
-        // Headless in tests (piped stdout): prints the loaded tree.
-        let cli = parse(&["ghostdu", "--import", &snapshot_str]);
+        // Explicit --summary keeps the test deterministic even under an interactive PTY.
+        let cli = parse(&["ghostdu", "--summary", "--import", &snapshot_str]);
         assert!(run(cli).is_ok());
+        // Oversized snapshots fail closed before full JSON allocation.
+        assert!(load_snapshot_with_limit(&snapshot, 16).is_err());
         // Unknown versions and missing files fail closed.
         let cli = parse(&["ghostdu", "--import", "/definitely/not/here.json"]);
         assert!(run(cli).is_err());
+    }
+
+    #[test]
+    fn staging_paths_vary_across_sequential_exports() {
+        let path = PathBuf::from("/tmp/out.json");
+        let first = next_staging_path(&path, 123, 0);
+        let second = next_staging_path(&path, 123, 1);
+        assert_ne!(first, second);
+        assert!(first.to_string_lossy().contains(".tmp-"));
     }
 
     #[test]

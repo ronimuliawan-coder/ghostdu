@@ -102,7 +102,7 @@ impl GhostKind {
             GhostKind::VmOrIso => "💿 VM/ISO",
             GhostKind::BrowserCache => "🌐 BROWSER",
             GhostKind::CoreDump => "💥 CRASH",
-            GhostKind::SystemSnapshot => "🔒 SNAP",
+            GhostKind::SystemSnapshot => "🔒 SNAPSHOT",
         }
     }
 }
@@ -605,6 +605,10 @@ mod coverage_tests {
         assert!(!GhostKind::None.is_ghost());
         assert!(GhostKind::DockerOverlay.is_docker());
         assert!(!GhostKind::Trash.is_docker());
+        assert_ne!(
+            GhostKind::SnapPackage.badge(),
+            GhostKind::SystemSnapshot.badge()
+        );
     }
 
     #[test]

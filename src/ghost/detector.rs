@@ -381,7 +381,7 @@ fn is_home_cache_root(path: &Path) -> bool {
 
 /// Classifies a path and its ghost kind into a Deletion Safety Tier:
 /// - Safe: Caches, trash, crash dumps, rotated logs, build artifacts (can be recreated safely)
-/// - Recheck: Dependencies, models, ISOs, VM disks, snapshots (reproducible with cost/bandwidth)
+/// - Recheck: Dependencies, models, ISOs, VM disks, snapshots, backups/temp files (reproducible with cost/bandwidth)
 /// - UserData: Documents, source code, personal files, configuration (permanent loss)
 /// - System: Critical OS roots and directories (/usr, /etc, /boot, /bin, etc. — deletion blocked)
 pub fn classify_safety(path: &Path, ghost: GhostKind) -> DeleteSafety {
@@ -494,7 +494,7 @@ pub fn classify_safety(path: &Path, ghost: GhostKind) -> DeleteSafety {
         return DeleteSafety::System;
     }
 
-    // Ephemeral temporary files, editor backup/swap files
+    // Ephemeral temporary files and editor backup/swap files require recheck before bulk removal
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if file_name.ends_with(".tmp")
         || file_name.ends_with(".temp")
@@ -503,7 +503,7 @@ pub fn classify_safety(path: &Path, ghost: GhostKind) -> DeleteSafety {
         || file_name.ends_with("~")
         || file_name.starts_with(".#")
     {
-        return DeleteSafety::Safe;
+        return DeleteSafety::Recheck;
     }
 
     // Default to UserData
@@ -834,8 +834,21 @@ mod tests {
         );
         assert_eq!(
             classify_safety(&PathBuf::from("/tmp/scratch.tmp"), GhostKind::None),
-            DeleteSafety::Safe
+            DeleteSafety::Recheck
         );
+        for name in [
+            "/tmp/scratch.temp",
+            "/home/ron/notes.bak",
+            "/home/ron/.main.rs.swp",
+            "/home/ron/notes.txt~",
+            "/home/ron/.#draft.md",
+        ] {
+            assert_eq!(
+                classify_safety(&PathBuf::from(name), GhostKind::None),
+                DeleteSafety::Recheck,
+                "{name} must require recheck"
+            );
+        }
         assert_eq!(
             classify_safety(&PathBuf::from("/tmp/scratch.txt"), GhostKind::None),
             DeleteSafety::UserData

@@ -1086,7 +1086,11 @@ fn render_filesystem_view(f: &mut Frame, app: &App, area: Rect) {
                         .add_modifier(Modifier::BOLD),
                 ),
                 GhostKind::SystemSnapshot => Span::styled(
-                    format!("{} 🔒 SNAP", entry.delete_safety.glyph()),
+                    format!(
+                        "{} {}",
+                        entry.delete_safety.glyph(),
+                        entry.ghost_kind.badge()
+                    ),
                     Style::default().fg(Color::LightRed),
                 ),
                 GhostKind::PackageCache => Span::styled(
@@ -1239,8 +1243,8 @@ fn render_filesystem_view(f: &mut Frame, app: &App, area: Rect) {
         1 => (
             vec![
                 Constraint::Length(5),  // Marker & Sel
-                Constraint::Min(16),    // Name
-                Constraint::Length(13), // Category & Safety
+                Constraint::Min(15),    // Name
+                Constraint::Length(14), // Category & Safety
                 Constraint::Length(10), // Size
                 Constraint::Length(14), // Bar
                 Constraint::Length(7),  // Items

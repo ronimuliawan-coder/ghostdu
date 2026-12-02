@@ -2,6 +2,23 @@ use crate::ui::app::{ActiveView, App, ConfirmAction};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
 
+/// Wait briefly for a clipboard helper to exit (catching immediate
+/// missing-compositor errors so fallbacks still run), then reap slow or
+/// selection-serving helpers on a background thread so the UI never blocks.
+fn finish_clipboard_child(mut child: std::process::Child, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            return status.success();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    true
+}
+
 /// Copy text via Wayland then X11 clipboard tools. Reports the first tool
 /// that accepts the input; errors only when none exists.
 fn copy_to_clipboard(text: &str) -> std::io::Result<()> {
@@ -24,7 +41,7 @@ fn copy_to_clipboard(text: &str) -> std::io::Result<()> {
                 .stdin
                 .take()
                 .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok())
-                && child.wait().is_ok_and(|status| status.success())
+                && finish_clipboard_child(child, std::time::Duration::from_millis(150))
             {
                 return Ok(());
             }
@@ -1341,5 +1358,34 @@ mod key_jump_tests {
             .current_status()
             .unwrap_or("")
             .contains("no longer in tree"));
+    }
+
+    #[test]
+    fn clipboard_wait_returns_fast_for_resident_child() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let ok = Command::new("sh")
+            .args(["-c", "true"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(finish_clipboard_child(ok, Duration::from_millis(150)));
+
+        let fail = Command::new("sh")
+            .args(["-c", "false"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(!finish_clipboard_child(fail, Duration::from_millis(150)));
+
+        let resident = Command::new("sh")
+            .args(["-c", "sleep 0.3"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        assert!(finish_clipboard_child(resident, Duration::from_millis(20)));
+        assert!(start.elapsed() < Duration::from_millis(150));
     }
 }

@@ -1483,3 +1483,37 @@ mod desktop_handoff_tests {
         assert_eq!(app.active_view, ActiveView::Filesystem);
     }
 }
+
+#[test]
+fn test_temp_and_backup_files_require_recheck_and_hide_under_safe_filter() {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    fs::write(temp_dir.path().join("draft.bak"), "backup").unwrap();
+    fs::write(temp_dir.path().join("scratch.tmp"), "temp").unwrap();
+    fs::write(temp_dir.path().join("daemon.log"), "rotated").unwrap();
+
+    let stop_signal = Arc::new(AtomicBool::new(false));
+    let root = ghostdu_scanner::scan_directory(temp_dir.path(), None, stop_signal).unwrap();
+    let mut app = ghostdu::ui::App::new(root);
+
+    let names_before: Vec<_> = app
+        .visible_children()
+        .iter()
+        .map(|e| (e.name.clone(), e.delete_safety))
+        .collect();
+    assert!(names_before.contains(&(
+        "draft.bak".to_string(),
+        ghostdu_scanner::DeleteSafety::Recheck
+    )));
+    assert!(names_before.contains(&(
+        "scratch.tmp".to_string(),
+        ghostdu_scanner::DeleteSafety::Recheck
+    )));
+
+    app.toggle_safe_filter();
+    let safe_names: Vec<_> = app
+        .visible_children()
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(safe_names, vec!["daemon.log"]);
+}
