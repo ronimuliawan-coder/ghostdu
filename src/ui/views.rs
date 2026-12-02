@@ -991,7 +991,7 @@ fn render_filesystem_view(f: &mut Frame, app: &App, area: Rect) {
                         "{}{} {} {}{}",
                         icon,
                         entry.delete_safety.glyph(),
-                        entry.ghost_kind.badge(),
+                        entry.ghost_kind.narrow_badge(),
                         entry_name,
                         subvol_suffix,
                     )
@@ -3896,5 +3896,30 @@ mod render_sweep_tests {
         assert!(fx.app.has_snapshot_volumes());
         let out = render(&fx.app, 100, 7);
         assert!(out.contains("snap"), "compact header carries the warning");
+    }
+
+    #[test]
+    fn narrow_snapshot_badge_preserves_filename() {
+        let mut fx = fixture();
+        let mut snap = crate::fs::FileEntry::new_dir(
+            "daily-root-snapshot".to_string(),
+            fx.app.root_entry.path.join("daily-root-snapshot"),
+            1,
+            99,
+            GhostKind::SystemSnapshot,
+            DeleteSafety::System,
+        );
+        snap.disk_usage = 4096;
+        fx.app.root_entry.children.insert(0, snap);
+
+        let narrow = render(&fx.app, 36, 15);
+        assert!(narrow.contains("🔒 SNAP"));
+        assert!(
+            narrow.contains("daily"),
+            "snapshot filename must stay visible in ultra-narrow rows: {narrow}"
+        );
+
+        let wide = render(&fx.app, 120, 15);
+        assert!(wide.contains("🔒 SNAPSHOT"));
     }
 }

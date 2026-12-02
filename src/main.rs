@@ -537,6 +537,52 @@ where
 /// cannot allocate unbounded memory before JSON validation runs.
 const MAX_SNAPSHOT_BYTES: u64 = 128 * 1024 * 1024;
 
+fn snapshot_limit_error(max_bytes: u64) -> std::io::Error {
+    std::io::Error::other(format!("Snapshot exceeds {max_bytes} byte limit"))
+}
+
+/// Streaming reader wrapper that aborts as soon as bytes read exceed `max_bytes`.
+struct LimitedReader<R> {
+    inner: R,
+    read_bytes: u64,
+    max_bytes: u64,
+}
+
+impl<R: std::io::Read> std::io::Read for LimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read_bytes = self.read_bytes.saturating_add(n as u64);
+        if self.read_bytes > self.max_bytes {
+            return Err(snapshot_limit_error(self.max_bytes));
+        }
+        Ok(n)
+    }
+}
+
+/// Streaming writer wrapper matching `LimitedReader` so exports never succeed
+/// with snapshots too large to re-import or diff.
+struct LimitedWriter<W> {
+    inner: W,
+    written: u64,
+    max_bytes: u64,
+}
+
+impl<W: std::io::Write> std::io::Write for LimitedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.saturating_add(buf.len() as u64);
+        if next > self.max_bytes {
+            return Err(snapshot_limit_error(self.max_bytes));
+        }
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// Reads a snapshot file into a verified tree root. Every line runs on the
 /// happy path; failures propagate with context.
 fn load_snapshot(path: &std::path::Path) -> Result<fs::FileEntry, Box<dyn std::error::Error>> {
@@ -547,16 +593,14 @@ fn load_snapshot_with_limit(
     path: &std::path::Path,
     max_bytes: u64,
 ) -> Result<fs::FileEntry, Box<dyn std::error::Error>> {
-    use std::io::{BufReader, Read};
+    use std::io::BufReader;
     let file = std::fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    BufReader::new(file)
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(format!("Snapshot exceeds {max_bytes} byte limit").into());
-    }
-    let envelope: fs::ExportEnvelope = serde_json::from_slice(&bytes)?;
+    let reader = BufReader::new(LimitedReader {
+        inner: file,
+        read_bytes: 0,
+        max_bytes,
+    });
+    let envelope: fs::ExportEnvelope = serde_json::from_reader(reader)?;
     envelope.check_format_version()?;
     Ok(envelope.root)
 }
@@ -661,7 +705,16 @@ fn next_staging_path(export_file: &std::path::Path, stamp: u128, seq: u64) -> Pa
 fn export_scan(
     target_path: PathBuf,
     scan_options: &ScannerOptions,
-    export_file: &PathBuf,
+    export_file: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    export_scan_with_limit(target_path, scan_options, export_file, MAX_SNAPSHOT_BYTES)
+}
+
+fn export_scan_with_limit(
+    target_path: PathBuf,
+    scan_options: &ScannerOptions,
+    export_file: &std::path::Path,
+    max_bytes: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{BufWriter, Write};
     use std::os::unix::fs::OpenOptionsExt;
@@ -688,9 +741,14 @@ fn export_scan(
         .mode(0o600)
         .open(&temp_path)?;
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-        let mut writer = BufWriter::new(file);
-        // Stream serialization instead of buffering the whole JSON string.
-        serde_json::to_writer_pretty(&mut writer, &envelope)?;
+        let mut writer = LimitedWriter {
+            inner: BufWriter::new(file),
+            written: 0,
+            max_bytes,
+        };
+        // Stream compact JSON so large trees fit well within MAX_SNAPSHOT_BYTES
+        // and never buffer an entire snapshot string in memory.
+        serde_json::to_writer(&mut writer, &envelope)?;
         writer.flush()?;
         drop(writer);
         std::fs::rename(&temp_path, export_file)?;
@@ -1087,6 +1145,35 @@ mod cli_tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
             .collect();
         assert!(leftover.is_empty(), "staging file must be removed");
+    }
+
+    #[test]
+    fn export_exceeding_limit_preserves_destination_and_cleans_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.txt"), "x").unwrap();
+        let existing = dir.path().join("keep.json");
+        std::fs::write(&existing, "prior-snapshot").unwrap();
+        let err = export_scan_with_limit(
+            dir.path().to_path_buf(),
+            &ScannerOptions::default(),
+            &existing,
+            16,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("byte limit"));
+        assert_eq!(
+            std::fs::read_to_string(&existing).unwrap(),
+            "prior-snapshot"
+        );
+        let leftover: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "staging file must be removed on size error"
+        );
     }
 
     #[test]
