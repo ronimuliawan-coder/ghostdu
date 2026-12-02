@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-stable-brightgreen.svg)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Linux-orange.svg)]()
-[![Binary Size](https://img.shields.io/badge/binary-1.4_MB-purple.svg)]()
+[![Binary Size](https://img.shields.io/badge/binary-1.9_MB-purple.svg)]()
 
 > **Modern, native Linux disk usage & ghost file analyzer with wastebin support, smart deletion safety tiers, and zero-flag headaches.**
 
@@ -105,10 +105,11 @@ High-impact disk consumers across modern Linux desktop and developer environment
 | **Navigation** | |
 | `j` / `Down` | Move cursor down |
 | `k` / `Up` | Move cursor up |
+| `PgDn` / `PgUp` | Page down / up |
 | `Enter` / `l` / `Right` | Enter directory / drill down |
 | `Backspace` / `h` / `Left` | Go up to parent directory |
-| `Home` / `g` | Jump to top |
-| `End` / `G` (with shift) | Jump to bottom |
+| `Home` / `End` | Jump to top / bottom |
+| `\` / `~` | Jump to `/` / home directory |
 | **Selection & Deletion** | |
 | `Space` | Toggle selection on current item |
 | `a` | Select all / unselect all visible items |
@@ -117,18 +118,24 @@ High-impact disk consumers across modern Linux desktop and developer environment
 | **Safety & Category Filters** | |
 | `c` | **Toggle Safe-to-Clean ONLY filter** (`[🟢 SAFE ONLY]`) |
 | `G` | **Cycle Ghost filter** (`All` → `Hide Ghost` → `Ghost ONLY`) |
-| **Inspector & Metadata** | |
-| `Tab` | Switch between Explorer & Ghost/Docker Inspector |
-| `i` | Open detailed item info modal (ncdu style) |
+| `m` | **Toggle Stale-only filter** (🧊 items untouched ≥ 180 days) |
+| **Inspector, Tools & Metadata** | |
+| `Tab` / `g` | Switch between Explorer & Ghost/Docker Inspector |
+| `i` | Open detailed item info modal (`r` refreshes CoW/stats) |
+| `T` | Open Top 50 largest files leaderboard |
+| `J` | Open Granular One-Touch Janitor modal |
+| `!` | Spawn `$SHELL` in current directory, rescan on exit |
+| `o` | Open highlighted path with desktop handler (`xdg-open`) |
+| `y` | Copy highlighted path to clipboard |
 | `1` / `2` | Switch tabs in Ghost Inspector (Docker vs Deleted Files) |
 | `p` | Prune Docker dangling resources (in Ghost Inspector) |
+| `K` | Terminate process holding deleted-open file (Ghost Inspector Tab 2) |
 | **Search, Sort & Refresh** | |
 | `/` | Interactive live search / filter (type to match, `Esc` to clear) |
 | `s` | Cycle sort order (*Size desc*, *Size asc*, *Name*, *Item count*, *Age oldest*, *Age newest*) |
-| `m` | Toggle Stale-only filter (🧊 items untouched ≥ 180 days) |
 | `A` | Toggle Apparent size vs Actual block disk usage |
 | `r` | Refresh current directory |
-| `R` | Rescan entire tree from root |
+| `R` / `F5` | Rescan entire tree from root |
 | `?` | Toggle keybindings cheat sheet overlay |
 | `q` / `Ctrl+C` | Quit `ghostdu` |
 
@@ -193,7 +200,7 @@ Run the comprehensive unit and integration test suite:
 cargo test
 ```
 
-All 294 unit and integration tests verify:
+All 304 unit and integration tests (plus 2 environment-gated ignored tests) verify:
 - Automatic virtual filesystem exclusion (`/proc`, `/sys`, `/dev`, `/run`)
 - Inode deduplication on hard links
 - Safety tier classification and system deletion guardrails
