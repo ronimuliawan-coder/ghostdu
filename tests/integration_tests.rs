@@ -1462,6 +1462,13 @@ mod desktop_handoff_tests {
                 handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('y'))),
                 EventResult::Continue
             ));
+            let copy_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while app.current_status().unwrap_or("").starts_with("Copying ")
+                && std::time::Instant::now() < copy_deadline
+            {
+                app.poll_clipboard();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             assert!(app.current_status().unwrap_or("").contains("Copied"));
         }
         {

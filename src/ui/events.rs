@@ -132,11 +132,13 @@ fn copy_to_clipboard_with(
     tx: crossbeam_channel::Sender<(u64, String)>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<ClipboardOutcome> {
+    let ui_deadline = std::time::Instant::now() + ui_timeout;
     for (idx, &(tool, args)) in attempts.iter().enumerate() {
         let Some(mut child) = spawn_and_write_clipboard(tool, args, text, false) else {
             continue;
         };
-        match wait_child_bounded(&mut child, ui_timeout, &cancel) {
+        let remaining_ui = ui_deadline.saturating_duration_since(std::time::Instant::now());
+        match wait_child_bounded(&mut child, remaining_ui, &cancel) {
             ChildWait::Exited(true) => return Ok(ClipboardOutcome::Copied),
             ChildWait::Exited(false) => continue,
             ChildWait::TimedOut => {
@@ -692,7 +694,7 @@ fn handle_filesystem_keys(app: &mut App, key: KeyEvent) -> EventResult {
                 .map(|e| e.path.clone())
             {
                 let status = copy_to_clipboard(app, &target);
-                app.set_status(status);
+                app.apply_clipboard_start(status);
             }
             EventResult::Continue
         }
@@ -1581,6 +1583,8 @@ mod key_jump_tests {
         .unwrap();
         assert_eq!(outcome, ClipboardOutcome::Pending);
         assert!(start.elapsed() < Duration::from_millis(100));
+        fx.app
+            .apply_clipboard_start(format!("Copying {}...", target.display()));
 
         let wait_deadline = Instant::now() + Duration::from_secs(3);
         while !fx.app.current_status().unwrap_or("").starts_with("Copied:")
@@ -1614,6 +1618,8 @@ mod key_jump_tests {
             .unwrap(),
             ClipboardOutcome::Pending
         );
+        fx.app
+            .apply_clipboard_start(format!("Copying {}...", target.display()));
         let fail_deadline = Instant::now() + Duration::from_secs(3);
         while !fx
             .app
@@ -1631,14 +1637,60 @@ mod key_jump_tests {
             .unwrap_or("")
             .contains("Clipboard copy failed:"));
 
-        // 5. Stale outcomes and active-job cancellation work cleanly.
-        let (_stale_seq, stale_tx, stale_cancel) = fx.app.begin_clipboard_job();
-        let (_live_seq, _live_tx, _live_cancel) = fx.app.begin_clipboard_job();
+        // 5. Stale job sequences and intervening status messages (such as
+        // deletion errors) are never overwritten by delayed clipboard results.
+        let (stale_seq, stale_tx, stale_cancel) = fx.app.begin_clipboard_job();
+        let (live_seq, live_tx, _live_cancel) = fx.app.begin_clipboard_job();
+        fx.app
+            .apply_clipboard_start(format!("Copying {}...", target.display()));
         assert!(stale_cancel.load(std::sync::atomic::Ordering::Relaxed));
-        let _ = stale_tx.send((_stale_seq, "Stale result".to_string()));
-        fx.app.set_status("Current result");
+        let _ = stale_tx.send((stale_seq, "Stale result".to_string()));
         fx.app.poll_clipboard();
-        assert_eq!(fx.app.current_status(), Some("Current result"));
+        assert!(fx
+            .app
+            .current_status()
+            .unwrap_or("")
+            .starts_with("Copying "));
+
+        fx.app
+            .set_status("Permanent delete failed: permission denied");
+        let _ = live_tx.send((live_seq, "Copied: /tmp/test-item".to_string()));
+        fx.app.poll_clipboard();
+        assert_eq!(
+            fx.app.current_status(),
+            Some("Permanent delete failed: permission denied")
+        );
+
+        // 6. Multiple slow-failing helpers share one cumulative UI timeout budget.
+        let (seq_budget, tx_budget, cancel_budget) = fx.app.begin_clipboard_job();
+        let budget_start = Instant::now();
+        let budget_outcome = copy_to_clipboard_with(
+            &target,
+            "budget",
+            &[
+                ("sh", &["-c", "sleep 0.025; exit 1"]),
+                ("sh", &["-c", "sleep 0.025; exit 1"]),
+                ("sh", &["-c", "sleep 0.05; exit 0"]),
+            ],
+            Duration::from_millis(35),
+            Duration::from_millis(120),
+            seq_budget,
+            tx_budget,
+            cancel_budget,
+        )
+        .unwrap();
+        assert_eq!(budget_outcome, ClipboardOutcome::Pending);
+        assert!(budget_start.elapsed() < Duration::from_millis(90));
+        fx.app
+            .apply_clipboard_start(format!("Copying {}...", target.display()));
+        let budget_deadline = Instant::now() + Duration::from_secs(2);
+        while !fx.app.current_status().unwrap_or("").starts_with("Copied:")
+            && Instant::now() < budget_deadline
+        {
+            fx.app.poll_clipboard();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(fx.app.current_status().unwrap_or("").starts_with("Copied:"));
 
         // Direct cancellation during wait and pending status formatting.
         let immediate_cancel = Arc::new(AtomicBool::new(true));

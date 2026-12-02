@@ -189,6 +189,7 @@ pub struct App {
     pub search_query: String,
     pub is_searching: bool,
     pub status_message: Option<(String, std::time::Instant)>,
+    status_seq: u64,
     pub pending_action: Option<ConfirmAction>,
     pub action_targets: Vec<PathBuf>,
     pub action_total_size: u64,
@@ -245,6 +246,7 @@ pub struct App {
     clipboard_tx: crossbeam_channel::Sender<(u64, String)>,
     clipboard_rx: crossbeam_channel::Receiver<(u64, String)>,
     clipboard_seq: u64,
+    clipboard_status_seq: u64,
     clipboard_cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -277,6 +279,7 @@ impl App {
             search_query: String::new(),
             is_searching: false,
             status_message: None,
+            status_seq: 0,
             pending_action: None,
             action_targets: Vec::new(),
             action_total_size: 0,
@@ -310,6 +313,7 @@ impl App {
             clipboard_tx,
             clipboard_rx,
             clipboard_seq: 0,
+            clipboard_status_seq: 0,
             clipboard_cancel: None,
         }
     }
@@ -332,10 +336,16 @@ impl App {
         (self.clipboard_seq, self.clipboard_tx.clone(), cancel)
     }
 
-    /// Applies completed background clipboard status updates matching the latest job.
+    pub(crate) fn apply_clipboard_start(&mut self, status: String) {
+        self.set_status(status);
+        self.clipboard_status_seq = self.status_seq;
+    }
+
+    /// Applies completed background clipboard status updates only when neither a
+    /// newer copy job nor any other UI status message has superseded it.
     pub fn poll_clipboard(&mut self) {
         while let Ok((seq, message)) = self.clipboard_rx.try_recv() {
-            if seq == self.clipboard_seq {
+            if seq == self.clipboard_seq && self.status_seq == self.clipboard_status_seq {
                 self.set_status(message);
             }
         }
@@ -367,6 +377,7 @@ impl App {
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
+        self.status_seq = self.status_seq.wrapping_add(1);
         self.status_message = Some((msg.into(), std::time::Instant::now()));
     }
 
