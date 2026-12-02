@@ -6,22 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Entries describe the effect on the user, not the shape of the diff. Each links the pull request
-that carried it. Verification steps for anything in this file live in [`docs/QA.md`](docs/QA.md).
+that carried it.
 
 **Adding an entry:** put it under `## [Unreleased]` in the matching category, in the same pull
-request as the change. See `docs/QA.md` §6.
+request as the change (and keep the local developer QA checklist in sync).
 
 ---
 
 ## [Unreleased]
 
-Merged to `main` after the `v0.1.1` release and not yet tagged. The next tag will be the first to
-exercise the release workflow's `verify` job and `download-artifact@v8` through the publish path.
+Changes on `main` and `dev` after the `v0.1.1` release, not yet tagged. Items on `dev` await
+promotion to `main`; the next tag will be the first to exercise the release workflow's `verify` job
+and `download-artifact@v8` through the publish path.
 
 ### Added
 
-- A manual verification guide at `docs/QA.md`, and this changelog. (`docs/` is excluded from git in
-  this repository, so the guide is a local document; this changelog is tracked.)
+- This changelog (tracked) alongside a local developer QA checklist (untracked in `docs/`, which is
+  git-excluded in this repository). (#28)
 
 ### Fixed
 
@@ -49,6 +50,7 @@ exercise the release workflow's `verify` job and `download-artifact@v8` through 
 
 ### Changed
 
+- Dependency patch bump: `clap` 4.6.9 → 4.6.10 (`clap_builder` 4.6.7 → 4.6.10). (#32)
 - Commit-message law allows exactly one attribution trailer: Dependabot's machine sign-off
   `Signed-off-by: dependabot[bot] <support@github.com>`. GitHub credits only the commit author and
   `Co-authored-by:` trailers, so that line cannot alter the contributor list. Every other trailer
@@ -161,6 +163,7 @@ Commits merged after `v0.1.1` that are not part of a tag:
 | History rewrite removing attribution trailers, with the source-tarball checksum rebound | — |
 | Deletion-path safety: bounded traversal, durable trash, visible fallback cause | #27 |
 | Commit-message law: Dependabot machine sign-off allowed | #26 |
+| `clap` 4.6.9 → 4.6.10 lockfile update | #32 |
 
 The next tag will be the first to exercise the release workflow's `verify` job and
 `download-artifact@v8` through the publish path.
@@ -169,10 +172,8 @@ The next tag will be the first to exercise the release workflow's `verify` job a
 
 ## Recorded limitations
 
-Known and tracked, not bugs to re-report. Detail in `docs/QA.md` §7.
+Known and tracked, not bugs to re-report.
 
-- Directory totals can be incomplete at a `--depth` cap, a skipped mount, or a cycle, and are not
-  yet qualified in the UI.
 - Snapshot import has no size cap, and `diff` holds two trees in memory.
 - The scanner is single-threaded; parallelization is benchmark-gated.
 - `--exclude` matches substrings only, with no glob or negation support.
