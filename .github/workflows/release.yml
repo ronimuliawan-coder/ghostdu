@@ -6,19 +6,21 @@ name: Release
 # everything as a GitHub Release. `packaging/ghostdu-bin/PKGBUILD` downloads
 # the x86_64 tarball assembled here, so keep its file list in sync.
 #
-# Least privilege by job: the build jobs are read-only and run untrusted
-# dependency build scripts without persisted git credentials; only the
-# publish job can write releases. Release notes are written by hand at
-# release time (`gh release edit`): --generate-notes on the first tag lists
-# every historical housekeeping PR, which wagged the v0.1.0 notes.
+# Least privilege by job: the build and verify jobs are read-only (the build
+# jobs run untrusted dependency build scripts without persisted git credentials
+# or OIDC token access), the attest job holds only OIDC/attestation write
+# permissions for verified archives, and only the publish job can write releases.
+# Release notes are written by hand at release time (`gh release edit`):
+# --generate-notes on the first tag lists every historical housekeeping PR,
+# which wagged the v0.1.0 notes.
 on:
   push:
     tags: ["v*"]
-  # Manual dry run. The artifact actions (upload/download) appear only in this
+  # Manual dry run. The artifact and attestation actions appear only in this
   # workflow, which a tag push is otherwise the only way to reach, so a green
   # ordinary PR proves nothing about them. Dispatching runs the full
-  # build -> upload -> download path and skips only the publish step, which
-  # would otherwise try to `gh release create` a branch name.
+  # build -> upload -> download -> attest path and skips only the publish step,
+  # which would otherwise try to `gh release create` a branch name.
   workflow_dispatch:
 
 permissions:
@@ -122,8 +124,30 @@ jobs:
           # it sits at the archive root next to its man page and completions.
           ./unpacked-x86_64/ghostdu --version
 
-  publish:
+  # Runs after verify in a separate job with no Cargo execution so untrusted
+  # dependency build scripts never gain OIDC/attestation token access.
+  attest:
     needs: [build, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download tarballs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-tarball-*
+          merge-multiple: true
+
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ghostdu-*.tar.gz
+
+  publish:
+    needs: [build, verify, attest]
     # Only a tag *push* publishes. ref_type alone is not enough: a manual
     # dispatch may target a tag ref, which would pass that gate and create a
     # release during what is meant to be a dry run.
