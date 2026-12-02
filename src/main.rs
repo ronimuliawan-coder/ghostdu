@@ -471,6 +471,7 @@ where
 
         // Step 2: Main interactive loop
         let flow = loop {
+            app.poll_clipboard();
             terminal.draw(|f| render_ui(f, &app))?;
 
             if main_poll(Duration::from_millis(100))? {

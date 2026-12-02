@@ -14,6 +14,10 @@ use crate::ops::{TargetIdentities, TargetIdentity};
 use std::cell::Cell;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveView {
@@ -237,6 +241,11 @@ pub struct App {
     /// live filesystem (remote dev/ino can never verify locally, and a
     /// remote PID table must never signal local processes).
     pub imported: bool,
+
+    clipboard_tx: crossbeam_channel::Sender<(u64, String)>,
+    clipboard_rx: crossbeam_channel::Receiver<(u64, String)>,
+    clipboard_seq: u64,
+    clipboard_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl App {
@@ -249,6 +258,7 @@ impl App {
         let btrfs_subvols = std::fs::read("/proc/self/mountinfo")
             .map(|topology| crate::fs::scanner::parse_btrfs_subvolumes(&topology))
             .unwrap_or_default();
+        let (clipboard_tx, clipboard_rx) = crossbeam_channel::unbounded();
 
         Self {
             root_entry,
@@ -297,6 +307,37 @@ impl App {
             cow: false,
             imported: false,
             item_info: None,
+            clipboard_tx,
+            clipboard_rx,
+            clipboard_seq: 0,
+            clipboard_cancel: None,
+        }
+    }
+
+    /// Cancels any active background clipboard worker and issues a fresh
+    /// sequence token + channel handle for the latest `y` press.
+    pub(crate) fn begin_clipboard_job(
+        &mut self,
+    ) -> (
+        u64,
+        crossbeam_channel::Sender<(u64, String)>,
+        Arc<AtomicBool>,
+    ) {
+        if let Some(prev) = self.clipboard_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        self.clipboard_seq = self.clipboard_seq.wrapping_add(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.clipboard_cancel = Some(Arc::clone(&cancel));
+        (self.clipboard_seq, self.clipboard_tx.clone(), cancel)
+    }
+
+    /// Applies completed background clipboard status updates matching the latest job.
+    pub fn poll_clipboard(&mut self) {
+        while let Ok((seq, message)) = self.clipboard_rx.try_recv() {
+            if seq == self.clipboard_seq {
+                self.set_status(message);
+            }
         }
     }
 
