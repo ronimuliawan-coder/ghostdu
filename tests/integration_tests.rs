@@ -1462,6 +1462,13 @@ mod desktop_handoff_tests {
                 handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('y'))),
                 EventResult::Continue
             ));
+            let copy_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while app.current_status().unwrap_or("").starts_with("Copying ")
+                && std::time::Instant::now() < copy_deadline
+            {
+                app.poll_clipboard();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             assert!(app.current_status().unwrap_or("").contains("Copied"));
         }
         {
@@ -1482,4 +1489,38 @@ mod desktop_handoff_tests {
         }
         assert_eq!(app.active_view, ActiveView::Filesystem);
     }
+}
+
+#[test]
+fn test_temp_and_backup_files_require_recheck_and_hide_under_safe_filter() {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    fs::write(temp_dir.path().join("draft.bak"), "backup").unwrap();
+    fs::write(temp_dir.path().join("scratch.tmp"), "temp").unwrap();
+    fs::write(temp_dir.path().join("daemon.log"), "rotated").unwrap();
+
+    let stop_signal = Arc::new(AtomicBool::new(false));
+    let root = ghostdu_scanner::scan_directory(temp_dir.path(), None, stop_signal).unwrap();
+    let mut app = ghostdu::ui::App::new(root);
+
+    let names_before: Vec<_> = app
+        .visible_children()
+        .iter()
+        .map(|e| (e.name.clone(), e.delete_safety))
+        .collect();
+    assert!(names_before.contains(&(
+        "draft.bak".to_string(),
+        ghostdu_scanner::DeleteSafety::Recheck
+    )));
+    assert!(names_before.contains(&(
+        "scratch.tmp".to_string(),
+        ghostdu_scanner::DeleteSafety::Recheck
+    )));
+
+    app.toggle_safe_filter();
+    let safe_names: Vec<_> = app
+        .visible_children()
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(safe_names, vec!["daemon.log"]);
 }

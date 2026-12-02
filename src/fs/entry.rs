@@ -102,7 +102,16 @@ impl GhostKind {
             GhostKind::VmOrIso => "💿 VM/ISO",
             GhostKind::BrowserCache => "🌐 BROWSER",
             GhostKind::CoreDump => "💥 CRASH",
+            GhostKind::SystemSnapshot => "🔒 SNAPSHOT",
+        }
+    }
+
+    /// Compact badge embedded inside the `Name` column on narrow layouts so
+    /// filenames remain readable beside the lock marker.
+    pub fn narrow_badge(&self) -> &'static str {
+        match self {
             GhostKind::SystemSnapshot => "🔒 SNAP",
+            _ => self.badge(),
         }
     }
 }
@@ -599,12 +608,19 @@ mod coverage_tests {
         for kind in kinds {
             let _ = kind.label();
             let _ = kind.badge();
+            let _ = kind.narrow_badge();
             let _ = kind.is_ghost();
             let _ = kind.is_docker();
         }
         assert!(!GhostKind::None.is_ghost());
         assert!(GhostKind::DockerOverlay.is_docker());
         assert!(!GhostKind::Trash.is_docker());
+        assert_ne!(
+            GhostKind::SnapPackage.badge(),
+            GhostKind::SystemSnapshot.badge()
+        );
+        assert_eq!(GhostKind::SystemSnapshot.narrow_badge(), "🔒 SNAP");
+        assert_eq!(GhostKind::Trash.narrow_badge(), GhostKind::Trash.badge());
     }
 
     #[test]
