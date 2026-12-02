@@ -15,8 +15,8 @@
 
 ### 🛡️ Smart Deletion Safety System & Guardrails
 - **4 Safety Tiers**: Every file and folder is evaluated and labeled with an intuitive color-coded safety glyph:
-  - 🟢 **`SAFE`**: Caches (`~/.cache`, build artifacts `target/`, `.pytest_cache`), FreeDesktop trash, rotated logs (`*.log`), crash dumps, browser caches, and editor temp files (`.tmp`, `.bak`, `.swp`).
-  - 🟡 **`RECHECK`**: Dependency trees (`node_modules`, `.venv`), local AI model weights (`*.safetensors`, `*.gguf`), ISO images, VM disks, system snapshots, and Wine prefixes. Reproducible, but redownloading or rebuilding takes time and bandwidth.
+  - 🟢 **`SAFE`**: Caches (`~/.cache`, build artifacts `target/`, `.pytest_cache`), FreeDesktop trash, rotated logs (`*.log`), crash dumps, and browser caches.
+  - 🟡 **`RECHECK`**: Dependency trees (`node_modules`, `.venv`), local AI model weights (`*.safetensors`, `*.gguf`), ISO images, VM disks, system snapshots, Wine prefixes, and pattern-only temp/backup files (`.tmp`, `.temp`, `.bak`, `.swp`, `~`, `.#`). Reproducible or transient, but removing unbacked work takes care.
   - ⚪ **`USER`**: Personal documents, source code, repositories, and private user files.
   - 🔴 **`SYSTEM`**: Protected Linux operating system roots (`/`, `/bin`, `/boot`, `/etc`, `/lib`, `/usr`, `/tmp` mount). **Deletion is actively blocked**.
 - **Safe-to-Clean Quick Filter (`c`)**: Press `c` anytime to instantly filter the view to show only 🟢 **`SAFE`** cleanable items.
@@ -66,7 +66,7 @@ High-impact disk consumers across modern Linux desktop and developer environment
 - `💿 VM/ISO` — Virtual disks (`.qcow2`, `.vdi`) and installer ISOs
 - `🌐 BROWSER` — Web browser caches (Chrome, Firefox, Brave, Edge, Discord, Slack)
 - `💥 CRASH` — Systemd core dumps and crash reports
-- `🔒 SNAP` — Timeshift and Snapper snapshots
+- `🔒 SNAPSHOT` — Timeshift and Snapper snapshots (`🔒 SNAP` in narrow columns)
 - `🐳 DOCKER` — Docker images, containers, volumes, and BuildKit caches
 - `🦭 PODMAN` — Rootless Podman container storage
 - `👻 GHOST` — Unlinked open files held open by active processes
@@ -200,7 +200,7 @@ Run the comprehensive unit and integration test suite:
 cargo test
 ```
 
-All 304 unit and integration tests (plus 2 environment-gated ignored tests) verify:
+All 310 unit and integration tests (plus 2 environment-gated ignored tests) verify:
 - Automatic virtual filesystem exclusion (`/proc`, `/sys`, `/dev`, `/run`)
 - Inode deduplication on hard links
 - Safety tier classification and system deletion guardrails

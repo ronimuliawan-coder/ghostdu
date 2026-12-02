@@ -16,15 +16,34 @@ request as the change (and keep the local developer QA checklist in sync).
 ## [Unreleased]
 
 Changes on `main` and `dev` after the `v0.1.1` release, not yet tagged. Items on `dev` await
-promotion to `main`; the next tag will be the first to exercise the release workflow's `verify` job
-and `download-artifact@v8` through the publish path.
+promotion to `main`; the next tag will exercise the release workflow's `verify` and `attest` jobs
+alongside `download-artifact@v8` through the publish path.
 
 ### Added
 
+- Keyless SLSA build provenance attestations (`actions/attest` in `.github/workflows/release.yml`) for
+  tagged release archives, plus `sha256sum -c` and `gh attestation verify` instructions in
+  `SECURITY.md`. (#33)
 - This changelog (tracked) alongside a local developer QA checklist (untracked in `docs/`, which is
   git-excluded in this repository). (#28)
 
 ### Fixed
+
+- Snapshot export and import now share a streaming 128 MiB cap (`LimitedReader` / `LimitedWriter`),
+  write compact JSON via randomized staging filenames that clean up without touching existing
+  destinations on size overflow, and reject conflicting `--export`, `--import`, and `diff`
+  combinations at CLI validation. (#34)
+- `/proc/mounts` parsing now reads raw bytes and decodes octal escapes byte-wise so non-UTF-8 lines
+  and multi-byte UTF-8 mount escapes decode safely. (#34)
+- `TargetIdentity::capture` now enables `ResolveFlags::NO_SYMLINKS` so intermediate symlink
+  ancestors fail closed while trailing symlink entries remain capturable under `O_NOFOLLOW`. (#34)
+- `y` clipboard copies no longer stall the UI thread on slow or broken-pipe helpers: retries share a
+  150 ms cumulative UI budget, broken pipes reap off-thread, timed-out helpers fall back on a
+  bounded 1500 ms worker, and sequence-guarded polling avoids overwriting newer action errors. (#34)
+- Temp and editor backup patterns (`.tmp`, `.temp`, `.bak`, `.swp`, `~`, `.#`) now classify as
+  `RECHECK` rather than `SAFE`, `SystemSnapshot` badges read `🔒 SNAPSHOT` (`🔒 SNAP` in narrow
+  columns) distinct from `📦 SNAP`, `cli_tests::import_headless_prints_loaded_tree` runs
+  deterministically under a PTY, and AUR `PKGBUILD` maintainer metadata is updated. (#34)
 
 - Directory totals from a truncated scan no longer look complete. A scan stopped by `--depth`, a
   mount boundary, a bind-mount alias, an unreadable subtree, or a failed delete reconciliation now
@@ -174,7 +193,6 @@ The next tag will be the first to exercise the release workflow's `verify` job a
 
 Known and tracked, not bugs to re-report.
 
-- Snapshot import has no size cap, and `diff` holds two trees in memory.
+- Snapshot export and import are capped at 128 MiB; `diff` still holds two trees in memory.
 - The scanner is single-threaded; parallelization is benchmark-gated.
 - `--exclude` matches substrings only, with no glob or negation support.
-- `y` waits for the clipboard tool to exit, briefly occupying the UI thread.
