@@ -405,16 +405,33 @@ enum MainFlow {
     Refresh,
 }
 
-/// Advances background UI status state once per event-loop tick and reports
-/// whether the frame must redraw (clipboard completion or 5-second status expiry).
-fn poll_ui_updates(app: &mut App, status_was_visible: &mut bool) -> bool {
-    let mut dirty = app.poll_clipboard();
-    if *status_was_visible && app.current_status().is_none() {
-        app.status_message = None;
-        *status_was_visible = false;
-        dirty = true;
+/// Tracks idle-redraw triggers across event-loop ticks without redrawing
+/// on steady-state 100 ms poll wakeups.
+#[derive(Default)]
+struct UiPollState {
+    status_was_visible: bool,
+    next_age_transition: Option<i64>,
+}
+
+impl UiPollState {
+    fn poll(&mut self, app: &mut App, now_secs: i64) -> bool {
+        let mut dirty = app.poll_clipboard();
+        if self.status_was_visible && app.current_status().is_none() {
+            app.status_message = None;
+            self.status_was_visible = false;
+            dirty = true;
+        }
+        if self.next_age_transition.is_some_and(|at| now_secs >= at) {
+            self.next_age_transition = None;
+            dirty = true;
+        }
+        dirty
     }
-    dirty
+
+    fn after_draw(&mut self, app: &App, now_secs: i64) {
+        self.status_was_visible = app.current_status().is_some();
+        self.next_age_transition = app.next_age_transition_secs(now_secs);
+    }
 }
 
 /// Interactive scan/browse loop. The event source and subshell runner are
@@ -482,14 +499,15 @@ where
         }
 
         // Step 2: Main interactive loop — redraw only on initial entry, input,
-        // resize, clipboard completion, or status-banner expiry (audit M10).
+        // resize, clipboard completion, status expiry, or age-tier boundary (audit M10).
         let mut needs_redraw = true;
-        let mut status_was_visible = false;
+        let mut ui_state = UiPollState::default();
         let flow = loop {
-            needs_redraw |= poll_ui_updates(&mut app, &mut status_was_visible);
+            let now_secs = ghostdu::fs::unix_now_secs();
+            needs_redraw |= ui_state.poll(&mut app, now_secs);
             if needs_redraw {
                 terminal.draw(|f| render_ui(f, &app))?;
-                status_was_visible = app.current_status().is_some();
+                ui_state.after_draw(&app, now_secs);
                 needs_redraw = false;
             }
 
@@ -2112,17 +2130,26 @@ mod interactive_driver_tests {
             .unwrap();
         let mut app = App::new(root);
 
-        let mut visible = false;
-        assert!(!poll_ui_updates(&mut app, &mut visible));
+        let now = 1_000_000_000i64;
+        let day = 86400i64;
+        app.root_entry_mut().children[0].mtime_secs = now - (180 * day - 5);
+        let mut ui_state = UiPollState::default();
+        ui_state.after_draw(&app, now);
+        assert_eq!(ui_state.next_age_transition, Some(now + 5));
+
+        assert!(!ui_state.poll(&mut app, now));
+        assert_eq!(ui_state.next_age_transition, Some(now + 5));
+        assert!(ui_state.poll(&mut app, now + 5));
+        assert_eq!(ui_state.next_age_transition, None);
 
         // Active status expiry clears status_message and triggers a redraw.
         app.status_message = Some((
             "expired".to_string(),
             Instant::now() - Duration::from_secs(10),
         ));
-        visible = true;
-        assert!(poll_ui_updates(&mut app, &mut visible));
-        assert!(!visible && app.status_message.is_none());
+        ui_state.status_was_visible = true;
+        assert!(ui_state.poll(&mut app, now + 5));
+        assert!(!ui_state.status_was_visible && app.status_message.is_none());
 
         // Idle polls, resize, and non-key events run cleanly without panicking.
         let driver = Driver::new(

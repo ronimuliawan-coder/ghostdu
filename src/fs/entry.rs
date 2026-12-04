@@ -234,6 +234,29 @@ pub enum AgeTier {
 
 const DAY_SECS: i64 = 86400;
 
+/// Current wall-clock time as non-negative seconds since the Unix epoch.
+pub fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Earliest Unix timestamp strictly after `now_secs` at which `age_tier` or
+/// stale filtering for `mtime_secs` changes, or `None` once `Cold` / `Unknown`.
+pub fn next_age_tier_transition(mtime_secs: i64, now_secs: i64) -> Option<i64> {
+    if mtime_secs <= 0 {
+        return None;
+    }
+    let threshold = match now_secs.saturating_sub(mtime_secs) {
+        age if age < 7 * DAY_SECS => 7 * DAY_SECS,
+        age if age < 30 * DAY_SECS => 30 * DAY_SECS,
+        age if age < 180 * DAY_SECS => 180 * DAY_SECS,
+        _ => return None,
+    };
+    mtime_secs.checked_add(threshold)
+}
+
 /// Tier boundaries only; rendering maps tiers to glyphs and colors.
 pub fn age_tier(mtime_secs: i64, now_secs: i64) -> AgeTier {
     if mtime_secs <= 0 {
@@ -733,6 +756,21 @@ mod coverage_tests {
         assert_eq!(age_glyph(AgeTier::Warm), "💤");
         assert_eq!(age_glyph(AgeTier::Cold), "🧊");
         assert_eq!(age_glyph(AgeTier::Unknown), "");
+
+        assert_eq!(next_age_tier_transition(0, now), None);
+        assert_eq!(next_age_tier_transition(-10, now), None);
+        assert_eq!(next_age_tier_transition(now, now), Some(now + 7 * DAY));
+        assert_eq!(
+            next_age_tier_transition(now - 7 * DAY, now),
+            Some(now + 23 * DAY)
+        );
+        assert_eq!(
+            next_age_tier_transition(now - 30 * DAY, now),
+            Some(now + 150 * DAY)
+        );
+        assert_eq!(next_age_tier_transition(now - 180 * DAY, now), None);
+        assert_eq!(next_age_tier_transition(i64::MAX, i64::MAX), None);
+        assert!(unix_now_secs() >= 0);
     }
 
     /// Audit M1: control characters render as pictures so a crafted name

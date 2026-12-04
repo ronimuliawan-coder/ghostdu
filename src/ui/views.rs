@@ -911,10 +911,7 @@ fn render_filesystem_view(f: &mut Frame, app: &App, area: Rect) {
     };
 
     // Age-heatmap clock, read once per render for stable glyphs.
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let now_secs = crate::fs::unix_now_secs();
 
     let rows: Vec<Row> = visible
         .iter()
@@ -3154,9 +3151,9 @@ mod render_sweep_tests {
                 if i == 0 {
                     row.has_err = true;
                 }
-                fx.app.root_entry.children.push(row);
+                fx.app.root_entry_mut().children.push(row);
             }
-            fx.app.root_entry.children.push(FileEntry::new_file(
+            fx.app.root_entry_mut().children.push(FileEntry::new_file(
                 "link".to_string(),
                 PathBuf::from("/synth/link"),
                 10,
@@ -3168,7 +3165,7 @@ mod render_sweep_tests {
                 DeleteSafety::UserData,
             ));
             // A System-safety row exercises the protected-name embedding.
-            fx.app.root_entry.children.push(FileEntry::new_file(
+            fx.app.root_entry_mut().children.push(FileEntry::new_file(
                 "hosts".to_string(),
                 PathBuf::from("/etc/hosts"),
                 10,
@@ -3185,7 +3182,7 @@ mod render_sweep_tests {
                 ("big.bin", 2 * 1024 * 1024 * 1024),
                 ("med.bin", 150 * 1024 * 1024),
             ] {
-                fx.app.root_entry.children.push(FileEntry::new_file(
+                fx.app.root_entry_mut().children.push(FileEntry::new_file(
                     name.to_string(),
                     PathBuf::from(format!("/synth/{name}")),
                     bytes,
@@ -3200,7 +3197,7 @@ mod render_sweep_tests {
             // Filler rows push the table past any viewport so scrolled
             // indicators (up/down/both) all render.
             for i in 0..50 {
-                fx.app.root_entry.children.push(FileEntry::new_file(
+                fx.app.root_entry_mut().children.push(FileEntry::new_file(
                     format!("fill{i:02}"),
                     PathBuf::from(format!("/synth/fill{i:02}")),
                     10,
@@ -3837,7 +3834,7 @@ mod render_sweep_tests {
                 DeleteSafety::UserData,
             );
             row.mtime_secs = now - days * DAY;
-            fx.app.root_entry.children.push(row);
+            fx.app.root_entry_mut().children.push(row);
         }
         let out = render(&fx.app, 100, 30);
         assert!(out.contains("🔥"), "hot glyph renders");
@@ -3910,7 +3907,7 @@ mod render_sweep_tests {
             DeleteSafety::System,
         );
         snap.disk_usage = 4096;
-        fx.app.root_entry.children.insert(0, snap);
+        fx.app.root_entry_mut().children.insert(0, snap);
 
         let narrow = render(&fx.app, 36, 15);
         assert!(narrow.contains("🔒 SNAP"));
