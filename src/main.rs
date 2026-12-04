@@ -222,7 +222,7 @@ fn install_panic_hook() {
 }
 
 /// RAII guard restoring terminal raw mode and alternate screen if interactive
-/// setup or execution exits early (audit L2). Disarmed after explicit restore.
+/// setup or execution exits early (audit L2). Disarmed per surface after explicit restore.
 struct TerminalSetupGuard<F: FnMut(bool, bool)> {
     raw_enabled: bool,
     alt_entered: bool,
@@ -238,9 +238,13 @@ impl<F: FnMut(bool, bool)> TerminalSetupGuard<F> {
         }
     }
 
-    fn disarm(&mut self) {
-        self.raw_enabled = false;
-        self.alt_entered = false;
+    fn mark_restored(&mut self, raw_restored: bool, alt_restored: bool) {
+        if raw_restored {
+            self.raw_enabled = false;
+        }
+        if alt_restored {
+            self.alt_entered = false;
+        }
     }
 }
 
@@ -293,11 +297,15 @@ fn run_interactive(
         preload,
     );
 
-    // Cleanly restore every enabled surface before checking errors.
+    // Cleanly restore every enabled surface; disarm only surfaces that restored
+    // cleanly so Drop remains a fallback if an explicit restore step failed.
     let restore_raw = disable_raw_mode();
     let restore_alt = execute!(terminal.backend_mut(), LeaveAlternateScreen);
     let restore_cur = terminal.show_cursor();
-    guard.disarm();
+    guard.mark_restored(
+        restore_raw.is_ok(),
+        restore_alt.is_ok() && restore_cur.is_ok(),
+    );
 
     app_result?;
     restore_raw?;
@@ -1334,10 +1342,28 @@ mod cli_tests {
 
         calls.clear();
         {
+            let mut partial = TerminalSetupGuard::new(|raw, alt| calls.push((raw, alt)));
+            partial.raw_enabled = true;
+            partial.alt_entered = true;
+            partial.mark_restored(true, false);
+        }
+        assert_eq!(calls, vec![(false, true)]);
+
+        calls.clear();
+        {
+            let mut partial_raw = TerminalSetupGuard::new(|raw, alt| calls.push((raw, alt)));
+            partial_raw.raw_enabled = true;
+            partial_raw.alt_entered = true;
+            partial_raw.mark_restored(false, true);
+        }
+        assert_eq!(calls, vec![(true, false)]);
+
+        calls.clear();
+        {
             let mut disarmed = TerminalSetupGuard::new(|raw, alt| calls.push((raw, alt)));
             disarmed.raw_enabled = true;
             disarmed.alt_entered = true;
-            disarmed.disarm();
+            disarmed.mark_restored(true, true);
         }
         assert!(calls.is_empty());
     }
