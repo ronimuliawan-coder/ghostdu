@@ -334,6 +334,15 @@ fn record_scanned_item(ctx: &ScanDirCtx<'_>, disk_usage: u64, path: &Path) {
 }
 
 fn scan_one_dir(dir_path: &Path, depth: usize, ctx: &ScanDirCtx<'_>) -> ScannedEntries {
+    scan_one_dir_with_hook(dir_path, depth, ctx, &|_| {})
+}
+
+fn scan_one_dir_with_hook(
+    dir_path: &Path,
+    depth: usize,
+    ctx: &ScanDirCtx<'_>,
+    before_stat: &impl Fn(&fs::DirEntry),
+) -> ScannedEntries {
     if ctx.stop_signal.load(Ordering::Relaxed) {
         return ScannedEntries::stopped(Vec::new(), Vec::new(), Vec::new());
     }
@@ -369,6 +378,7 @@ fn scan_one_dir(dir_path: &Path, depth: usize, ctx: &ScanDirCtx<'_>) -> ScannedE
 
         let path = entry.path();
         if !is_virtual_fs_path(&path) && !is_excluded(&path, &ctx.options.excludes) {
+            before_stat(&entry);
             match entry.metadata() {
                 Err(_) => {
                     files.push(make_err_entry(
@@ -1295,45 +1305,48 @@ mod coverage_tests {
     }
 
     #[test]
-    fn unsearchable_dir_records_child_metadata_error() {
-        if unsafe { libc::geteuid() } == 0 {
-            return;
-        }
-        use std::os::unix::fs::PermissionsExt;
+    fn child_metadata_error_records_incomplete_entry() {
         let dir = tempfile::tempdir().unwrap();
-        let sub = dir.path().join("list_only");
-        std::fs::create_dir(&sub).unwrap();
-        std::fs::write(sub.join("secret.txt"), "x").unwrap();
-        struct Restore<'a>(&'a Path);
-        impl Drop for Restore<'_> {
-            fn drop(&mut self) {
-                if let Ok(mut perms) = std::fs::metadata(self.0).map(|m| m.permissions()) {
-                    perms.set_mode(0o755);
-                    let _ = std::fs::set_permissions(self.0, perms);
-                }
-            }
-        }
-        let _restore = Restore(&sub);
-        let mut perms = std::fs::metadata(&sub).unwrap().permissions();
-        // Read without execute allows read_dir while causing fstatat on children to fail.
-        perms.set_mode(0o400);
-        std::fs::set_permissions(&sub, perms).unwrap();
+        let vanished = dir.path().join("vanished.txt");
+        std::fs::write(&vanished, "gone before stat").unwrap();
+        std::fs::write(dir.path().join("kept.txt"), "ok").unwrap();
 
-        let root = scan_directory(dir.path(), None, stop()).unwrap();
-        let sub_entry = root
-            .children
+        let root_meta = fs::symlink_metadata(dir.path()).unwrap();
+        let mounts = HashSet::new();
+        let options = ScannerOptions::default();
+        let stop_sig = AtomicBool::new(false);
+        let files_counter = AtomicU64::new(0);
+        let bytes_counter = AtomicU64::new(0);
+        let last_progress = Mutex::new(None);
+        let ctx = ScanDirCtx {
+            root_dev: root_meta.dev(),
+            options: &options,
+            mount_points: &mounts,
+            stop_signal: &stop_sig,
+            progress_tx: &None,
+            files_counter: &files_counter,
+            bytes_counter: &bytes_counter,
+            last_progress: &last_progress,
+        };
+
+        // Unlinking between read_dir and entry.metadata() exercises the real
+        // ENOENT path deterministically under both root and non-root UIDs.
+        let scanned = scan_one_dir_with_hook(dir.path(), 0, &ctx, &|entry| {
+            if entry.file_name() == "vanished.txt" {
+                let _ = fs::remove_file(entry.path());
+            }
+        });
+        let vanished_entry = scanned
+            .files
             .iter()
-            .find(|e| e.name == "list_only")
+            .find(|e| e.name == "vanished.txt")
             .unwrap();
-        let secret = sub_entry
-            .children
-            .iter()
-            .find(|e| e.name == "secret.txt")
-            .unwrap();
-        assert!(secret.has_err);
-        assert!(!secret.is_complete);
-        assert!(!sub_entry.is_complete);
-        assert!(!root.is_complete);
+        assert!(vanished_entry.has_err);
+        assert!(!vanished_entry.is_complete);
+        let mut root_entry =
+            make_dir_node("root".to_string(), dir.path().to_path_buf(), &root_meta);
+        apply_aggregates(&mut root_entry, scanned.files);
+        assert!(!root_entry.is_complete);
     }
 
     #[test]
