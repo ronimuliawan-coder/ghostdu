@@ -405,6 +405,18 @@ enum MainFlow {
     Refresh,
 }
 
+/// Advances background UI status state once per event-loop tick and reports
+/// whether the frame must redraw (clipboard completion or 5-second status expiry).
+fn poll_ui_updates(app: &mut App, status_was_visible: &mut bool) -> bool {
+    let mut dirty = app.poll_clipboard();
+    if *status_was_visible && app.current_status().is_none() {
+        app.status_message = None;
+        *status_was_visible = false;
+        dirty = true;
+    }
+    dirty
+}
+
 /// Interactive scan/browse loop. The event source and subshell runner are
 /// injected so headless tests can drive every arm with scripted events;
 /// production passes the live crossterm globals (see `run_interactive`).
@@ -469,13 +481,22 @@ where
             app.set_status("⚡ Rescanned entire tree from root");
         }
 
-        // Step 2: Main interactive loop
+        // Step 2: Main interactive loop — redraw only on initial entry, input,
+        // resize, clipboard completion, or status-banner expiry (audit M10).
+        let mut needs_redraw = true;
+        let mut status_was_visible = false;
         let flow = loop {
-            app.poll_clipboard();
-            terminal.draw(|f| render_ui(f, &app))?;
+            needs_redraw |= poll_ui_updates(&mut app, &mut status_was_visible);
+            if needs_redraw {
+                terminal.draw(|f| render_ui(f, &app))?;
+                status_was_visible = app.current_status().is_some();
+                needs_redraw = false;
+            }
 
             if main_poll(Duration::from_millis(100))? {
-                if let Event::Key(key) = main_read()? {
+                let event = main_read()?;
+                if let Event::Key(key) = event {
+                    needs_redraw = true;
                     match handle_key_event(&mut app, key) {
                         EventResult::Exit => break MainFlow::Quit,
                         // Empty by design: most keys only mutate app state
@@ -525,6 +546,8 @@ where
                             }
                         }
                     }
+                } else if matches!(event, Event::Resize(_, _)) {
+                    needs_redraw = true;
                 }
             }
         };
@@ -2080,5 +2103,34 @@ mod interactive_driver_tests {
         // A rescan would hit the panicking scan fakes above, so Ok proves
         // every mutating arm refused instead of rescanning.
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn idle_ticks_resize_and_status_expiry_control_redraws() {
+        let dir = fixture(5);
+        let root = ghostdu::fs::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)))
+            .unwrap();
+        let mut app = App::new(root);
+
+        let mut visible = false;
+        assert!(!poll_ui_updates(&mut app, &mut visible));
+
+        // Active status expiry clears status_message and triggers a redraw.
+        app.status_message = Some((
+            "expired".to_string(),
+            Instant::now() - Duration::from_secs(10),
+        ));
+        visible = true;
+        assert!(poll_ui_updates(&mut app, &mut visible));
+        assert!(!visible && app.status_message.is_none());
+
+        // Idle polls, resize, and non-key events run cleanly without panicking.
+        let driver = Driver::new(
+            vec![],
+            vec![],
+            vec![false, false, true, true, true],
+            vec![Event::Resize(90, 30), Event::FocusGained, Driver::quit()],
+        );
+        run(dir.path().to_path_buf(), &driver, &subshell_ok).unwrap();
     }
 }

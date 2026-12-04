@@ -11,8 +11,10 @@ use crate::ghost::{
 use crate::ops::delete::permanently_delete_confirmed;
 use crate::ops::trash::move_to_trash_confirmed;
 use crate::ops::{TargetIdentities, TargetIdentity};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -248,6 +250,65 @@ pub struct App {
     clipboard_seq: u64,
     clipboard_status_seq: u64,
     clipboard_cancel: Option<Arc<AtomicBool>>,
+    tree_epoch: u64,
+    visible_cache: RefCell<Option<VisibleChildrenCache>>,
+    selection_cache: RefCell<Option<SelectionSummaryCache>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VisibleCacheKey {
+    dir_ptr: usize,
+    children_ptr: usize,
+    children_len: usize,
+    dir_disk_usage: u64,
+    dir_size: u64,
+    dir_items_count: usize,
+    dir_mtime_secs: i64,
+    tree_epoch: u64,
+    ghost_filter: GhostFilterMode,
+    sort_mode: SortMode,
+    apparent_size: bool,
+    safe_only_filter: bool,
+    stale_only_filter: bool,
+    stale_now_secs: i64,
+    search_query: String,
+}
+
+#[derive(Debug, Clone)]
+struct VisibleChildrenCache {
+    key: VisibleCacheKey,
+    indices: Vec<usize>,
+    #[cfg(test)]
+    rebuilds: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SelectionCacheKey {
+    tree_epoch: u64,
+    root_items_count: usize,
+    root_disk_usage: u64,
+    root_size: u64,
+    apparent_size: bool,
+    selected_len: usize,
+    selected_fingerprint: u64,
+}
+
+#[derive(Debug, Clone)]
+struct SelectionSummaryCache {
+    key: SelectionCacheKey,
+    total_size: u64,
+    #[cfg(test)]
+    rebuilds: usize,
+}
+
+fn hash_paths_fingerprint(paths: &HashSet<PathBuf>) -> u64 {
+    let mut acc = 0u64;
+    for path in paths {
+        let mut h = DefaultHasher::new();
+        path.hash(&mut h);
+        acc = acc.wrapping_add(h.finish());
+    }
+    acc
 }
 
 impl App {
@@ -315,6 +376,9 @@ impl App {
             clipboard_seq: 0,
             clipboard_status_seq: 0,
             clipboard_cancel: None,
+            tree_epoch: 0,
+            visible_cache: RefCell::new(None),
+            selection_cache: RefCell::new(None),
         }
     }
 
@@ -343,12 +407,16 @@ impl App {
 
     /// Applies completed background clipboard status updates only when neither a
     /// newer copy job nor any other UI status message has superseded it.
-    pub fn poll_clipboard(&mut self) {
+    /// Returns `true` if a status message changed so the render loop can redraw.
+    pub fn poll_clipboard(&mut self) -> bool {
+        let mut updated = false;
         while let Ok((seq, message)) = self.clipboard_rx.try_recv() {
             if seq == self.clipboard_seq && self.status_seq == self.clipboard_status_seq {
                 self.set_status(message);
+                updated = true;
             }
         }
+        updated
     }
 
     /// True when a snapshot-like btrfs subvolume is mounted anywhere:
@@ -417,108 +485,149 @@ impl App {
         curr
     }
 
-    /// Filtered and sorted child list for display
+    /// Filtered and sorted child list for display (cached across cursor moves
+    /// and redraws until directory, tree, filter, or sort inputs change).
     pub fn visible_children(&self) -> Vec<&FileEntry> {
         let current = self.current_dir_entry();
-        let query_lower = if self.search_query.is_empty() {
-            None
+        let now_secs = if self.stale_only_filter {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0)
         } else {
-            Some(self.search_query.to_lowercase())
+            0
         };
 
-        // Clock read once per call so every entry shares the same age
-        // reference (and the syscall runs once per frame, not per row).
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let key = VisibleCacheKey {
+            dir_ptr: current as *const FileEntry as usize,
+            children_ptr: current.children.as_ptr() as usize,
+            children_len: current.children.len(),
+            dir_disk_usage: current.disk_usage,
+            dir_size: current.size,
+            dir_items_count: current.items_count,
+            dir_mtime_secs: current.mtime_secs,
+            tree_epoch: self.tree_epoch,
+            ghost_filter: self.ghost_filter,
+            sort_mode: self.sort_mode,
+            apparent_size: self.apparent_size,
+            safe_only_filter: self.safe_only_filter,
+            stale_only_filter: self.stale_only_filter,
+            stale_now_secs: now_secs,
+            search_query: self.search_query.clone(),
+        };
 
-        let mut list: Vec<&FileEntry> = current
-            .children
-            .iter()
-            .filter(|entry| {
-                // 1. Ghost filter
-                match self.ghost_filter {
+        let mut cache = self.visible_cache.borrow_mut();
+        let cache_hit = cache.as_ref().is_some_and(|c| c.key == key);
+        if !cache_hit {
+            let query_lower = if self.search_query.is_empty() {
+                None
+            } else {
+                Some(self.search_query.to_lowercase())
+            };
+
+            let mut indices: Vec<usize> = current
+                .children
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| match self.ghost_filter {
                     GhostFilterMode::ShowAll => true,
                     GhostFilterMode::HideGhost => !entry.ghost_kind.is_ghost(),
                     GhostFilterMode::GhostOnly => entry.ghost_kind.is_ghost(),
-                }
-            })
-            .filter(|entry| {
-                // 2. Search filter
-                match &query_lower {
+                })
+                .filter(|(_, entry)| match &query_lower {
                     None => true,
                     Some(q) => entry.name.to_lowercase().contains(q),
-                }
-            })
-            .filter(|entry| {
-                // 3. Safe-to-clean filter (c key)
-                if self.safe_only_filter {
-                    entry.delete_safety.is_safe()
-                } else {
-                    true
-                }
-            })
-            .filter(|entry| {
-                // 4. Stale-only filter (m key): proven-stale entries with a
-                // known mtime at least 180 days old. Unknown mtimes never
-                // match, so the filter only shows what it can prove.
-                if self.stale_only_filter {
-                    entry.mtime_secs > 0 && now_secs.saturating_sub(entry.mtime_secs) >= 180 * 86400
-                } else {
-                    true
-                }
-            })
-            .collect();
+                })
+                .filter(|(_, entry)| !self.safe_only_filter || entry.delete_safety.is_safe())
+                .filter(|(_, entry)| {
+                    !self.stale_only_filter
+                        || (entry.mtime_secs > 0
+                            && now_secs.saturating_sub(entry.mtime_secs) >= 180 * 86400)
+                })
+                .map(|(idx, _)| idx)
+                .collect();
 
-        // Sort items
-        match self.sort_mode {
-            SortMode::BySizeDesc => {
-                list.sort_by(|a, b| {
-                    let s_b = b.display_size(self.apparent_size);
-                    let s_a = a.display_size(self.apparent_size);
-                    s_b.cmp(&s_a).then_with(|| a.name.cmp(&b.name))
-                });
+            match self.sort_mode {
+                SortMode::BySizeDesc => {
+                    // The scanner already outputs children in descending disk_usage +
+                    // ascending name order; skip re-sorting when that invariant holds.
+                    let cmp = |&ia: &usize, &ib: &usize| {
+                        let a = &current.children[ia];
+                        let b = &current.children[ib];
+                        b.display_size(self.apparent_size)
+                            .cmp(&a.display_size(self.apparent_size))
+                            .then_with(|| a.name.cmp(&b.name))
+                    };
+                    if !indices
+                        .windows(2)
+                        .all(|w| cmp(&w[0], &w[1]) != std::cmp::Ordering::Greater)
+                    {
+                        indices.sort_by(cmp);
+                    }
+                }
+                SortMode::BySizeAsc => {
+                    indices.sort_by(|&ia, &ib| {
+                        let a = &current.children[ia];
+                        let b = &current.children[ib];
+                        a.display_size(self.apparent_size)
+                            .cmp(&b.display_size(self.apparent_size))
+                            .then_with(|| a.name.cmp(&b.name))
+                    });
+                }
+                SortMode::ByName => {
+                    indices.sort_by_cached_key(|&idx| current.children[idx].name.to_lowercase());
+                }
+                SortMode::ByItems => {
+                    indices.sort_by(|&ia, &ib| {
+                        let a = &current.children[ia];
+                        let b = &current.children[ib];
+                        b.items_count
+                            .cmp(&a.items_count)
+                            .then_with(|| a.name.cmp(&b.name))
+                    });
+                }
+                SortMode::ByAgeDesc => {
+                    indices.sort_by(|&ia, &ib| {
+                        let a = &current.children[ia];
+                        let b = &current.children[ib];
+                        // Unknown mtimes (0) sort after every known one: they
+                        // carry no age information, so ranking them oldest would
+                        // lie. Same rule as the stale-only filter.
+                        (a.mtime_secs <= 0)
+                            .cmp(&(b.mtime_secs <= 0))
+                            .then_with(|| a.mtime_secs.cmp(&b.mtime_secs))
+                            .then_with(|| a.name.cmp(&b.name))
+                    });
+                }
+                SortMode::ByAgeAsc => {
+                    indices.sort_by(|&ia, &ib| {
+                        let a = &current.children[ia];
+                        let b = &current.children[ib];
+                        (a.mtime_secs <= 0)
+                            .cmp(&(b.mtime_secs <= 0))
+                            .then_with(|| b.mtime_secs.cmp(&a.mtime_secs))
+                            .then_with(|| a.name.cmp(&b.name))
+                    });
+                }
             }
-            SortMode::BySizeAsc => {
-                list.sort_by(|a, b| {
-                    let s_a = a.display_size(self.apparent_size);
-                    let s_b = b.display_size(self.apparent_size);
-                    s_a.cmp(&s_b).then_with(|| a.name.cmp(&b.name))
-                });
-            }
-            SortMode::ByName => {
-                list.sort_by_key(|a| a.name.to_lowercase());
-            }
-            SortMode::ByItems => {
-                list.sort_by(|a, b| {
-                    b.items_count
-                        .cmp(&a.items_count)
-                        .then_with(|| a.name.cmp(&b.name))
-                });
-            }
-            SortMode::ByAgeDesc => {
-                list.sort_by(|a, b| {
-                    // Unknown mtimes (0) sort after every known one: they
-                    // carry no age information, so ranking them oldest would
-                    // lie. Same rule as the stale-only filter.
-                    (a.mtime_secs <= 0)
-                        .cmp(&(b.mtime_secs <= 0))
-                        .then_with(|| a.mtime_secs.cmp(&b.mtime_secs))
-                        .then_with(|| a.name.cmp(&b.name))
-                });
-            }
-            SortMode::ByAgeAsc => {
-                list.sort_by(|a, b| {
-                    (a.mtime_secs <= 0)
-                        .cmp(&(b.mtime_secs <= 0))
-                        .then_with(|| b.mtime_secs.cmp(&a.mtime_secs))
-                        .then_with(|| a.name.cmp(&b.name))
-                });
-            }
+
+            #[cfg(test)]
+            let rebuilds = cache.as_ref().map_or(0, |c| c.rebuilds) + 1;
+            *cache = Some(VisibleChildrenCache {
+                key,
+                indices,
+                #[cfg(test)]
+                rebuilds,
+            });
         }
 
-        list
+        cache
+            .as_ref()
+            .unwrap()
+            .indices
+            .iter()
+            .map(|&idx| &current.children[idx])
+            .collect()
     }
 
     /// Move cursor down
@@ -905,12 +1014,31 @@ impl App {
             .retain(|path, _| self.selected_paths.contains(path));
     }
 
-    /// Selected items count and total size
+    /// Selected items count and total size (cached until selections, tree, or
+    /// apparent-size display mode change so frames skip full-tree walks).
     pub fn selection_summary(&self) -> (usize, u64) {
         let count = self.selected_paths.len();
         if count == 0 {
             return (0, 0);
         }
+
+        let key = SelectionCacheKey {
+            tree_epoch: self.tree_epoch,
+            root_items_count: self.root_entry.items_count,
+            root_disk_usage: self.root_entry.disk_usage,
+            root_size: self.root_entry.size,
+            apparent_size: self.apparent_size,
+            selected_len: count,
+            selected_fingerprint: hash_paths_fingerprint(&self.selected_paths),
+        };
+
+        let mut cache = self.selection_cache.borrow_mut();
+        if let Some(ref c) = *cache {
+            if c.key == key {
+                return (count, c.total_size);
+            }
+        }
+
         let mut total_size = 0u64;
 
         // Traverse tree to calculate sizes
@@ -935,6 +1063,14 @@ impl App {
             self.apparent_size,
             &mut total_size,
         );
+        #[cfg(test)]
+        let rebuilds = cache.as_ref().map_or(0, |c| c.rebuilds) + 1;
+        *cache = Some(SelectionSummaryCache {
+            key,
+            total_size,
+            #[cfg(test)]
+            rebuilds,
+        });
         (count, total_size)
     }
 
@@ -1870,6 +2006,7 @@ impl App {
                 if path == self.root_entry.path {
                     let current = self.current_dir_entry().path.clone();
                     self.root_entry = entry;
+                    self.tree_epoch = self.tree_epoch.wrapping_add(1);
                     self.navigate_to_path(&current);
                 } else {
                     self.replace_subtree(path, entry);
@@ -2099,6 +2236,7 @@ impl App {
             }
         }
         self.path_stack.truncate(valid_depth);
+        self.tree_epoch = self.tree_epoch.wrapping_add(1);
         visited
     }
 
@@ -2134,6 +2272,7 @@ impl App {
         self.discard_changed_selections();
         if target == self.root_entry.path {
             self.root_entry = scanned;
+            self.tree_epoch = self.tree_epoch.wrapping_add(1);
         } else {
             self.replace_subtree(target, scanned);
         }
@@ -4104,5 +4243,52 @@ mod imported_snapshot_tests {
             .unwrap_or("")
             .contains("disabled for imported snapshots"));
         assert!(app.pending_action.is_none());
+    }
+
+    #[test]
+    fn visible_children_and_selection_caches_reuse_and_invalidate() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.bin"), vec![1u8; 4096]).unwrap();
+        std::fs::write(dir.path().join("b.bin"), vec![2u8; 8192]).unwrap();
+        let root =
+            crate::fs::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+        let mut app = App::new(root);
+
+        assert_eq!(app.visible_children().len(), 2);
+        assert_eq!(app.visible_cache.borrow().as_ref().unwrap().rebuilds, 1);
+        app.cursor_down();
+        assert_eq!(app.visible_children().len(), 2);
+        assert_eq!(app.visible_cache.borrow().as_ref().unwrap().rebuilds, 1);
+
+        app.sort_mode = SortMode::ByName;
+        let names: Vec<&str> = app
+            .visible_children()
+            .into_iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(names, ["a.bin", "b.bin"]);
+        assert_eq!(app.visible_cache.borrow().as_ref().unwrap().rebuilds, 2);
+
+        app.toggle_selection();
+        let first = app.selection_summary();
+        assert_eq!(first.0, 1);
+        assert_eq!(app.selection_cache.borrow().as_ref().unwrap().rebuilds, 1);
+        assert_eq!(app.selection_summary(), first);
+        assert_eq!(app.selection_cache.borrow().as_ref().unwrap().rebuilds, 1);
+
+        app.apparent_size = true;
+        let apparent = app.selection_summary();
+        assert_eq!(apparent.0, 1);
+        assert_eq!(app.selection_cache.borrow().as_ref().unwrap().rebuilds, 2);
+        assert_eq!(app.visible_children().len(), 2);
+        assert_eq!(app.visible_cache.borrow().as_ref().unwrap().rebuilds, 3);
+
+        // Clipboard polling reports whether status changed for idle redraw control.
+        assert!(!app.poll_clipboard());
+        let (seq, tx, _cancel) = app.begin_clipboard_job();
+        app.apply_clipboard_start("Copying...".to_string());
+        tx.send((seq, "Copied".to_string())).unwrap();
+        assert!(app.poll_clipboard());
+        assert_eq!(app.current_status(), Some("Copied"));
     }
 }

@@ -434,41 +434,32 @@ pub fn format_count(count: usize) -> String {
 
 /// Truncates string from the end to fit within `max_width` terminal columns,
 /// appending "..." if truncated. Never splits a grapheme cluster.
+/// Uses binary search over grapheme boundaries (`O(n log g)` without inner
+/// heap allocations) while measuring full prefix widths for exact multi-codepoint
+/// sequence sizing (audit M17).
 pub fn truncate_end_by_width(s: &str, max_width: usize) -> String {
-    let total_width = s.width();
-    if total_width <= max_width {
+    if s.width() <= max_width {
         return s.to_string();
     }
     let marker = if max_width > 3 { "..." } else { "" };
-    let mut end = 0;
-    for (index, grapheme) in s.grapheme_indices(true) {
-        let next_end = index + grapheme.len();
-        // Sequence widths can differ from the sum of individual character widths.
-        let candidate = format!("{}{}", &s[..next_end], marker);
-        if candidate.width() > max_width {
-            break;
-        }
-        end = next_end;
-    }
+    let budget = max_width - marker.len();
+    let ends: Vec<usize> = s.grapheme_indices(true).map(|(i, g)| i + g.len()).collect();
+    let fit_count = ends.partition_point(|&end| s[..end].width() <= budget);
+    let end = fit_count.checked_sub(1).map_or(0, |idx| ends[idx]);
     format!("{}{}", &s[..end], marker)
 }
 
 /// Truncates string from the beginning to fit within `max_width` terminal columns,
 /// prepending "..." if truncated. Never splits a grapheme cluster.
 pub fn truncate_start_by_width(s: &str, max_width: usize) -> String {
-    let total_width = s.width();
-    if total_width <= max_width {
+    if s.width() <= max_width {
         return s.to_string();
     }
     let marker = if max_width > 3 { "..." } else { "" };
-    let mut start = s.len();
-    for (index, _) in s.grapheme_indices(true).rev() {
-        let candidate = format!("{}{}", marker, &s[index..]);
-        if candidate.width() > max_width {
-            break;
-        }
-        start = index;
-    }
+    let budget = max_width - marker.len();
+    let starts: Vec<usize> = s.grapheme_indices(true).map(|(i, _)| i).collect();
+    let pos = starts.partition_point(|&start| s[start..].width() > budget);
+    let start = starts.get(pos).copied().unwrap_or(s.len());
     format!("{}{}", marker, &s[start..])
 }
 
@@ -718,6 +709,9 @@ mod coverage_tests {
         assert_eq!(truncate_end_by_width("xye\u{301}zzz", 5), "xy...");
         assert_eq!(truncate_start_by_width("xye\u{301}", 2), "ye\u{301}");
         assert_eq!(truncate_start_by_width("zzzzye\u{301}", 5), "...ye\u{301}");
+        // When even a single grapheme + "..." exceeds max_width, only "..." fits.
+        assert_eq!(truncate_end_by_width("😀😀😀", 4), "...");
+        assert_eq!(truncate_start_by_width("😀😀😀", 4), "...");
     }
 
     #[test]
