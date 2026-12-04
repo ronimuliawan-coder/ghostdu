@@ -62,11 +62,12 @@ pub fn is_btrfs(path: &Path) -> bool {
         Ok(c) => c,
         Err(_) => return false,
     };
-    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statfs(cpath.as_ptr(), &mut stat) } != 0 {
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::statfs(cpath.as_ptr(), stat.as_mut_ptr()) } != 0 {
         return false;
     }
-    stat.f_type as u32 == BTRFS_SUPER_MAGIC
+    // SAFETY: `libc::statfs` populates `stat` when returning 0.
+    unsafe { stat.assume_init_ref() }.f_type as u32 == BTRFS_SUPER_MAGIC
 }
 
 /// `(shared_bytes, exclusive_bytes)` as logical extent lengths (not a reclaim
