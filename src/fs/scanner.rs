@@ -1295,6 +1295,48 @@ mod coverage_tests {
     }
 
     #[test]
+    fn unsearchable_dir_records_child_metadata_error() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("list_only");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("secret.txt"), "x").unwrap();
+        struct Restore<'a>(&'a Path);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut perms) = std::fs::metadata(self.0).map(|m| m.permissions()) {
+                    perms.set_mode(0o755);
+                    let _ = std::fs::set_permissions(self.0, perms);
+                }
+            }
+        }
+        let _restore = Restore(&sub);
+        let mut perms = std::fs::metadata(&sub).unwrap().permissions();
+        // Read without execute allows read_dir while causing fstatat on children to fail.
+        perms.set_mode(0o400);
+        std::fs::set_permissions(&sub, perms).unwrap();
+
+        let root = scan_directory(dir.path(), None, stop()).unwrap();
+        let sub_entry = root
+            .children
+            .iter()
+            .find(|e| e.name == "list_only")
+            .unwrap();
+        let secret = sub_entry
+            .children
+            .iter()
+            .find(|e| e.name == "secret.txt")
+            .unwrap();
+        assert!(secret.has_err);
+        assert!(!secret.is_complete);
+        assert!(!sub_entry.is_complete);
+        assert!(!root.is_complete);
+    }
+
+    #[test]
     fn truncated_scans_mark_totals_incomplete() {
         let dir = tempfile::tempdir().unwrap();
         let nested = dir.path().join("outer").join("inner");
