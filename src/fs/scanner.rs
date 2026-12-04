@@ -1,13 +1,13 @@
 use crate::fs::entry::{DeleteSafety, FileEntry};
 use crate::ghost::{classify_path, classify_safety, is_virtual_fs_path};
-use crossbeam_channel::Sender;
+use crossbeam_channel::{unbounded, Sender};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -47,6 +47,464 @@ fn sort_children(children: &mut [FileEntry]) {
     });
 }
 
+fn make_dir_node(name: String, path: PathBuf, meta: &fs::Metadata) -> FileEntry {
+    let ghost = classify_path(&path);
+    let safety = classify_safety(&path, ghost);
+    let mut node = FileEntry::new_dir(name, path, meta.dev(), meta.ino(), ghost, safety);
+    // A directory's own inode can claim blocks (routinely on ext4, and on
+    // btrfs with many entries). Seed it so aggregation covers container blocks.
+    node.disk_usage = meta.blocks() * 512;
+    let mtime = mtime_secs(meta);
+    node.mtime_secs = mtime;
+    node.own_mtime_secs = mtime;
+    node
+}
+
+fn make_err_entry(name: String, path: PathBuf) -> FileEntry {
+    let ghost = classify_path(&path);
+    let safety = classify_safety(&path, ghost);
+    let mut entry = FileEntry::new_file(name, path, 0, 0, false, 0, 0, ghost, safety);
+    entry.has_err = true;
+    entry.is_complete = false;
+    entry
+}
+
+fn build_file_entry(path: PathBuf, meta: &fs::Metadata, is_duplicate_hardlink: bool) -> FileEntry {
+    let dev = meta.dev();
+    let ino = meta.ino();
+    let is_symlink = meta.is_symlink();
+    let apparent_size = meta.len();
+    let disk_usage = meta.blocks() * 512;
+    let ghost_kind = classify_path(&path);
+    let delete_safety = classify_safety(&path, ghost_kind);
+    let (counted_size, counted_disk) = if is_duplicate_hardlink {
+        (0, 0)
+    } else {
+        (apparent_size, disk_usage)
+    };
+
+    let mut file_node = FileEntry::new_file(
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        path,
+        apparent_size,
+        disk_usage,
+        is_symlink,
+        dev,
+        ino,
+        ghost_kind,
+        delete_safety,
+    );
+    file_node.size = counted_size;
+    file_node.disk_usage = counted_disk;
+    let file_mtime = mtime_secs(meta);
+    file_node.mtime_secs = file_mtime;
+    file_node.own_mtime_secs = file_mtime;
+    // Any unselected or unseen link can retain the inode blocks.
+    if meta.nlink() > 1 {
+        file_node.reclaimable = 0;
+        file_node.safe_reclaimable = 0;
+    }
+    if is_duplicate_hardlink {
+        file_node.safe_items = 0;
+    }
+    file_node
+}
+
+fn apply_aggregates(parent_entry: &mut FileEntry, mut sub_entries: Vec<FileEntry>) {
+    let mut total_size = 0u64;
+    let mut total_disk = parent_entry.disk_usage;
+    let mut total_reclaimable = 0u64;
+    let mut total_items = 0usize;
+    let mut total_safe_reclaimable = 0u64;
+    let mut total_safe_items = 0usize;
+    let mut all_complete = parent_entry.is_complete;
+    let mut newest_child = 0i64;
+
+    for child in &sub_entries {
+        total_size = total_size.saturating_add(child.size);
+        total_disk = total_disk.saturating_add(child.disk_usage);
+        total_reclaimable = total_reclaimable.saturating_add(child.reclaimable);
+        total_items = total_items.saturating_add(child.items_count);
+        total_safe_reclaimable =
+            total_safe_reclaimable.saturating_add(child.safe_reclaimable_bytes());
+        total_safe_items = total_safe_items.saturating_add(child.safe_items_count());
+        all_complete &= child.is_complete;
+        newest_child = newest_child.max(child.mtime_secs);
+    }
+
+    parent_entry.size = total_size;
+    parent_entry.disk_usage = total_disk;
+    parent_entry.reclaimable = total_reclaimable;
+    parent_entry.items_count = total_items + 1;
+    // Reseed from the directory's own mtime so full rescans recompute identically.
+    parent_entry.mtime_secs = parent_entry.own_mtime_secs.max(newest_child);
+    parent_entry.is_complete = all_complete;
+    if parent_entry.delete_safety == DeleteSafety::Safe {
+        parent_entry.safe_reclaimable = total_reclaimable;
+        parent_entry.safe_items = 1;
+    } else {
+        parent_entry.safe_reclaimable = total_safe_reclaimable;
+        parent_entry.safe_items = total_safe_items;
+    }
+    sort_children(&mut sub_entries);
+    parent_entry.children = sub_entries;
+}
+
+fn emit_progress_if_due(
+    progress_tx: &Option<Sender<ScanProgress>>,
+    last_progress: &Mutex<Option<Instant>>,
+    total_files: u64,
+    bytes_scanned: u64,
+    current_path: &Path,
+) {
+    if total_files.is_multiple_of(200) {
+        if let Some(ref tx) = progress_tx {
+            if let Ok(mut last) = last_progress.lock() {
+                let now = Instant::now();
+                if last.is_none_or(|prev| throttle_progress(total_files, prev, now)) {
+                    *last = Some(now);
+                    let _ = tx.send(ScanProgress {
+                        files_scanned: total_files,
+                        bytes_scanned,
+                        current_path: current_path.to_path_buf(),
+                        is_finished: false,
+                    });
+                }
+            }
+        }
+    }
+}
+
+const DIR_SHARDS: usize = 64;
+
+struct ShardedDirInodes {
+    shards: [Mutex<HashSet<(u64, u64)>>; DIR_SHARDS],
+}
+
+impl ShardedDirInodes {
+    fn new(root_dev: u64, root_ino: u64) -> Self {
+        let this = Self {
+            shards: std::array::from_fn(|_| Mutex::new(HashSet::new())),
+        };
+        this.insert(root_dev, root_ino);
+        this
+    }
+
+    fn insert(&self, dev: u64, ino: u64) -> bool {
+        let mixed = dev.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ino;
+        let idx = (mixed.wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 58) as usize;
+        self.shards[idx]
+            .lock()
+            .expect("directory inode set poisoned")
+            .insert((dev, ino))
+    }
+}
+
+struct DirJob {
+    dir_id: usize,
+    path: PathBuf,
+    depth: usize,
+}
+
+struct RawDir {
+    files: Vec<FileEntry>,
+    multi_nlinks: Vec<usize>,
+    dirs: Vec<(Option<usize>, FileEntry)>,
+    has_err: bool,
+    is_complete: bool,
+    own_incomplete: bool,
+}
+
+impl RawDir {
+    fn stopped(
+        files: Vec<FileEntry>,
+        multi_nlinks: Vec<usize>,
+        dirs: Vec<(Option<usize>, FileEntry)>,
+    ) -> Self {
+        Self {
+            files,
+            multi_nlinks,
+            dirs,
+            has_err: false,
+            is_complete: false,
+            own_incomplete: true,
+        }
+    }
+
+    fn failed() -> Self {
+        Self {
+            files: Vec::new(),
+            multi_nlinks: Vec::new(),
+            dirs: Vec::new(),
+            has_err: true,
+            is_complete: false,
+            own_incomplete: true,
+        }
+    }
+}
+
+struct ParallelScanCtx<'a> {
+    root_dev: u64,
+    options: &'a ScannerOptions,
+    mount_points: &'a HashSet<PathBuf>,
+    seen_dirs: ShardedDirInodes,
+    any_hardlink: AtomicBool,
+    next_dir_id: AtomicUsize,
+    pending: AtomicUsize,
+    progress_tx: &'a Option<Sender<ScanProgress>>,
+    stop_signal: &'a AtomicBool,
+    files_counter: &'a AtomicU64,
+    bytes_counter: &'a AtomicU64,
+    last_progress: &'a Mutex<Option<Instant>>,
+}
+
+struct ScanDirCtx<'a> {
+    root_dev: u64,
+    options: &'a ScannerOptions,
+    mount_points: &'a HashSet<PathBuf>,
+    stop_signal: &'a AtomicBool,
+    progress_tx: &'a Option<Sender<ScanProgress>>,
+    files_counter: &'a AtomicU64,
+    bytes_counter: &'a AtomicU64,
+    last_progress: &'a Mutex<Option<Instant>>,
+}
+
+struct ParallelHandle<'a, F>(&'a ParallelScanCtx<'a>, usize, F);
+
+struct SerialHandle<'a> {
+    root_dev: u64,
+    options: &'a ScannerOptions,
+    depth: usize,
+    mount_points: &'a HashSet<PathBuf>,
+    seen_inodes: &'a mut HashSet<(u64, u64)>,
+}
+
+impl SerialHandle<'_> {
+    fn descend(&mut self, path: &Path, dir_node: &mut FileEntry) {
+        scan_dir_recursive(
+            path,
+            dir_node,
+            self.root_dev,
+            self.options,
+            self.depth + 1,
+            self.mount_points,
+            self.seen_inodes,
+        );
+    }
+}
+
+enum ScanMode<'a, F> {
+    Parallel(ParallelHandle<'a, F>),
+    Serial(SerialHandle<'a>),
+}
+
+impl<F: FnMut(DirJob)> ScanMode<'_, F> {
+    fn handle_dir(
+        &mut self,
+        should_descend: bool,
+        path: PathBuf,
+        mut dir_node: FileEntry,
+    ) -> (Option<usize>, FileEntry) {
+        let (dev, ino) = (dir_node.dev, dir_node.ino);
+        match self {
+            ScanMode::Parallel(p) => {
+                let child_id = if should_descend && p.0.seen_dirs.insert(dev, ino) {
+                    let dir_id = p.0.next_dir_id.fetch_add(1, Ordering::Relaxed);
+                    let job = DirJob {
+                        dir_id,
+                        path,
+                        depth: p.1 + 1,
+                    };
+                    (p.2)(job);
+                    Some(dir_id)
+                } else {
+                    dir_node.is_complete = false;
+                    None
+                };
+                (child_id, dir_node)
+            }
+            ScanMode::Serial(s) => {
+                if should_descend && s.seen_inodes.insert((dev, ino)) {
+                    s.descend(&path, &mut dir_node);
+                } else {
+                    dir_node.is_complete = false;
+                }
+                (None, dir_node)
+            }
+        }
+    }
+}
+
+fn should_descend_dir(ctx: &ScanDirCtx<'_>, path: &Path, dev: u64, depth: usize) -> bool {
+    let cross = dev != ctx.root_dev || ctx.mount_points.contains(path);
+    let within_depth = ctx.options.max_depth.is_none_or(|max| depth + 1 < max);
+    (ctx.options.cross_mounts || !cross) && within_depth
+}
+
+fn record_scanned_item(ctx: &ScanDirCtx<'_>, disk_usage: u64, path: &Path) {
+    let files = ctx.files_counter.fetch_add(1, Ordering::Relaxed) + 1;
+    let bytes = ctx.bytes_counter.fetch_add(disk_usage, Ordering::Relaxed) + disk_usage;
+    emit_progress_if_due(ctx.progress_tx, ctx.last_progress, files, bytes, path);
+}
+
+fn scan_one_dir<F: FnMut(DirJob)>(
+    dir_path: &Path,
+    depth: usize,
+    ctx: &ScanDirCtx<'_>,
+    mode: &mut ScanMode<'_, F>,
+) -> RawDir {
+    if ctx.stop_signal.load(Ordering::Relaxed) {
+        return RawDir::stopped(Vec::new(), Vec::new(), Vec::new());
+    }
+
+    let Ok(entries) = fs::read_dir(dir_path) else {
+        return RawDir::failed();
+    };
+
+    let mut files = Vec::new();
+    let mut multi_nlinks = Vec::new();
+    let mut dirs = Vec::new();
+
+    for entry_res in entries {
+        if ctx.stop_signal.load(Ordering::Relaxed) {
+            return RawDir::stopped(files, multi_nlinks, dirs);
+        }
+
+        let entry = match entry_res {
+            Ok(e) => e,
+            // Defensive: getdents failing mid-iteration is a kernel-level race window.
+            #[cfg(not(tarpaulin_include))]
+            Err(_) => {
+                return RawDir {
+                    files,
+                    multi_nlinks,
+                    dirs,
+                    has_err: true,
+                    is_complete: false,
+                    own_incomplete: true,
+                };
+            }
+        };
+
+        let path = entry.path();
+        if !is_virtual_fs_path(&path) && !is_excluded(&path, &ctx.options.excludes) {
+            match entry.metadata() {
+                Err(_) => {
+                    files.push(make_err_entry(
+                        entry.file_name().to_string_lossy().into_owned(),
+                        path,
+                    ));
+                }
+                Ok(meta) => {
+                    let (dev, ino) = (meta.dev(), meta.ino());
+                    let is_dir = meta.is_dir() && !meta.is_symlink();
+                    record_scanned_item(ctx, meta.blocks() * 512, &path);
+
+                    if is_dir {
+                        let file_name = entry.file_name().to_string_lossy().into_owned();
+                        let dir_node = make_dir_node(file_name, path.clone(), &meta);
+                        let descend = should_descend_dir(ctx, &path, dev, depth);
+                        dirs.push(mode.handle_dir(descend, path, dir_node));
+                    } else {
+                        let multi_nlink = meta.nlink() > 1;
+                        let mut dup = false;
+                        if multi_nlink {
+                            match mode {
+                                ScanMode::Parallel(p) => {
+                                    p.0.any_hardlink.store(true, Ordering::Relaxed);
+                                    multi_nlinks.push(files.len());
+                                }
+                                ScanMode::Serial(s) => dup = !s.seen_inodes.insert((dev, ino)),
+                            }
+                        }
+                        files.push(build_file_entry(path, &meta, dup));
+                    }
+                }
+            }
+        }
+    }
+
+    RawDir {
+        files,
+        multi_nlinks,
+        dirs,
+        has_err: false,
+        is_complete: true,
+        own_incomplete: false,
+    }
+}
+
+fn scan_dir_parallel<F: FnMut(DirJob)>(
+    dir_path: &Path,
+    depth: usize,
+    ctx: &ParallelScanCtx<'_>,
+    enqueue: F,
+) -> RawDir {
+    let dir_ctx = ScanDirCtx {
+        root_dev: ctx.root_dev,
+        options: ctx.options,
+        mount_points: ctx.mount_points,
+        stop_signal: ctx.stop_signal,
+        progress_tx: ctx.progress_tx,
+        files_counter: ctx.files_counter,
+        bytes_counter: ctx.bytes_counter,
+        last_progress: ctx.last_progress,
+    };
+    let mut mode = ScanMode::Parallel(ParallelHandle(ctx, depth, enqueue));
+    scan_one_dir(dir_path, depth, &dir_ctx, &mut mode)
+}
+
+fn assemble_tree(
+    dir_id: usize,
+    entry: &mut FileEntry,
+    nodes: &mut [Option<RawDir>],
+    mut seen_hardlinks: Option<&mut HashSet<(u64, u64)>>,
+) {
+    let Some(mut raw) = nodes.get_mut(dir_id).and_then(Option::take) else {
+        entry.is_complete = false;
+        return;
+    };
+    entry.has_err |= raw.has_err;
+    entry.is_complete &= raw.is_complete;
+    entry.own_incomplete |= raw.own_incomplete;
+
+    if !raw.multi_nlinks.is_empty() {
+        if let Some(ref mut seen) = seen_hardlinks {
+            // Canonical name ordering guarantees deterministic hardlink attribution
+            // across runs regardless of worker timing or filesystem readdir order.
+            let files = &raw.files;
+            raw.multi_nlinks
+                .sort_by(|&a, &b| files[a].name.cmp(&files[b].name));
+            for idx in raw.multi_nlinks {
+                let file = &mut raw.files[idx];
+                if !seen.insert((file.dev, file.ino)) {
+                    file.size = 0;
+                    file.disk_usage = 0;
+                    file.reclaimable = 0;
+                    file.safe_reclaimable = 0;
+                    file.safe_items = 0;
+                }
+            }
+        }
+    }
+    if seen_hardlinks.is_some() && raw.dirs.len() > 1 {
+        raw.dirs.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+    }
+
+    let mut assembled = raw.files;
+    assembled.reserve(raw.dirs.len());
+    for (child_id, mut dir_entry) in raw.dirs {
+        if let Some(id) = child_id {
+            assemble_tree(id, &mut dir_entry, nodes, seen_hardlinks.as_deref_mut());
+        }
+        assembled.push(dir_entry);
+    }
+    apply_aggregates(entry, assembled);
+}
+
 pub fn scan_directory(
     root_path: &Path,
     progress_tx: Option<Sender<ScanProgress>>,
@@ -76,22 +534,11 @@ pub fn scan_directory_with_options(
     let root_dev = root_meta.dev();
     let root_ino = root_meta.ino();
 
-    let ghost = classify_path(&canonical);
-    let safety = classify_safety(&canonical, ghost);
-    let mut root_entry = FileEntry::new_dir(
-        canonical
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "/".to_string()),
-        canonical.clone(),
-        root_dev,
-        root_ino,
-        ghost,
-        safety,
-    );
-    root_entry.disk_usage = root_meta.blocks() * 512;
-    root_entry.mtime_secs = mtime_secs(&root_meta);
-    root_entry.own_mtime_secs = mtime_secs(&root_meta);
+    let root_name = canonical
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "/".to_string());
+    let mut root_entry = make_dir_node(root_name, canonical.clone(), &root_meta);
 
     let mount_points = if options.cross_mounts {
         HashSet::new()
@@ -101,34 +548,87 @@ pub fn scan_directory_with_options(
         parse_mount_points(&mountinfo)
     };
 
-    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
-    seen_inodes.insert((root_dev, root_ino));
-    let files_counter = Arc::new(AtomicU64::new(0));
-    let bytes_counter = Arc::new(AtomicU64::new(0));
-    let last_progress = Arc::new(Mutex::new(Instant::now()));
+    let files_counter = AtomicU64::new(0);
+    let bytes_counter = AtomicU64::new(0);
+    let last_progress = Mutex::new(None);
 
     // A zero depth budget lists the root alone; children would exceed it.
     if options.max_depth != Some(0) {
-        scan_dir_recursive(
-            &canonical,
-            &mut root_entry,
+        let ctx = ParallelScanCtx {
             root_dev,
-            &options,
-            0,
-            &mount_points,
-            &mut seen_inodes,
-            &progress_tx,
-            &stop_signal,
-            &files_counter,
-            &bytes_counter,
-            &last_progress,
-        );
+            options: &options,
+            mount_points: &mount_points,
+            seen_dirs: ShardedDirInodes::new(root_dev, root_ino),
+            any_hardlink: AtomicBool::new(false),
+            next_dir_id: AtomicUsize::new(1),
+            pending: AtomicUsize::new(0),
+            progress_tx: &progress_tx,
+            stop_signal: &stop_signal,
+            files_counter: &files_counter,
+            bytes_counter: &bytes_counter,
+            last_progress: &last_progress,
+        };
+
+        let (job_tx, job_rx) = unbounded::<Option<DirJob>>();
+        let root_raw = scan_dir_parallel(&canonical, 0, &ctx, |job| {
+            ctx.pending.fetch_add(1, Ordering::Relaxed);
+            let _ = job_tx.send(Some(job));
+        });
+
+        let mut all_nodes = vec![Some(root_raw)];
+        if ctx.pending.load(Ordering::Relaxed) > 0 {
+            let worker_count = std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(4)
+                .clamp(2, 8);
+            let worker_results: Vec<Vec<(usize, RawDir)>> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(worker_count);
+                for _ in 0..worker_count {
+                    let rx = &job_rx;
+                    let tx = &job_tx;
+                    let ctx_ref = &ctx;
+                    handles.push(s.spawn(move || {
+                        let mut local = Vec::new();
+                        while let Ok(Some(job)) = rx.recv() {
+                            let raw = scan_dir_parallel(&job.path, job.depth, ctx_ref, |sub| {
+                                ctx_ref.pending.fetch_add(1, Ordering::Relaxed);
+                                let _ = tx.send(Some(sub));
+                            });
+                            local.push((job.dir_id, raw));
+                            if ctx_ref.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                for _ in 0..worker_count {
+                                    let _ = tx.send(None);
+                                }
+                            }
+                        }
+                        local
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("scanner worker panicked"))
+                    .collect()
+            });
+
+            let total_dirs = ctx.next_dir_id.load(Ordering::Acquire);
+            all_nodes.resize_with(total_dirs, || None);
+            for batch in worker_results {
+                for (id, raw) in batch {
+                    all_nodes[id] = Some(raw);
+                }
+            }
+        }
+
+        let mut seen_hardlinks = if ctx.any_hardlink.load(Ordering::Acquire) {
+            Some(HashSet::new())
+        } else {
+            None
+        };
+        assemble_tree(0, &mut root_entry, &mut all_nodes, seen_hardlinks.as_mut());
     } else {
         // The root's own totals cover none of its children.
         root_entry.is_complete = false;
     }
-    // Sort root children descending by disk usage
-    sort_children(&mut root_entry.children);
 
     if let Some(ref tx) = progress_tx {
         let _ = tx.send(ScanProgress {
@@ -148,7 +648,6 @@ fn throttle_progress(total_files: u64, last: Instant, now: Instant) -> bool {
     total_files.is_multiple_of(200) && now.saturating_duration_since(last).as_millis() >= 50
 }
 
-#[allow(clippy::too_many_arguments, clippy::only_used_in_recursion)]
 fn scan_dir_recursive(
     dir_path: &Path,
     parent_entry: &mut FileEntry,
@@ -157,207 +656,37 @@ fn scan_dir_recursive(
     depth: usize,
     mount_points: &HashSet<PathBuf>,
     seen_inodes: &mut HashSet<(u64, u64)>,
-    progress_tx: &Option<Sender<ScanProgress>>,
-    stop_signal: &Arc<AtomicBool>,
-    files_counter: &Arc<AtomicU64>,
-    bytes_counter: &Arc<AtomicU64>,
-    last_progress: &Arc<Mutex<Instant>>,
 ) {
-    if stop_signal.load(Ordering::Relaxed) {
-        return;
-    }
-
-    let read_res = fs::read_dir(dir_path);
-    let entries = match read_res {
-        Ok(e) => e,
-        Err(_) => {
-            parent_entry.has_err = true;
-            parent_entry.is_complete = false;
-            parent_entry.own_incomplete = true;
-            return;
-        }
+    let dummy_files = AtomicU64::new(0);
+    let dummy_bytes = AtomicU64::new(0);
+    let dummy_last = Mutex::new(None);
+    let dummy_stop = AtomicBool::new(false);
+    let dir_ctx = ScanDirCtx {
+        root_dev,
+        options,
+        mount_points,
+        stop_signal: &dummy_stop,
+        progress_tx: &None,
+        files_counter: &dummy_files,
+        bytes_counter: &dummy_bytes,
+        last_progress: &dummy_last,
     };
-
-    let mut sub_entries = Vec::new();
-
-    for entry_res in entries {
-        if stop_signal.load(Ordering::Relaxed) {
-            return;
-        }
-
-        let entry = match entry_res {
-            Ok(e) => e,
-            // Defensive: getdents failing mid-iteration is a kernel-level race
-            // window (an unlinked-but-open directory still reads fine), so it
-            // cannot be triggered deterministically in-process. Excluded from
-            // line coverage; the sibling metadata race is stress-tested.
-            #[cfg(not(tarpaulin_include))]
-            Err(_) => {
-                parent_entry.has_err = true;
-                parent_entry.is_complete = false;
-                parent_entry.own_incomplete = true;
-                continue;
-            }
-        };
-
-        let path = entry.path();
-
-        // 1. Zero-flag smart filtering: automatically skip virtual/kernel filesystems
-        if is_virtual_fs_path(&path) {
-            continue;
-        }
-
-        // 2. User exclusions (--exclude): skip the entry and its whole subtree
-        if is_excluded(&path, &options.excludes) {
-            continue;
-        }
-
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(_) => {
-                let ghost = classify_path(&path);
-                let safety = classify_safety(&path, ghost);
-                let mut err_entry = FileEntry::new_file(
-                    entry.file_name().to_string_lossy().into_owned(),
-                    path,
-                    0,
-                    0,
-                    false,
-                    0,
-                    0,
-                    ghost,
-                    safety,
-                );
-                err_entry.has_err = true;
-                err_entry.is_complete = false;
-                sub_entries.push(err_entry);
-                continue;
-            }
-        };
-
-        let dev = meta.dev();
-        let ino = meta.ino();
-        let is_symlink = meta.is_symlink();
-        let is_dir = meta.is_dir() && !is_symlink;
-        let disk_usage = meta.blocks() * 512;
-
-        // Progress counter update
-        let total_files = files_counter.fetch_add(1, Ordering::Relaxed) + 1;
-        bytes_counter.fetch_add(disk_usage, Ordering::Relaxed);
-
-        // Send throttled progress update every ~50ms or every 200 items.
-        // The cadence decision is a pure function (unit-tested below) so no
-        // test depends on wall-clock scan speed.
-        if total_files.is_multiple_of(200) {
-            if let Some(ref tx) = progress_tx {
-                if let Ok(mut last) = last_progress.lock() {
-                    if throttle_progress(total_files, *last, Instant::now()) {
-                        *last = Instant::now();
-                        let _ = tx.send(ScanProgress {
-                            files_scanned: total_files,
-                            bytes_scanned: bytes_counter.load(Ordering::Relaxed),
-                            current_path: path.clone(),
-                            is_finished: false,
-                        });
-                    }
-                }
-            }
-        }
-
-        if is_dir {
-            let file_name = entry.file_name().to_string_lossy().into_owned();
-            let ghost_kind = classify_path(&path);
-            let delete_safety = classify_safety(&path, ghost_kind);
-            let mut dir_node =
-                FileEntry::new_dir(file_name, path.clone(), dev, ino, ghost_kind, delete_safety);
-            // A directory's own inode can claim blocks (routinely on ext4,
-            // and on btrfs with many entries). `new_dir` starts at zero, so
-            // seed it: otherwise the aggregate below reports only children and
-            // a fully scanned directory can read as smaller than it occupies.
-            dir_node.disk_usage = meta.blocks() * 512;
-            dir_node.mtime_secs = mtime_secs(&meta);
-            dir_node.own_mtime_secs = mtime_secs(&meta);
-
-            // mountinfo also identifies bind mounts whose device matches the root.
-            let is_cross_mount = dev != root_dev || mount_points.contains(&path);
-            // Directory identities prevent cycles and repeated traversal via bind aliases.
-            // Depth cap keeps large trees explorable; totals cover scanned entries only.
-            // max_depth counts listed levels below the root (1 = top level only).
-            let within_depth = options.max_depth.is_none_or(|max| depth + 1 < max);
-            let descended = (options.cross_mounts || !is_cross_mount)
-                && within_depth
-                && seen_inodes.insert((dev, ino));
-            if descended {
-                scan_dir_recursive(
-                    &path,
-                    &mut dir_node,
-                    root_dev,
-                    options,
-                    depth + 1,
-                    mount_points,
-                    seen_inodes,
-                    progress_tx,
-                    stop_signal,
-                    files_counter,
-                    bytes_counter,
-                    last_progress,
-                );
-            } else {
-                // A mount boundary, depth cap, cycle or bind alias stopped
-                // descent: this node's totals exclude everything below it.
-                dir_node.is_complete = false;
-            }
-
-            // Sort child entries descending by disk usage
-            sort_children(&mut dir_node.children);
-
-            sub_entries.push(dir_node);
-        } else {
-            sub_entries.push(file_entry(path, &meta, seen_inodes));
-        }
+    let mut mode: ScanMode<'_, fn(DirJob)> = ScanMode::Serial(SerialHandle {
+        root_dev,
+        options,
+        depth,
+        mount_points,
+        seen_inodes,
+    });
+    let mut raw = scan_one_dir(dir_path, depth, &dir_ctx, &mut mode);
+    parent_entry.has_err |= raw.has_err;
+    parent_entry.is_complete &= raw.is_complete;
+    parent_entry.own_incomplete |= raw.own_incomplete;
+    raw.files.reserve(raw.dirs.len());
+    for (_, dir_entry) in raw.dirs {
+        raw.files.push(dir_entry);
     }
-
-    // Aggregate values for parent_entry. `total_disk` starts from the
-    // directory's own inode allocation, seeded by the caller, so the total
-    // covers the directory itself as well as its scanned children.
-    let mut total_size = 0u64;
-    let mut total_disk = parent_entry.disk_usage;
-    let mut total_reclaimable = 0u64;
-    let mut total_items = 0usize;
-    let mut total_safe_reclaimable = 0u64;
-    let mut total_safe_items = 0usize;
-    let mut all_complete = parent_entry.is_complete;
-
-    for child in &sub_entries {
-        total_size = total_size.saturating_add(child.size);
-        total_disk = total_disk.saturating_add(child.disk_usage);
-        total_reclaimable = total_reclaimable.saturating_add(child.reclaimable);
-        total_items = total_items.saturating_add(child.items_count);
-        total_safe_reclaimable =
-            total_safe_reclaimable.saturating_add(child.safe_reclaimable_bytes());
-        total_safe_items = total_safe_items.saturating_add(child.safe_items_count());
-        all_complete &= child.is_complete;
-    }
-
-    parent_entry.size = total_size;
-    parent_entry.disk_usage = total_disk;
-    parent_entry.reclaimable = total_reclaimable;
-    parent_entry.items_count = total_items + 1; // plus the directory itself
-                                                // Directory staleness follows its newest content: the directory inode
-                                                // itself only changes on entry add/remove, not on child edits.
-    let newest_child = sub_entries.iter().map(|c| c.mtime_secs).fold(0, Ord::max);
-    // Reseed from the directory's own mtime (not the stored aggregate) so a
-    // full rescan recomputes the same value from scratch.
-    parent_entry.mtime_secs = parent_entry.own_mtime_secs.max(newest_child);
-    parent_entry.is_complete = all_complete;
-    if parent_entry.delete_safety == DeleteSafety::Safe {
-        parent_entry.safe_reclaimable = total_reclaimable;
-        parent_entry.safe_items = 1;
-    } else {
-        parent_entry.safe_reclaimable = total_safe_reclaimable;
-        parent_entry.safe_items = total_safe_items;
-    }
-    parent_entry.children = sub_entries;
+    apply_aggregates(parent_entry, raw.files);
 }
 
 /// Unix seconds of `meta` mtime for the age heatmap; 0 (unknown) when
@@ -368,61 +697,6 @@ fn mtime_secs(meta: &fs::Metadata) -> i64 {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
-}
-
-fn file_entry(
-    path: PathBuf,
-    meta: &fs::Metadata,
-    seen_inodes: &mut HashSet<(u64, u64)>,
-) -> FileEntry {
-    let dev = meta.dev();
-    let ino = meta.ino();
-    let is_symlink = meta.is_symlink();
-    let apparent_size = meta.len();
-    let disk_usage = meta.blocks() * 512;
-    let ghost_kind = classify_path(&path);
-    let delete_safety = classify_safety(&path, ghost_kind);
-    // Regular file or symlink
-    let is_duplicate_hardlink = meta.nlink() > 1 && !seen_inodes.insert((dev, ino));
-
-    // If duplicate hardlink, don't double count for parent aggregates
-    let (counted_size, counted_disk) = if is_duplicate_hardlink {
-        (0, 0)
-    } else {
-        (apparent_size, disk_usage)
-    };
-
-    let mut file_node = FileEntry::new_file(
-        path.file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-        path,
-        apparent_size,
-        disk_usage,
-        is_symlink,
-        dev,
-        ino,
-        ghost_kind,
-        delete_safety,
-    );
-
-    // Store counted size for aggregation
-    file_node.size = counted_size;
-    file_node.disk_usage = counted_disk;
-    file_node.mtime_secs = mtime_secs(meta);
-    file_node.own_mtime_secs = mtime_secs(meta);
-    // Any unselected or unseen link can retain the inode blocks.
-    if meta.nlink() > 1 {
-        file_node.reclaimable = 0;
-        file_node.safe_reclaimable = 0;
-    }
-    if is_duplicate_hardlink {
-        file_node.safe_reclaimable = 0;
-        file_node.safe_items = 0;
-    }
-
-    file_node
 }
 
 /// Refresh one failed target without reading sibling subtrees. Preserve the original
@@ -438,23 +712,17 @@ pub(crate) fn rescan_entry(
 ) -> std::io::Result<FileEntry> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_dir() {
-        return Ok(file_entry(path.to_path_buf(), &meta, seen_inodes));
+        let dup = meta.nlink() > 1 && !seen_inodes.insert((meta.dev(), meta.ino()));
+        return Ok(build_file_entry(path.to_path_buf(), &meta, dup));
     }
-    let ghost = classify_path(path);
-    let mut entry = FileEntry::new_dir(
+    let mut entry = make_dir_node(
         path.file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned(),
         path.to_path_buf(),
-        meta.dev(),
-        meta.ino(),
-        ghost,
-        classify_safety(path, ghost),
+        &meta,
     );
-    entry.disk_usage = meta.blocks() * 512;
-    entry.mtime_secs = mtime_secs(&meta);
-    entry.own_mtime_secs = mtime_secs(&meta);
     let mounts = parse_mount_points(&fs::read("/proc/self/mountinfo")?);
     if meta.dev() == root_dev
         && !mounts.contains(path)
@@ -471,13 +739,7 @@ pub(crate) fn rescan_entry(
             base_depth,
             &mounts,
             seen_inodes,
-            &None,
-            &Arc::new(AtomicBool::new(false)),
-            &Arc::new(AtomicU64::new(0)),
-            &Arc::new(AtomicU64::new(0)),
-            &Arc::new(Mutex::new(Instant::now())),
         );
-        sort_children(&mut entry.children);
     } else {
         // The rescan stopped at the same boundary a full scan would hit.
         entry.is_complete = false;
@@ -1125,5 +1387,94 @@ mod race_tests {
             }
             check(&root, &mut seen);
         }
+    }
+
+    #[test]
+    fn parallel_scan_hardlinks_cancellation_and_missing_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub_a = dir.path().join("a");
+        let sub_b = dir.path().join("b");
+        std::fs::create_dir(&sub_a).unwrap();
+        std::fs::create_dir(&sub_b).unwrap();
+        let f_b = sub_b.join("shared.bin");
+        std::fs::write(&f_b, vec![5u8; 8192]).unwrap();
+        std::fs::hard_link(&f_b, sub_a.join("shared.bin")).unwrap();
+        std::fs::hard_link(&f_b, dir.path().join("root_shared.bin")).unwrap();
+
+        let first = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+        let second = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(first.size, 8192);
+        assert_eq!(first.disk_usage, second.disk_usage);
+
+        // Pre-stopped scan returns incomplete root immediately, and mid-scan cancel drains cleanly.
+        let preset_stop = Arc::new(AtomicBool::new(true));
+        let stopped_root = scan_directory(dir.path(), None, preset_stop).unwrap();
+        assert!(!stopped_root.is_complete);
+
+        // Mid-scan cancel triggers both inside a long single-dir loop and across queued subdirs.
+        let mid_dir = tempfile::tempdir().unwrap();
+        let big = mid_dir.path().join("big");
+        std::fs::create_dir(&big).unwrap();
+        for i in 0..4000 {
+            std::fs::write(big.join(format!("f{i}")), "x").unwrap();
+        }
+        let mid_stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let stop_trigger = mid_stop.clone();
+        let canceler = std::thread::spawn(move || {
+            let _ = rx.recv();
+            stop_trigger.store(true, Ordering::Relaxed);
+        });
+        let cancelled = scan_directory(mid_dir.path(), Some(tx), mid_stop).unwrap();
+        canceler.join().unwrap();
+        assert!(!cancelled.is_complete);
+
+        // Excludes skip matching subtrees inside parallel scan, and serial rescan respects depth cap.
+        let excluded = scan_directory_with_options(
+            dir.path(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+            ScannerOptions {
+                excludes: vec!["root_shared".to_string()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(excluded
+            .children
+            .iter()
+            .all(|c| c.name != "root_shared.bin"));
+
+        let dev = fs::symlink_metadata(&sub_a).unwrap().dev();
+        let nested = sub_a.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("inner.bin"), "x").unwrap();
+        let capped = rescan_entry(
+            &sub_a,
+            dev,
+            &mut HashSet::new(),
+            &ScannerOptions {
+                max_depth: Some(1),
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+        let nested_entry = capped.children.iter().find(|c| c.name == "nested").unwrap();
+        assert!(!nested_entry.is_complete);
+        assert!(nested_entry.children.is_empty());
+
+        // Missing RawDir slot marks incomplete rather than panicking.
+        let mut entry = FileEntry::new_dir(
+            "missing".to_string(),
+            PathBuf::from("/missing"),
+            0,
+            0,
+            crate::fs::entry::GhostKind::None,
+            DeleteSafety::UserData,
+        );
+        let mut nodes: Vec<Option<RawDir>> = vec![None];
+        assemble_tree(0, &mut entry, &mut nodes, None);
+        assert!(!entry.is_complete);
     }
 }

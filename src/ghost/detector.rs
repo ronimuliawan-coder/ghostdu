@@ -1,274 +1,187 @@
 use crate::fs::entry::{DeleteSafety, GhostKind};
-use std::ffi::OsStr;
 use std::path::{Component, Path};
 
 /// Case-insensitive ASCII suffix match without allocating a lowercased copy.
-/// `classify_path` runs per scanned entry, so a `to_lowercase()` here adds one
-/// heap allocation per file. Byte comparison is safe (no char-boundary panic).
+/// Byte comparison is safe (no char-boundary panic).
 // ponytail: ASCII-only folding; these ASCII suffixes can't match non-ASCII names either way
 fn has_suffix_ignore_ascii_case(name: &str, suffix: &str) -> bool {
     name.len() >= suffix.len()
         && name.as_bytes()[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
-/// True when a component slice begins at the filesystem root with exactly
-/// these components (e.g. `["var", "log"]` matches `/var/log` and
-/// `/var/log/journal`, never `/home/u/var/log`). Component-exact, so a user
-/// directory named `var` cannot borrow a system location's classification
-/// (audit M4). Takes the caller's component slice: `classify_path` builds one
-/// per entry instead of one per rule (review round 1, Qodo finding 5).
-fn starts_with_segments(components: &[Component<'_>], segments: &[&str]) -> bool {
-    let mut iter = components.iter();
-    match iter.next() {
-        Some(Component::RootDir) => {}
-        _ => return false,
-    }
-    for segment in segments {
-        match iter.next() {
-            Some(component) if component.as_os_str().as_encoded_bytes() == segment.as_bytes() => {}
-            _ => return false,
+struct BestMatch {
+    rank: u8,
+    kind: GhostKind,
+}
+
+impl BestMatch {
+    fn record(&mut self, rank: u8, kind: GhostKind) {
+        if rank < self.rank {
+            self.rank = rank;
+            self.kind = kind;
         }
     }
-    true
 }
 
-/// True when exactly these components appear contiguously anywhere in the
-/// component slice (e.g. `[".local", "share", "Trash"]` matches any user's
-/// trash directory). Segment-exact, so `myvar/lib/docker` or `.docker-backup`
-/// cannot match a dot-directory rule they merely spell (audit M4).
-fn contains_segments(components: &[Component<'_>], segments: &[&str]) -> bool {
-    if segments.is_empty() {
-        return false;
+/// Collects non-root path component byte slices on the stack for paths up to
+/// 64 segments deep (falling back to the heap only for pathological nesting)
+/// and reports whether the path started at `/`.
+fn with_path_segments<R>(path: &Path, f: impl FnOnce(bool, &[&[u8]]) -> R) -> R {
+    const STACK_CAP: usize = 64;
+    let mut stack: [&[u8]; STACK_CAP] = [b""; STACK_CAP];
+    let mut len = 0usize;
+    let mut heap: Vec<&[u8]> = Vec::new();
+    let mut has_root = false;
+
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => has_root = true,
+            _ => {
+                let bytes = comp.as_os_str().as_encoded_bytes();
+                if heap.is_empty() && len < STACK_CAP {
+                    stack[len] = bytes;
+                    len += 1;
+                } else {
+                    if heap.is_empty() {
+                        heap.reserve(STACK_CAP + 8);
+                        heap.extend_from_slice(&stack[..len]);
+                    }
+                    heap.push(bytes);
+                }
+            }
+        }
     }
-    let body = match components {
-        [Component::RootDir, rest @ ..] => rest,
-        all => all,
-    };
-    if segments.len() > body.len() {
-        return false;
+
+    if heap.is_empty() {
+        f(has_root, &stack[..len])
+    } else {
+        f(has_root, &heap)
     }
-    body.windows(segments.len()).any(|window| {
-        window.iter().zip(segments).all(|(component, segment)| {
-            component.as_os_str().as_encoded_bytes() == segment.as_bytes()
-        })
-    })
 }
 
-/// True when any path component starts with `prefix` — for FreeDesktop
-/// `.Trash-<uid>` wastebins, whose name varies by uid and whose contents must
-/// classify as trash even though their own names differ.
-fn any_component_starts_with(path: &Path, prefix: &str) -> bool {
-    path.components().any(|component| {
-        component
-            .as_os_str()
-            .as_encoded_bytes()
-            .starts_with(prefix.as_bytes())
-    })
+/// Evaluates root-anchored rules (`/var/...`, `/run/...`, `/timeshift...`)
+/// once in O(1) slice matches before scanning interior components.
+fn apply_root_prefix_rules(segs: &[&[u8]], file_name: &str, best: &mut BestMatch) {
+    match segs.first().copied() {
+        Some(b"var") => {
+            if segs.starts_with(&[b"var", b"lib", b"systemd", b"coredump"])
+                || segs.starts_with(&[b"var", b"crash"])
+                || file_name.starts_with("core.")
+            {
+                best.record(2, GhostKind::CoreDump);
+            }
+            if segs.starts_with(&[b"var", b"lib", b"docker"]) {
+                let (rank, kind) = match segs.get(3).copied() {
+                    Some(b"overlay2") => (4, GhostKind::DockerOverlay),
+                    Some(b"volumes") => (5, GhostKind::DockerVolume),
+                    Some(b"containers") => (6, GhostKind::DockerContainer),
+                    Some(b"buildkit") => (7, GhostKind::DockerBuildkit),
+                    _ => (8, GhostKind::DockerUser),
+                };
+                best.record(rank, kind);
+            } else if matches!(segs, [b"var", b"run", third, ..] if third.starts_with(b"docker")) {
+                best.record(8, GhostKind::DockerUser);
+            }
+            if segs.starts_with(&[b"var", b"lib", b"flatpak"]) {
+                best.record(10, GhostKind::Flatpak);
+            } else if segs.starts_with(&[b"var", b"lib", b"snapd"]) {
+                best.record(11, GhostKind::SnapPackage);
+            } else if segs.starts_with(&[b"var", b"lib", b"libvirt", b"images"]) {
+                best.record(12, GhostKind::VmOrIso);
+            }
+            if segs.starts_with(&[b"var", b"log"]) {
+                best.record(16, GhostKind::LogFiles);
+            }
+            if segs.starts_with(&[b"var", b"cache", b"pacman", b"pkg"])
+                || segs.starts_with(&[b"var", b"cache", b"apt", b"archives"])
+                || segs.starts_with(&[b"var", b"cache", b"dnf"])
+            {
+                best.record(18, GhostKind::PackageCache);
+            }
+        }
+        Some(b"run") if segs.starts_with(&[b"run", b"timeshift", b"backup"]) => {
+            best.record(3, GhostKind::SystemSnapshot);
+        }
+        Some(b"timeshift") => best.record(3, GhostKind::SystemSnapshot),
+        _ => {}
+    }
 }
 
-pub fn classify_path(path: &Path) -> GhostKind {
-    let path_str = path.to_string_lossy();
-    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    // One component slice per entry feeds every rule; the segment helpers take
-    // it so classification allocates once, not per rule (review round 1).
-    let components: Vec<Component<'_>> = path.components().collect();
+fn classify_dot_cache(
+    tail: &[&[u8]],
+    parent: &[&[u8]],
+    has_root: bool,
+    is_first_dot_cache: bool,
+    best: &mut BestMatch,
+) {
+    match tail.first().copied() {
+        Some(b"torch") if matches!(tail.get(1).copied(), Some(b"hub" | b"checkpoints")) => {
+            best.record(13, GhostKind::AiModel);
+        }
+        Some(
+            b"google-chrome" | b"chromium" | b"BraveSoftware" | b"microsoft-edge" | b"opera"
+            | b"vivaldi",
+        ) => best.record(15, GhostKind::BrowserCache),
+        Some(b"mozilla") if tail.get(1).copied() == Some(b"firefox") => {
+            best.record(15, GhostKind::BrowserCache);
+        }
+        Some(b"yay" | b"paru") => best.record(18, GhostKind::PackageCache),
+        _ => {}
+    }
+    if is_first_dot_cache {
+        let recognized = match tail.first().copied() {
+            None => is_home_cache_root_segs(has_root, parent),
+            Some(next) => RECOGNIZED_CACHE_UNITS
+                .iter()
+                .any(|unit| next == unit.as_bytes()),
+        };
+        if recognized {
+            best.record(19, GhostKind::BuildCache);
+        }
+    }
+}
 
-    // 1. Wastebin / Trash locations (FreeDesktop & mount-point wastebins)
-    if contains_segments(&components, &[".local", "share", "Trash"])
-        || contains_segments(&components, &[".Trash"])
-        || any_component_starts_with(path, ".Trash-")
-        || file_name == ".Trash"
-        || file_name == ".Trashes"
-    {
-        return GhostKind::Trash;
-    }
-
-    // 2. Crash Dumps & Coredumps
-    if starts_with_segments(&components, &["var", "lib", "systemd", "coredump"])
-        || starts_with_segments(&components, &["var", "crash"])
-        || file_name.ends_with(".coredump")
-        || (file_name.starts_with("core.") && starts_with_segments(&components, &["var"]))
-    {
-        return GhostKind::CoreDump;
-    }
-
-    // 3. System Snapshots (Timeshift, Snapper)
-    // Timeshift's store can live on another mount (`/mnt/backup/timeshift`),
-    // so the `timeshift/snapshots` sequence matches anywhere; a lone
-    // `timeshift` component only identifies the root-level store (cubic
-    // review round 6).
-    if starts_with_segments(&components, &["run", "timeshift", "backup"])
-        || contains_segments(&components, &["timeshift", "snapshots"])
-        || starts_with_segments(&components, &["timeshift"])
-        || contains_segments(&components, &[".snapshots"])
-        || file_name == ".snapshots"
-    {
-        return GhostKind::SystemSnapshot;
-    }
-
-    // 4. Docker system locations
-    if starts_with_segments(&components, &["var", "lib", "docker", "overlay2"]) {
-        return GhostKind::DockerOverlay;
-    }
-    if starts_with_segments(&components, &["var", "lib", "docker", "volumes"]) {
-        return GhostKind::DockerVolume;
-    }
-    if starts_with_segments(&components, &["var", "lib", "docker", "containers"]) {
-        return GhostKind::DockerContainer;
-    }
-    if starts_with_segments(&components, &["var", "lib", "docker", "buildkit"]) {
-        return GhostKind::DockerBuildkit;
-    }
-    // The daemon socket is a file named `docker.sock` directly under /var/run,
-    // so the component directly beneath /var/run matches by prefix — searching
-    // the rest of the path for "/docker" would sweep unrelated nested names
-    // like /var/run/work/docker-notes (review round 2, Qodo finding b8a632a2).
-    if starts_with_segments(&components, &["var", "lib", "docker"])
-        || (starts_with_segments(&components, &["var", "run"])
-            && components.len() > 3
-            && components[3]
-                .as_os_str()
-                .as_encoded_bytes()
-                .starts_with(b"docker"))
-    {
-        return GhostKind::DockerUser;
-    }
-
-    // 5. User-space Docker & Podman
-    if contains_segments(&components, &[".local", "share", "docker"])
-        || contains_segments(&components, &[".docker"])
-    {
-        return GhostKind::DockerUser;
-    }
-    if contains_segments(&components, &[".local", "share", "containers"])
-        || contains_segments(&components, &[".config", "containers"])
-    {
-        return GhostKind::PodmanUser;
-    }
-
-    // 6. Flatpak & Snap runtimes and app data
-    if starts_with_segments(&components, &["var", "lib", "flatpak"])
-        || contains_segments(&components, &[".var", "app"])
-        || file_name == ".var"
-        || contains_segments(&components, &[".local", "share", "flatpak"])
-    {
-        return GhostKind::Flatpak;
-    }
-    if starts_with_segments(&components, &["var", "lib", "snapd"])
-        || contains_segments(&components, &["snap"])
-        || path_str.ends_with("/snap")
-        || (file_name == "snap" && path_str.contains("/home/"))
-    {
-        return GhostKind::SnapPackage;
-    }
-
-    // 7. Virtualization disks and ISO images
-    if starts_with_segments(&components, &["var", "lib", "libvirt", "images"])
-        || contains_segments(&components, &["VirtualBox VMs"])
-        || contains_segments(&components, &[".vagrant.d", "boxes"])
-    {
-        return GhostKind::VmOrIso;
-    }
-    if has_suffix_ignore_ascii_case(file_name, ".iso")
+fn classify_filename_rules(
+    file_name: &str,
+    saw_local_state: bool,
+    saw_log_seg: bool,
+    best: &mut BestMatch,
+) {
+    if file_name == ".Trashes" {
+        best.record(1, GhostKind::Trash);
+    } else if file_name.ends_with(".coredump") {
+        best.record(2, GhostKind::CoreDump);
+    } else if file_name == ".var" {
+        best.record(10, GhostKind::Flatpak);
+    } else if has_suffix_ignore_ascii_case(file_name, ".iso")
         || has_suffix_ignore_ascii_case(file_name, ".qcow2")
         || has_suffix_ignore_ascii_case(file_name, ".vdi")
         || has_suffix_ignore_ascii_case(file_name, ".vmdk")
         || has_suffix_ignore_ascii_case(file_name, ".ova")
         || has_suffix_ignore_ascii_case(file_name, ".qcow")
     {
-        return GhostKind::VmOrIso;
-    }
-
-    // 8. AI & Machine Learning Models / Weights
-    if contains_segments(&components, &[".ollama", "models"])
-        || contains_segments(&components, &["ollama", ".ollama", "models"])
-        || contains_segments(&components, &["huggingface", "hub"])
-        || contains_segments(&components, &[".cache", "torch", "hub"])
-        || contains_segments(&components, &[".cache", "torch", "checkpoints"])
-    {
-        return GhostKind::AiModel;
-    }
-    if has_suffix_ignore_ascii_case(file_name, ".gguf")
+        best.record(12, GhostKind::VmOrIso);
+    } else if has_suffix_ignore_ascii_case(file_name, ".gguf")
         || has_suffix_ignore_ascii_case(file_name, ".safetensors")
     {
-        return GhostKind::AiModel;
-    }
-
-    // 9. Gaming compat, Steam shader caches, Proton & Wine
-    if contains_segments(&components, &["steamapps", "shadercache"])
-        || contains_segments(&components, &["steamapps", "compatdata"])
-        || contains_segments(&components, &[".wine"])
-        || file_name == ".wine"
-        || file_name == ".wine32"
-        || file_name == ".wine64"
-        || contains_segments(&components, &[".local", "share", "lutris", "runners"])
-        || contains_segments(&components, &[".local", "share", "lutris", "pfx"])
-        || contains_segments(&components, &["heroic", "tools"])
-        || contains_segments(&components, &["heroic", "prefixes"])
-    {
-        return GhostKind::GamingCompat;
-    }
-
-    // 10. Web Browser & Electron app caches (MUST be evaluated before general .cache)
-    if contains_segments(&components, &[".cache", "google-chrome"])
-        || contains_segments(&components, &[".cache", "chromium"])
-        || contains_segments(&components, &[".cache", "BraveSoftware"])
-        || contains_segments(&components, &[".cache", "mozilla", "firefox"])
-        || contains_segments(&components, &[".cache", "microsoft-edge"])
-        || contains_segments(&components, &[".cache", "opera"])
-        || contains_segments(&components, &[".cache", "vivaldi"])
-        || contains_segments(&components, &["discord", "Cache"])
-        || contains_segments(&components, &["discord", "Code Cache"])
-        || contains_segments(&components, &["Slack", "Cache"])
-        || contains_segments(&components, &["Slack", "Code Cache"])
-        || contains_segments(&components, &["Code", "Cache"])
-        || contains_segments(&components, &["Code", "CachedData"])
-    {
-        return GhostKind::BrowserCache;
-    }
-
-    // 11. System & App Logs (require directory context or recognizable log extensions)
-    if starts_with_segments(&components, &["var", "log"])
-        || contains_segments(&components, &[".npm", "_logs"])
-        || (contains_segments(&components, &[".local", "state"])
-            && (file_name.eq_ignore_ascii_case("log") || file_name.eq_ignore_ascii_case("logs")))
-        || (file_name.eq_ignore_ascii_case("journal") && contains_segments(&components, &["log"]))
+        best.record(13, GhostKind::AiModel);
+    } else if matches!(file_name, ".wine32" | ".wine64") {
+        best.record(14, GhostKind::GamingCompat);
+    } else if (saw_local_state
+        && (file_name.eq_ignore_ascii_case("log") || file_name.eq_ignore_ascii_case("logs")))
+        || (saw_log_seg && file_name.eq_ignore_ascii_case("journal"))
         || has_suffix_ignore_ascii_case(file_name, ".log")
         || has_suffix_ignore_ascii_case(file_name, ".log.gz")
         || has_suffix_ignore_ascii_case(file_name, ".log.1")
         || has_suffix_ignore_ascii_case(file_name, ".log.old")
     {
-        return GhostKind::LogFiles;
-    }
-
-    // 12. Project dependencies (separated from transient build caches)
-    // Matches dependency root as well as nested files inside dependencies
-    if matches!(
+        best.record(16, GhostKind::LogFiles);
+    } else if matches!(
         file_name,
         "node_modules" | "vendor" | ".venv" | "venv" | "site-packages" | "dist-packages"
-    ) || contains_segments(&components, &["node_modules"])
-        || contains_segments(&components, &[".venv"])
-        || contains_segments(&components, &["venv"])
-        || contains_segments(&components, &["vendor"])
-        || contains_segments(&components, &["site-packages"])
-        || contains_segments(&components, &["dist-packages"])
-    {
-        return GhostKind::DependencyTree;
-    }
-
-    // 13. Package manager caches (Arch pacman, apt, dnf, AUR helpers)
-    if starts_with_segments(&components, &["var", "cache", "pacman", "pkg"])
-        || starts_with_segments(&components, &["var", "cache", "apt", "archives"])
-        || starts_with_segments(&components, &["var", "cache", "dnf"])
-        || contains_segments(&components, &[".cache", "yay"])
-        || contains_segments(&components, &[".cache", "paru"])
-    {
-        return GhostKind::PackageCache;
-    }
-
-    // 14. Common heavy build and compiler caches
-    // Matches build cache root as well as nested files inside
-    if matches!(
+    ) {
+        best.record(17, GhostKind::DependencyTree);
+    } else if matches!(
         file_name,
         "target"
             | "__pycache__"
@@ -282,32 +195,111 @@ pub fn classify_path(path: &Path) -> GhostKind {
             | ".mypy_cache"
             | ".ruff_cache"
             | "ccache"
-    ) || path_str.ends_with("/.cargo/registry")
-        || path_str.ends_with("/.cargo/git")
-        || contains_segments(&components, &["__pycache__"])
-        || contains_segments(&components, &[".pytest_cache"])
-        || contains_segments(&components, &[".next"])
-        || contains_segments(&components, &[".nuxt"])
-        || contains_segments(&components, &[".turbo"])
-        || contains_segments(&components, &[".gradle"])
-        || contains_segments(&components, &[".cargo", "registry"])
-        || contains_segments(&components, &[".cargo", "git"])
-        || contains_segments(&components, &["go-build"])
-        || contains_segments(&components, &[".mypy_cache"])
-        || contains_segments(&components, &[".ruff_cache"])
-    {
-        return GhostKind::BuildCache;
+    ) {
+        best.record(19, GhostKind::BuildCache);
     }
+}
 
-    // 15. Recognised cache units inside generic containers. An ancestor `.cache`
-    // alone must not mark arbitrary contents as cache: only well-known units
-    // (plus the specific rules above) classify, so personal files under an
-    // innocent-looking cache path stay UserData.
-    if is_recognized_cache_unit(path) {
-        return GhostKind::BuildCache;
-    }
+pub fn classify_path(path: &Path) -> GhostKind {
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    with_path_segments(path, |has_root, segs| {
+        let mut best = BestMatch {
+            rank: u8::MAX,
+            kind: GhostKind::None,
+        };
+        if has_root {
+            apply_root_prefix_rules(segs, file_name, &mut best);
+        }
 
-    GhostKind::None
+        let mut saw_dot_cache = false;
+        let mut saw_local_state = false;
+        let mut saw_log_seg = false;
+
+        for (i, &seg) in segs.iter().enumerate() {
+            if seg == b".Trash" || seg.starts_with(b".Trash-") {
+                return GhostKind::Trash;
+            }
+            let tail = &segs[i + 1..];
+            match seg {
+                b".local" => match tail {
+                    [b"share", b"Trash", ..] => return GhostKind::Trash,
+                    [b"share", b"docker", ..] => best.record(8, GhostKind::DockerUser),
+                    [b"share", b"containers", ..] => best.record(9, GhostKind::PodmanUser),
+                    [b"share", b"flatpak", ..] => best.record(10, GhostKind::Flatpak),
+                    [b"share", b"lutris", b"runners" | b"pfx", ..] => {
+                        best.record(14, GhostKind::GamingCompat);
+                    }
+                    [b"state", ..] => saw_local_state = true,
+                    _ => {}
+                },
+                b"timeshift" if tail.first().copied() == Some(b"snapshots") => {
+                    best.record(3, GhostKind::SystemSnapshot);
+                }
+                b".snapshots" => best.record(3, GhostKind::SystemSnapshot),
+                b".docker" => best.record(8, GhostKind::DockerUser),
+                b".config" if tail.first().copied() == Some(b"containers") => {
+                    best.record(9, GhostKind::PodmanUser);
+                }
+                b".var" if tail.first().copied() == Some(b"app") => {
+                    best.record(10, GhostKind::Flatpak);
+                }
+                b"snap" => best.record(11, GhostKind::SnapPackage),
+                b"VirtualBox VMs" => best.record(12, GhostKind::VmOrIso),
+                b".vagrant.d" if tail.first().copied() == Some(b"boxes") => {
+                    best.record(12, GhostKind::VmOrIso);
+                }
+                b".ollama" if tail.first().copied() == Some(b"models") => {
+                    best.record(13, GhostKind::AiModel);
+                }
+                b"ollama" if matches!(tail, [b".ollama", b"models", ..]) => {
+                    best.record(13, GhostKind::AiModel);
+                }
+                b"huggingface" if tail.first().copied() == Some(b"hub") => {
+                    best.record(13, GhostKind::AiModel);
+                }
+                b".cache" => {
+                    classify_dot_cache(tail, &segs[..i], has_root, !saw_dot_cache, &mut best);
+                    saw_dot_cache = true;
+                }
+                b"steamapps"
+                    if matches!(tail.first().copied(), Some(b"shadercache" | b"compatdata")) =>
+                {
+                    best.record(14, GhostKind::GamingCompat);
+                }
+                b".wine" => best.record(14, GhostKind::GamingCompat),
+                b"heroic" if matches!(tail.first().copied(), Some(b"tools" | b"prefixes")) => {
+                    best.record(14, GhostKind::GamingCompat);
+                }
+                b"discord" | b"Slack"
+                    if matches!(tail.first().copied(), Some(b"Cache" | b"Code Cache")) =>
+                {
+                    best.record(15, GhostKind::BrowserCache);
+                }
+                b"Code" if matches!(tail.first().copied(), Some(b"Cache" | b"CachedData")) => {
+                    best.record(15, GhostKind::BrowserCache);
+                }
+                b".npm" if tail.first().copied() == Some(b"_logs") => {
+                    best.record(16, GhostKind::LogFiles);
+                }
+                b"log" => saw_log_seg = true,
+                b"node_modules" | b".venv" | b"venv" | b"vendor" | b"site-packages"
+                | b"dist-packages" => best.record(17, GhostKind::DependencyTree),
+                b"__pycache__" | b".pytest_cache" | b".next" | b".nuxt" | b".turbo"
+                | b".gradle" | b"go-build" | b".mypy_cache" | b".ruff_cache" => {
+                    best.record(19, GhostKind::BuildCache);
+                }
+                b".cargo" if matches!(tail.first().copied(), Some(b"registry" | b"git")) => {
+                    best.record(19, GhostKind::BuildCache);
+                }
+                _ => {}
+            }
+        }
+
+        if !file_name.is_empty() {
+            classify_filename_rules(file_name, saw_local_state, saw_log_seg, &mut best);
+        }
+        best.kind
+    })
 }
 
 /// Well-known cache directory names. Compared per path segment (byte-exact, so
@@ -325,31 +317,12 @@ const RECOGNIZED_CACHE_UNITS: [&str; 10] = [
     "mozilla",
 ];
 
-fn is_recognized_cache_unit(path: &Path) -> bool {
-    // Units count only directly beneath `.cache`: deeper nesting such as
-    // `.cache/personal/pip` is a personal path that happens to contain a
-    // cache-like name, not a cache. The XDG cache root itself is a cache unit
-    // too (user-found-issues #1 — the tightened unit matching had
-    // declassified the root), scoped to a `.cache` directly inside a home
-    // directory: a project-local `.cache` is personal data unless proven
-    // otherwise (review round 3, Qodo finding 42ccfb96).
-    let mut under_cache = false;
-    let mut components = path.components().peekable();
-    while let Some(comp) = components.next() {
-        let bytes = comp.as_os_str().as_encoded_bytes();
-        if under_cache {
-            return RECOGNIZED_CACHE_UNITS
-                .iter()
-                .any(|unit| bytes == unit.as_bytes());
-        }
-        if bytes == b".cache" {
-            if components.peek().is_none() {
-                return is_home_cache_root(path);
-            }
-            under_cache = true;
-        }
-    }
-    false
+fn is_home_cache_root_segs(has_root: bool, parent_segs: &[&[u8]]) -> bool {
+    has_root
+        && matches!(
+            parent_segs,
+            [b"root"] | [b"home", _] | [b"var", b"roothome"] | [b"var", b"home", _]
+        )
 }
 
 /// True when `path`'s parent is a home directory: `/home/<user>`, `/root`, or
@@ -359,22 +332,34 @@ fn is_recognized_cache_unit(path: &Path) -> bool {
 /// path (`/mnt/home/alice/.cache`) is not a home. Exotic `XDG_CACHE_HOME`
 /// overrides fall through to UserData — the conservative direction.
 fn is_home_cache_root(path: &Path) -> bool {
-    // A path ending in `.cache` always has a parent; the empty fallback only
-    // serves the type and classifies as false below.
     let parent = path.parent().unwrap_or(Path::new(""));
-    let mut parent_components = parent.components();
-    match parent_components.next() {
-        Some(Component::RootDir) => {}
-        _ => return false,
+    with_path_segments(parent, is_home_cache_root_segs)
+}
+
+fn is_critical_system_bytes(p: &[u8]) -> bool {
+    if !p.starts_with(b"/") {
+        return false;
     }
-    let names: Vec<&OsStr> = parent_components.map(Component::as_os_str).collect();
-    match names.as_slice() {
-        [name] => *name == OsStr::new("root"),
-        [first, second] => {
-            *first == OsStr::new("home")
-                || (*first == OsStr::new("var") && *second == OsStr::new("roothome"))
+    match p.get(1) {
+        None => true,
+        Some(b'b') => {
+            p == b"/bin" || p.starts_with(b"/bin/") || p == b"/boot" || p.starts_with(b"/boot/")
         }
-        [first, second, _] => *first == OsStr::new("var") && *second == OsStr::new("home"),
+        Some(b'd') => p == b"/dev",
+        Some(b'e') => p == b"/etc" || p.starts_with(b"/etc/"),
+        Some(b'l') => {
+            p == b"/lib"
+                || p.starts_with(b"/lib/")
+                || p == b"/lib64"
+                || p.starts_with(b"/lib64/")
+                || p == b"/lib32"
+                || p.starts_with(b"/lib32/")
+        }
+        Some(b'p') => p == b"/proc",
+        Some(b'r') => p == b"/run" || p == b"/root",
+        Some(b's') => p == b"/sbin" || p.starts_with(b"/sbin/") || p == b"/sys",
+        Some(b'u') => p == b"/usr" || p.starts_with(b"/usr/"),
+        Some(b'v') => p == b"/var" || p == b"/var/lib" || p == b"/var/lib/systemd",
         _ => false,
     }
 }
@@ -385,54 +370,11 @@ fn is_home_cache_root(path: &Path) -> bool {
 /// - UserData: Documents, source code, personal files, configuration (permanent loss)
 /// - System: Critical OS roots and directories (/usr, /etc, /boot, /bin, etc. — deletion blocked)
 pub fn classify_safety(path: &Path, ghost: GhostKind) -> DeleteSafety {
-    let path_str = path.to_string_lossy();
-    let p = path_str.as_ref();
+    let p = path.as_os_str().as_encoded_bytes();
 
-    // 1. Critical System Directories (Deleting these will brick or severely impair Linux)
-    if p == "/"
-        || p == "/bin"
-        || p == "/sbin"
-        || p == "/boot"
-        || p == "/etc"
-        || p == "/lib"
-        || p == "/lib64"
-        || p == "/lib32"
-        || p == "/usr"
-        || p == "/usr/bin"
-        || p == "/usr/sbin"
-        || p == "/usr/lib"
-        || p == "/usr/lib64"
-        || p == "/usr/include"
-        || p == "/sys"
-        || p == "/proc"
-        || p == "/dev"
-        || p == "/run"
-        || p == "/root"
-        || p == "/var"
-        || p == "/var/lib"
-        || p == "/var/lib/systemd"
-    {
-        return DeleteSafety::System;
-    }
-
-    // Direct children under critical system roots. The prefix set must cover
-    // every root whose contents classify as deletable User tier otherwise
-    // (audit H1: /bin, /sbin, /lib32 contents on layouts where those are real
-    // directories). No substring carve-outs: a `/usr` path merely spelling
-    // "cache"/"flatpak"/"snap" stayed deletable under the previous carve-out
-    // (audit M5), the wrong direction for a destructive-path check. /run and
-    // /dev are deliberately absent: the scanner skips those virtual filesystems,
-    // deleted-open ghost cleanup legitimately targets live /dev/shm files, and
-    // a blanket prefix would block that feature for imported paths too.
-    if p.starts_with("/etc/")
-        || p.starts_with("/boot/")
-        || p.starts_with("/lib/")
-        || p.starts_with("/lib64/")
-        || p.starts_with("/lib32/")
-        || p.starts_with("/bin/")
-        || p.starts_with("/sbin/")
-        || p.starts_with("/usr/")
-    {
+    // 1. Critical System Directories & contents under critical system roots (audit H1, M5).
+    // /run and /dev prefixes are omitted so deleted-open cleanup under /dev/shm stays reachable.
+    if is_critical_system_bytes(p) {
         return DeleteSafety::System;
     }
 
@@ -452,26 +394,24 @@ pub fn classify_safety(path: &Path, ghost: GhostKind) -> DeleteSafety {
         | GhostKind::PackageCache
         | GhostKind::BrowserCache
         | GhostKind::CoreDump
-        | GhostKind::DeletedOpen => {
-            return DeleteSafety::Safe;
-        }
-        // Steam shadercache is 100% safe to remove; compatdata / wine prefixes contain prefixes/saves so recheck
+        | GhostKind::DeletedOpen => return DeleteSafety::Safe,
+        // Steam shadercache is 100% safe to remove; compatdata / wine prefixes contain saves so recheck.
         GhostKind::GamingCompat => {
-            if p.contains("/shadercache") {
-                return DeleteSafety::Safe;
+            return if p.windows(12).any(|w| w == b"/shadercache") {
+                DeleteSafety::Safe
             } else {
-                return DeleteSafety::Recheck;
-            }
+                DeleteSafety::Recheck
+            };
         }
         // Rotated or old logs or journal logs are safe to clean, but /var/log container itself is Recheck!
         GhostKind::LogFiles => {
-            if p == "/var/log" || p == "/var/log/" {
-                return DeleteSafety::Recheck;
-            }
-            return DeleteSafety::Safe;
+            return if p == b"/var/log" || p == b"/var/log/" {
+                DeleteSafety::Recheck
+            } else {
+                DeleteSafety::Safe
+            };
         }
-        // Dependencies, AI weights, ISOs, Snapshots, Flatpak/Snap app data, Docker volumes require recheck
-        // Docker overlay & buildkit MUST be pruned via daemon prune, never raw rm -rf
+        // Dependencies, AI weights, ISOs, Snapshots, Flatpak/Snap app data, Docker volumes require recheck.
         GhostKind::DockerOverlay
         | GhostKind::DockerBuildkit
         | GhostKind::DependencyTree
@@ -483,14 +423,12 @@ pub fn classify_safety(path: &Path, ghost: GhostKind) -> DeleteSafety {
         | GhostKind::DockerVolume
         | GhostKind::DockerContainer
         | GhostKind::DockerUser
-        | GhostKind::PodmanUser => {
-            return DeleteSafety::Recheck;
-        }
+        | GhostKind::PodmanUser => return DeleteSafety::Recheck,
         GhostKind::None => {}
     }
 
     // Root temp mount points are protected system directories
-    if p == "/tmp" || p == "/var/tmp" {
+    if p == b"/tmp" || p == b"/var/tmp" {
         return DeleteSafety::System;
     }
 
@@ -513,35 +451,67 @@ pub fn classify_safety(path: &Path, ghost: GhostKind) -> DeleteSafety {
 /// Returns true if a given path is an inherently virtual/pseudo Linux filesystem
 /// that should never be traversed when analyzing disk usage.
 pub fn is_virtual_fs_path(path: &Path) -> bool {
-    let path_str = path.to_string_lossy();
-    let p = path_str.as_ref();
-
-    // Skip root virtual mounts
-    p == "/proc"
-        || p.starts_with("/proc/")
-        || p == "/sys"
-        || p.starts_with("/sys/")
-        || p == "/dev"
-        || p.starts_with("/dev/")
-        || p == "/run"
-        || p.starts_with("/run/")
-        || p == "/sys/firmware"
-        || p.starts_with("/sys/firmware/")
-        || p == "/sys/kernel"
-        || p.starts_with("/sys/kernel/")
-        || p == "/sys/fs/cgroup"
-        || p.starts_with("/sys/fs/cgroup/")
-        || p == "/dev/shm"
-        || p.starts_with("/dev/shm/")
-        || p == "/dev/pts"
-        || p.starts_with("/dev/pts/")
-        || p.starts_with("/var/lib/snapd/mnt/")
+    let p = path.as_os_str().as_encoded_bytes();
+    if !p.starts_with(b"/") {
+        return false;
+    }
+    match p.get(1) {
+        Some(b'p') => p == b"/proc" || p.starts_with(b"/proc/"),
+        Some(b's') => p == b"/sys" || p.starts_with(b"/sys/"),
+        Some(b'd') => p == b"/dev" || p.starts_with(b"/dev/"),
+        Some(b'r') => p == b"/run" || p.starts_with(b"/run/"),
+        Some(b'v') => p.starts_with(b"/var/lib/snapd/mnt/"),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    fn starts_with_segments(components: &[Component<'_>], segments: &[&str]) -> bool {
+        let mut iter = components.iter();
+        match iter.next() {
+            Some(Component::RootDir) => {}
+            _ => return false,
+        }
+        for segment in segments {
+            match iter.next() {
+                Some(component)
+                    if component.as_os_str().as_encoded_bytes() == segment.as_bytes() => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn contains_segments(components: &[Component<'_>], segments: &[&str]) -> bool {
+        if segments.is_empty() {
+            return false;
+        }
+        let body = match components {
+            [Component::RootDir, rest @ ..] => rest,
+            all => all,
+        };
+        if segments.len() > body.len() {
+            return false;
+        }
+        body.windows(segments.len()).any(|window| {
+            window.iter().zip(segments).all(|(component, segment)| {
+                component.as_os_str().as_encoded_bytes() == segment.as_bytes()
+            })
+        })
+    }
+
+    fn any_component_starts_with(path: &Path, prefix: &str) -> bool {
+        path.components().any(|component| {
+            component
+                .as_os_str()
+                .as_encoded_bytes()
+                .starts_with(prefix.as_bytes())
+        })
+    }
 
     #[test]
     fn test_virtual_fs_skipping() {
@@ -1148,5 +1118,67 @@ mod tests {
             ),
             DeleteSafety::Safe
         );
+    }
+
+    #[test]
+    fn fast_classifier_matches_deep_and_extended_rules() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let deep = PathBuf::from(format!("{}/target", "/a".repeat(70)));
+        assert_eq!(classify_path(&deep), GhostKind::BuildCache);
+        assert_eq!(
+            classify_path(&PathBuf::from(format!("{}/.Trash-1000/f", "/d".repeat(68)))),
+            GhostKind::Trash
+        );
+
+        let cases = [
+            ("/var/crash/app.crash", GhostKind::CoreDump),
+            ("/var/tmp/core.1234", GhostKind::CoreDump),
+            ("/home/u/crash.coredump", GhostKind::CoreDump),
+            ("/mnt/usb/.Trashes", GhostKind::Trash),
+            ("/timeshift/snapshots/daily", GhostKind::SystemSnapshot),
+            ("/home/u/.config/containers/storage", GhostKind::PodmanUser),
+            ("/var/lib/snapd/cache", GhostKind::SnapPackage),
+            ("/home/u/VirtualBox VMs/win", GhostKind::VmOrIso),
+            ("/home/u/.vagrant.d/boxes/ubuntu", GhostKind::VmOrIso),
+            ("/srv/ollama/.ollama/models/blob", GhostKind::AiModel),
+            ("/home/u/.cache/torch/hub/model", GhostKind::AiModel),
+            (
+                "/home/u/.local/share/lutris/runners/ge",
+                GhostKind::GamingCompat,
+            ),
+            ("/home/u/heroic/tools/wine", GhostKind::GamingCompat),
+            ("/home/u/.wine32", GhostKind::GamingCompat),
+            ("/home/u/.config/Slack/Cache/f", GhostKind::BrowserCache),
+            ("/home/u/.config/Code/Cache/f", GhostKind::BrowserCache),
+            ("/home/u/.npm/_logs/err.log", GhostKind::LogFiles),
+            ("/var/log/journal/abc", GhostKind::LogFiles),
+            ("/home/u/log/journal", GhostKind::LogFiles),
+            ("/home/u/proj/__pycache__/m.pyc", GhostKind::BuildCache),
+            ("/home/u/proj/.cargo/registry/src", GhostKind::BuildCache),
+            ("/home/u/proj/.var", GhostKind::Flatpak),
+        ];
+        for (p, expected) in cases {
+            assert_eq!(classify_path(Path::new(p)), expected, "{p}");
+        }
+
+        // Non-UTF-8 filenames do not trigger UTF-8 suffix rules.
+        let invalid = PathBuf::from(OsString::from_vec(b"/home/u/bad\xff.iso".to_vec()));
+        assert_eq!(classify_path(&invalid), GhostKind::None);
+        assert_eq!(
+            classify_safety(&invalid, GhostKind::None),
+            DeleteSafety::UserData
+        );
+
+        assert_eq!(
+            classify_safety(Path::new("/var/tmp"), GhostKind::None),
+            DeleteSafety::System
+        );
+        assert_eq!(
+            classify_safety(Path::new("rel/file"), GhostKind::None),
+            DeleteSafety::UserData
+        );
+        assert!(!is_virtual_fs_path(Path::new("rel/proc")));
     }
 }
