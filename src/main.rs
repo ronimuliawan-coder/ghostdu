@@ -221,6 +221,37 @@ fn install_panic_hook() {
     }));
 }
 
+/// RAII guard restoring terminal raw mode and alternate screen if interactive
+/// setup or execution exits early (audit L2). Disarmed after explicit restore.
+struct TerminalSetupGuard<F: FnMut(bool, bool)> {
+    raw_enabled: bool,
+    alt_entered: bool,
+    restore: F,
+}
+
+impl<F: FnMut(bool, bool)> TerminalSetupGuard<F> {
+    fn new(restore: F) -> Self {
+        Self {
+            raw_enabled: false,
+            alt_entered: false,
+            restore,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.raw_enabled = false;
+        self.alt_entered = false;
+    }
+}
+
+impl<F: FnMut(bool, bool)> Drop for TerminalSetupGuard<F> {
+    fn drop(&mut self) {
+        if self.raw_enabled || self.alt_entered {
+            (self.restore)(self.raw_enabled, self.alt_entered);
+        }
+    }
+}
+
 /// Fullscreen interactive session. Requires a real terminal, so it is
 /// excluded from ptrace-based line coverage (the pty E2E test under plain
 /// `cargo test` exercises it instead).
@@ -231,10 +262,21 @@ fn run_interactive(
     scan_options: &ScannerOptions,
     preload: Option<fs::FileEntry>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let mut guard = TerminalSetupGuard::new(|raw, alt| {
+        if alt {
+            let _ = execute!(stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+        }
+        if raw {
+            let _ = disable_raw_mode();
+        }
+    });
+
     // Setup terminal
     enable_raw_mode()?;
+    guard.raw_enabled = true;
     let mut stdout = stdout();
     execute!(stdout, EnterAlternateScreen)?;
+    guard.alt_entered = true;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -251,12 +293,17 @@ fn run_interactive(
         preload,
     );
 
-    // Cleanly restore terminal
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
+    // Cleanly restore every enabled surface before checking errors.
+    let restore_raw = disable_raw_mode();
+    let restore_alt = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let restore_cur = terminal.show_cursor();
+    guard.disarm();
 
-    app_result
+    app_result?;
+    restore_raw?;
+    restore_alt?;
+    restore_cur?;
+    Ok(())
 }
 
 /// How a cancellable scan phase ended. A scan failure is a value, not an
@@ -779,14 +826,8 @@ fn format_docker_section(docker_info: &ghostdu::ghost::DockerDiskInfo) -> String
     out.push_str(SECTION_RULE);
     out.push('\n');
     if docker_info.is_available {
-        let total_docker = docker_info.images_total_size
-            + docker_info.containers_total_size
-            + docker_info.volumes_total_size
-            + docker_info.build_cache_total_size;
-        let total_reclaimable = docker_info.images_reclaimable_size
-            + docker_info.containers_reclaimable_size
-            + docker_info.volumes_reclaimable_size
-            + docker_info.build_cache_reclaimable_size;
+        let total_docker = docker_info.total_size();
+        let total_reclaimable = docker_info.total_reclaimable_size();
         out.push_str(&format!(
             "  Total Docker Space:       {}\n",
             format_size(total_docker)
@@ -828,7 +869,7 @@ fn format_ghost_section(deleted_open: &[ghostdu::ghost::DeletedOpenFile]) -> Str
     if deleted_open.is_empty() {
         out.push_str("  No open unlinked files currently holding significant disk space.\n");
     } else {
-        let total_held: u64 = deleted_open.iter().map(|f| f.size).sum();
+        let total_held = ghostdu::ghost::total_held_bytes(deleted_open);
         out.push_str(&format!(
             "  Total Ghost Space Held: {} ({} files)\n",
             format_size(total_held),
@@ -1237,6 +1278,68 @@ mod cli_tests {
         assert!(!section.contains('\u{7}'));
         assert!(section.contains("\u{241b}]0;pwned"));
         assert!(section.contains("/tmp/gone\u{2407}"));
+
+        // Saturating sums prevent debug panics or wraparound on oversized counts.
+        let huge_docker = DockerDiskInfo {
+            is_available: true,
+            images_total_size: u64::MAX,
+            containers_total_size: 1,
+            images_reclaimable_size: u64::MAX,
+            build_cache_reclaimable_size: 1,
+            ..Default::default()
+        };
+        assert!(format_docker_section(&huge_docker).contains("Total Docker Space"));
+        let huge_rows = vec![
+            DeletedOpenFile {
+                pid: 1,
+                process_name: "p1".to_string(),
+                original_path: "/a".to_string(),
+                size: u64::MAX,
+                fd: "3".to_string(),
+                start_time: None,
+            },
+            DeletedOpenFile {
+                pid: 2,
+                process_name: "p2".to_string(),
+                original_path: "/b".to_string(),
+                size: 1,
+                fd: "4".to_string(),
+                start_time: None,
+            },
+        ];
+        assert!(format_ghost_section(&huge_rows).contains("Total Ghost Space Held"));
+    }
+
+    #[test]
+    fn terminal_setup_guard_restores_partial_setup_only_when_armed() {
+        let mut calls = Vec::new();
+        {
+            let _unused = TerminalSetupGuard::new(|raw, alt| calls.push((raw, alt)));
+        }
+        assert!(calls.is_empty());
+
+        {
+            let mut raw_only = TerminalSetupGuard::new(|raw, alt| calls.push((raw, alt)));
+            raw_only.raw_enabled = true;
+        }
+        assert_eq!(calls, vec![(true, false)]);
+
+        calls.clear();
+        {
+            let mut both = TerminalSetupGuard::new(|raw, alt| calls.push((raw, alt)));
+            both.raw_enabled = true;
+            both.alt_entered = true;
+        }
+        assert_eq!(calls, vec![(true, true)]);
+
+        calls.clear();
+        {
+            let mut disarmed = TerminalSetupGuard::new(|raw, alt| calls.push((raw, alt)));
+            disarmed.raw_enabled = true;
+            disarmed.alt_entered = true;
+            disarmed.disarm();
+        }
+        assert!(calls.is_empty());
     }
 
     #[test]
