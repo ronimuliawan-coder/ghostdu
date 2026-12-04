@@ -1,6 +1,6 @@
 use crate::fs::entry::{DeleteSafety, FileEntry};
 use crate::ghost::{classify_path, classify_safety, is_virtual_fs_path};
-use crossbeam_channel::{unbounded, Sender};
+use crossbeam_channel::{unbounded, Receiver, Sender};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
@@ -69,7 +69,15 @@ fn make_err_entry(name: String, path: PathBuf) -> FileEntry {
     entry
 }
 
-fn build_file_entry(path: PathBuf, meta: &fs::Metadata, is_duplicate_hardlink: bool) -> FileEntry {
+fn mark_duplicate_hardlink(entry: &mut FileEntry) {
+    entry.size = 0;
+    entry.disk_usage = 0;
+    entry.reclaimable = 0;
+    entry.safe_reclaimable = 0;
+    entry.safe_items = 0;
+}
+
+fn build_file_entry(path: PathBuf, meta: &fs::Metadata) -> FileEntry {
     let dev = meta.dev();
     let ino = meta.ino();
     let is_symlink = meta.is_symlink();
@@ -77,11 +85,6 @@ fn build_file_entry(path: PathBuf, meta: &fs::Metadata, is_duplicate_hardlink: b
     let disk_usage = meta.blocks() * 512;
     let ghost_kind = classify_path(&path);
     let delete_safety = classify_safety(&path, ghost_kind);
-    let (counted_size, counted_disk) = if is_duplicate_hardlink {
-        (0, 0)
-    } else {
-        (apparent_size, disk_usage)
-    };
 
     let mut file_node = FileEntry::new_file(
         path.file_name()
@@ -97,8 +100,6 @@ fn build_file_entry(path: PathBuf, meta: &fs::Metadata, is_duplicate_hardlink: b
         ghost_kind,
         delete_safety,
     );
-    file_node.size = counted_size;
-    file_node.disk_usage = counted_disk;
     let file_mtime = mtime_secs(meta);
     file_node.mtime_secs = file_mtime;
     file_node.own_mtime_secs = file_mtime;
@@ -106,9 +107,6 @@ fn build_file_entry(path: PathBuf, meta: &fs::Metadata, is_duplicate_hardlink: b
     if meta.nlink() > 1 {
         file_node.reclaimable = 0;
         file_node.safe_reclaimable = 0;
-    }
-    if is_duplicate_hardlink {
-        file_node.safe_items = 0;
     }
     file_node
 }
@@ -203,10 +201,73 @@ impl ShardedDirInodes {
     }
 }
 
+struct AncestorNode {
+    dev_ino: (u64, u64),
+    parent: Option<Arc<AncestorNode>>,
+}
+
+impl AncestorNode {
+    fn child(dev: u64, ino: u64, parent: Option<&Arc<Self>>) -> Arc<Self> {
+        Arc::new(Self {
+            dev_ino: (dev, ino),
+            parent: parent.cloned(),
+        })
+    }
+}
+
+fn has_ancestor(head: Option<&Arc<AncestorNode>>, dev: u64, ino: u64) -> bool {
+    let mut cur = head;
+    while let Some(node) = cur {
+        if node.dev_ino == (dev, ino) {
+            return true;
+        }
+        cur = node.parent.as_ref();
+    }
+    false
+}
+
 struct DirJob {
     dir_id: usize,
     path: PathBuf,
     depth: usize,
+    ancestors: Option<Arc<AncestorNode>>,
+}
+
+struct ScannedEntries {
+    files: Vec<FileEntry>,
+    multi_nlinks: Vec<usize>,
+    pending_dirs: Vec<(bool, PathBuf, FileEntry)>,
+    has_err: bool,
+    is_complete: bool,
+    own_incomplete: bool,
+}
+
+impl ScannedEntries {
+    fn stopped(
+        files: Vec<FileEntry>,
+        multi_nlinks: Vec<usize>,
+        pending_dirs: Vec<(bool, PathBuf, FileEntry)>,
+    ) -> Self {
+        Self {
+            files,
+            multi_nlinks,
+            pending_dirs,
+            has_err: false,
+            is_complete: false,
+            own_incomplete: true,
+        }
+    }
+
+    fn failed() -> Self {
+        Self {
+            files: Vec::new(),
+            multi_nlinks: Vec::new(),
+            pending_dirs: Vec::new(),
+            has_err: true,
+            is_complete: false,
+            own_incomplete: true,
+        }
+    }
 }
 
 struct RawDir {
@@ -218,39 +279,12 @@ struct RawDir {
     own_incomplete: bool,
 }
 
-impl RawDir {
-    fn stopped(
-        files: Vec<FileEntry>,
-        multi_nlinks: Vec<usize>,
-        dirs: Vec<(Option<usize>, FileEntry)>,
-    ) -> Self {
-        Self {
-            files,
-            multi_nlinks,
-            dirs,
-            has_err: false,
-            is_complete: false,
-            own_incomplete: true,
-        }
-    }
-
-    fn failed() -> Self {
-        Self {
-            files: Vec::new(),
-            multi_nlinks: Vec::new(),
-            dirs: Vec::new(),
-            has_err: true,
-            is_complete: false,
-            own_incomplete: true,
-        }
-    }
-}
-
 struct ParallelScanCtx<'a> {
     root_dev: u64,
     options: &'a ScannerOptions,
     mount_points: &'a HashSet<PathBuf>,
     seen_dirs: ShardedDirInodes,
+    alias_collision: AtomicBool,
     any_hardlink: AtomicBool,
     next_dir_id: AtomicUsize,
     pending: AtomicUsize,
@@ -259,6 +293,21 @@ struct ParallelScanCtx<'a> {
     files_counter: &'a AtomicU64,
     bytes_counter: &'a AtomicU64,
     last_progress: &'a Mutex<Option<Instant>>,
+}
+
+impl<'a> ParallelScanCtx<'a> {
+    fn dir_ctx(&'a self) -> ScanDirCtx<'a> {
+        ScanDirCtx {
+            root_dev: self.root_dev,
+            options: self.options,
+            mount_points: self.mount_points,
+            stop_signal: self.stop_signal,
+            progress_tx: self.progress_tx,
+            files_counter: self.files_counter,
+            bytes_counter: self.bytes_counter,
+            last_progress: self.last_progress,
+        }
+    }
 }
 
 struct ScanDirCtx<'a> {
@@ -270,72 +319,6 @@ struct ScanDirCtx<'a> {
     files_counter: &'a AtomicU64,
     bytes_counter: &'a AtomicU64,
     last_progress: &'a Mutex<Option<Instant>>,
-}
-
-struct ParallelHandle<'a, F>(&'a ParallelScanCtx<'a>, usize, F);
-
-struct SerialHandle<'a> {
-    root_dev: u64,
-    options: &'a ScannerOptions,
-    depth: usize,
-    mount_points: &'a HashSet<PathBuf>,
-    seen_inodes: &'a mut HashSet<(u64, u64)>,
-}
-
-impl SerialHandle<'_> {
-    fn descend(&mut self, path: &Path, dir_node: &mut FileEntry) {
-        scan_dir_recursive(
-            path,
-            dir_node,
-            self.root_dev,
-            self.options,
-            self.depth + 1,
-            self.mount_points,
-            self.seen_inodes,
-        );
-    }
-}
-
-enum ScanMode<'a, F> {
-    Parallel(ParallelHandle<'a, F>),
-    Serial(SerialHandle<'a>),
-}
-
-impl<F: FnMut(DirJob)> ScanMode<'_, F> {
-    fn handle_dir(
-        &mut self,
-        should_descend: bool,
-        path: PathBuf,
-        mut dir_node: FileEntry,
-    ) -> (Option<usize>, FileEntry) {
-        let (dev, ino) = (dir_node.dev, dir_node.ino);
-        match self {
-            ScanMode::Parallel(p) => {
-                let child_id = if should_descend && p.0.seen_dirs.insert(dev, ino) {
-                    let dir_id = p.0.next_dir_id.fetch_add(1, Ordering::Relaxed);
-                    let job = DirJob {
-                        dir_id,
-                        path,
-                        depth: p.1 + 1,
-                    };
-                    (p.2)(job);
-                    Some(dir_id)
-                } else {
-                    dir_node.is_complete = false;
-                    None
-                };
-                (child_id, dir_node)
-            }
-            ScanMode::Serial(s) => {
-                if should_descend && s.seen_inodes.insert((dev, ino)) {
-                    s.descend(&path, &mut dir_node);
-                } else {
-                    dir_node.is_complete = false;
-                }
-                (None, dir_node)
-            }
-        }
-    }
 }
 
 fn should_descend_dir(ctx: &ScanDirCtx<'_>, path: &Path, dev: u64, depth: usize) -> bool {
@@ -350,27 +333,22 @@ fn record_scanned_item(ctx: &ScanDirCtx<'_>, disk_usage: u64, path: &Path) {
     emit_progress_if_due(ctx.progress_tx, ctx.last_progress, files, bytes, path);
 }
 
-fn scan_one_dir<F: FnMut(DirJob)>(
-    dir_path: &Path,
-    depth: usize,
-    ctx: &ScanDirCtx<'_>,
-    mode: &mut ScanMode<'_, F>,
-) -> RawDir {
+fn scan_one_dir(dir_path: &Path, depth: usize, ctx: &ScanDirCtx<'_>) -> ScannedEntries {
     if ctx.stop_signal.load(Ordering::Relaxed) {
-        return RawDir::stopped(Vec::new(), Vec::new(), Vec::new());
+        return ScannedEntries::stopped(Vec::new(), Vec::new(), Vec::new());
     }
 
     let Ok(entries) = fs::read_dir(dir_path) else {
-        return RawDir::failed();
+        return ScannedEntries::failed();
     };
 
     let mut files = Vec::new();
     let mut multi_nlinks = Vec::new();
-    let mut dirs = Vec::new();
+    let mut pending_dirs = Vec::new();
 
     for entry_res in entries {
         if ctx.stop_signal.load(Ordering::Relaxed) {
-            return RawDir::stopped(files, multi_nlinks, dirs);
+            return ScannedEntries::stopped(files, multi_nlinks, pending_dirs);
         }
 
         let entry = match entry_res {
@@ -378,10 +356,10 @@ fn scan_one_dir<F: FnMut(DirJob)>(
             // Defensive: getdents failing mid-iteration is a kernel-level race window.
             #[cfg(not(tarpaulin_include))]
             Err(_) => {
-                return RawDir {
+                return ScannedEntries {
                     files,
                     multi_nlinks,
-                    dirs,
+                    pending_dirs,
                     has_err: true,
                     is_complete: false,
                     own_incomplete: true,
@@ -399,7 +377,7 @@ fn scan_one_dir<F: FnMut(DirJob)>(
                     ));
                 }
                 Ok(meta) => {
-                    let (dev, ino) = (meta.dev(), meta.ino());
+                    let dev = meta.dev();
                     let is_dir = meta.is_dir() && !meta.is_symlink();
                     record_scanned_item(ctx, meta.blocks() * 512, &path);
 
@@ -407,30 +385,22 @@ fn scan_one_dir<F: FnMut(DirJob)>(
                         let file_name = entry.file_name().to_string_lossy().into_owned();
                         let dir_node = make_dir_node(file_name, path.clone(), &meta);
                         let descend = should_descend_dir(ctx, &path, dev, depth);
-                        dirs.push(mode.handle_dir(descend, path, dir_node));
+                        pending_dirs.push((descend, path, dir_node));
                     } else {
-                        let multi_nlink = meta.nlink() > 1;
-                        let mut dup = false;
-                        if multi_nlink {
-                            match mode {
-                                ScanMode::Parallel(p) => {
-                                    p.0.any_hardlink.store(true, Ordering::Relaxed);
-                                    multi_nlinks.push(files.len());
-                                }
-                                ScanMode::Serial(s) => dup = !s.seen_inodes.insert((dev, ino)),
-                            }
+                        if meta.nlink() > 1 {
+                            multi_nlinks.push(files.len());
                         }
-                        files.push(build_file_entry(path, &meta, dup));
+                        files.push(build_file_entry(path, &meta));
                     }
                 }
             }
         }
     }
 
-    RawDir {
+    ScannedEntries {
         files,
         multi_nlinks,
-        dirs,
+        pending_dirs,
         has_err: false,
         is_complete: true,
         own_incomplete: false,
@@ -440,21 +410,119 @@ fn scan_one_dir<F: FnMut(DirJob)>(
 fn scan_dir_parallel<F: FnMut(DirJob)>(
     dir_path: &Path,
     depth: usize,
+    ancestors: Option<&Arc<AncestorNode>>,
     ctx: &ParallelScanCtx<'_>,
-    enqueue: F,
+    mut enqueue: F,
 ) -> RawDir {
-    let dir_ctx = ScanDirCtx {
-        root_dev: ctx.root_dev,
-        options: ctx.options,
-        mount_points: ctx.mount_points,
-        stop_signal: ctx.stop_signal,
-        progress_tx: ctx.progress_tx,
-        files_counter: ctx.files_counter,
-        bytes_counter: ctx.bytes_counter,
-        last_progress: ctx.last_progress,
-    };
-    let mut mode = ScanMode::Parallel(ParallelHandle(ctx, depth, enqueue));
-    scan_one_dir(dir_path, depth, &dir_ctx, &mut mode)
+    let scanned = scan_one_dir(dir_path, depth, &ctx.dir_ctx());
+    if !scanned.multi_nlinks.is_empty() {
+        ctx.any_hardlink.store(true, Ordering::Relaxed);
+    }
+
+    let mut dirs = Vec::with_capacity(scanned.pending_dirs.len());
+    for (descend, path, mut dir_node) in scanned.pending_dirs {
+        let (dev, ino) = (dir_node.dev, dir_node.ino);
+        let child_id = if !descend || has_ancestor(ancestors, dev, ino) {
+            dir_node.is_complete = false;
+            None
+        } else if ctx.seen_dirs.insert(dev, ino) {
+            let dir_id = ctx.next_dir_id.fetch_add(1, Ordering::Relaxed);
+            let child_anc = AncestorNode::child(dev, ino, ancestors);
+            let job = DirJob {
+                dir_id,
+                path,
+                depth: depth + 1,
+                ancestors: Some(child_anc),
+            };
+            enqueue(job);
+            Some(dir_id)
+        } else {
+            // Two non-ancestor paths alias the same directory inode; re-walk in
+            // canonical name order so ownership never varies with worker timing.
+            ctx.alias_collision.store(true, Ordering::Release);
+            dir_node.is_complete = false;
+            None
+        };
+        dirs.push((child_id, dir_node));
+    }
+
+    RawDir {
+        files: scanned.files,
+        multi_nlinks: scanned.multi_nlinks,
+        dirs,
+        has_err: scanned.has_err,
+        is_complete: scanned.is_complete,
+        own_incomplete: scanned.own_incomplete,
+    }
+}
+
+struct JobGuard<'a> {
+    pending: &'a AtomicUsize,
+    stop_signal: &'a AtomicBool,
+    tx: &'a Sender<Option<DirJob>>,
+    worker_count: usize,
+}
+
+impl Drop for JobGuard<'_> {
+    fn drop(&mut self) {
+        let panicking = std::thread::panicking();
+        if panicking {
+            self.stop_signal.store(true, Ordering::Relaxed);
+        }
+        if self.pending.fetch_sub(1, Ordering::AcqRel) == 1 || panicking {
+            for _ in 0..self.worker_count {
+                let _ = self.tx.send(None);
+            }
+        }
+    }
+}
+
+fn run_parallel_jobs<F>(
+    worker_count: usize,
+    job_tx: Sender<Option<DirJob>>,
+    job_rx: Receiver<Option<DirJob>>,
+    pending: &AtomicUsize,
+    stop_signal: &AtomicBool,
+    scan_job: F,
+) -> Vec<(usize, RawDir)>
+where
+    F: Fn(&DirJob, &mut dyn FnMut(DirJob)) -> RawDir + Sync,
+{
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let rx = &job_rx;
+            let tx = &job_tx;
+            let scan_ref = &scan_job;
+            handles.push(s.spawn(move || {
+                let mut local = Vec::new();
+                while let Ok(Some(job)) = rx.recv() {
+                    let _guard = JobGuard {
+                        pending,
+                        stop_signal,
+                        tx,
+                        worker_count,
+                    };
+                    let mut enqueue = |sub| {
+                        pending.fetch_add(1, Ordering::Relaxed);
+                        let _ = tx.send(Some(sub));
+                    };
+                    let raw = scan_ref(&job, &mut enqueue);
+                    local.push((job.dir_id, raw));
+                }
+                local
+            }));
+        }
+        let joined: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
+        let mut results = Vec::new();
+        for res in joined {
+            match res {
+                Ok(batch) => results.extend(batch),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        results
+    })
 }
 
 fn assemble_tree(
@@ -481,11 +549,7 @@ fn assemble_tree(
             for idx in raw.multi_nlinks {
                 let file = &mut raw.files[idx];
                 if !seen.insert((file.dev, file.ino)) {
-                    file.size = 0;
-                    file.disk_usage = 0;
-                    file.reclaimable = 0;
-                    file.safe_reclaimable = 0;
-                    file.safe_items = 0;
+                    mark_duplicate_hardlink(file);
                 }
             }
         }
@@ -559,6 +623,7 @@ pub fn scan_directory_with_options(
             options: &options,
             mount_points: &mount_points,
             seen_dirs: ShardedDirInodes::new(root_dev, root_ino),
+            alias_collision: AtomicBool::new(false),
             any_hardlink: AtomicBool::new(false),
             next_dir_id: AtomicUsize::new(1),
             pending: AtomicUsize::new(0),
@@ -569,8 +634,12 @@ pub fn scan_directory_with_options(
             last_progress: &last_progress,
         };
 
+        let root_ancestors = Arc::new(AncestorNode {
+            dev_ino: (root_dev, root_ino),
+            parent: None,
+        });
         let (job_tx, job_rx) = unbounded::<Option<DirJob>>();
-        let root_raw = scan_dir_parallel(&canonical, 0, &ctx, |job| {
+        let root_raw = scan_dir_parallel(&canonical, 0, Some(&root_ancestors), &ctx, |job| {
             ctx.pending.fetch_add(1, Ordering::Relaxed);
             let _ = job_tx.send(Some(job));
         });
@@ -581,50 +650,31 @@ pub fn scan_directory_with_options(
                 .map(usize::from)
                 .unwrap_or(4)
                 .clamp(2, 8);
-            let worker_results: Vec<Vec<(usize, RawDir)>> = std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(worker_count);
-                for _ in 0..worker_count {
-                    let rx = &job_rx;
-                    let tx = &job_tx;
-                    let ctx_ref = &ctx;
-                    handles.push(s.spawn(move || {
-                        let mut local = Vec::new();
-                        while let Ok(Some(job)) = rx.recv() {
-                            let raw = scan_dir_parallel(&job.path, job.depth, ctx_ref, |sub| {
-                                ctx_ref.pending.fetch_add(1, Ordering::Relaxed);
-                                let _ = tx.send(Some(sub));
-                            });
-                            local.push((job.dir_id, raw));
-                            if ctx_ref.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
-                                for _ in 0..worker_count {
-                                    let _ = tx.send(None);
-                                }
-                            }
-                        }
-                        local
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("scanner worker panicked"))
-                    .collect()
-            });
+            let batch = run_parallel_jobs(
+                worker_count,
+                job_tx,
+                job_rx,
+                &ctx.pending,
+                &stop_signal,
+                |job, enqueue| {
+                    scan_dir_parallel(&job.path, job.depth, job.ancestors.as_ref(), &ctx, enqueue)
+                },
+            );
 
             let total_dirs = ctx.next_dir_id.load(Ordering::Acquire);
             all_nodes.resize_with(total_dirs, || None);
-            for batch in worker_results {
-                for (id, raw) in batch {
-                    all_nodes[id] = Some(raw);
-                }
+            for (id, raw) in batch {
+                all_nodes[id] = Some(raw);
             }
         }
 
-        let mut seen_hardlinks = if ctx.any_hardlink.load(Ordering::Acquire) {
-            Some(HashSet::new())
-        } else {
-            None
-        };
-        assemble_tree(0, &mut root_entry, &mut all_nodes, seen_hardlinks.as_mut());
+        finalize_parallel_tree(
+            &canonical,
+            &root_meta,
+            &mut root_entry,
+            &mut all_nodes,
+            &ctx,
+        );
     } else {
         // The root's own totals cover none of its children.
         root_entry.is_complete = false;
@@ -648,45 +698,66 @@ fn throttle_progress(total_files: u64, last: Instant, now: Instant) -> bool {
     total_files.is_multiple_of(200) && now.saturating_duration_since(last).as_millis() >= 50
 }
 
+fn finalize_parallel_tree(
+    canonical: &Path,
+    root_meta: &fs::Metadata,
+    root_entry: &mut FileEntry,
+    all_nodes: &mut [Option<RawDir>],
+    ctx: &ParallelScanCtx<'_>,
+) {
+    if ctx.alias_collision.load(Ordering::Acquire) {
+        let mut seen_inodes = HashSet::new();
+        seen_inodes.insert((root_meta.dev(), root_meta.ino()));
+        *root_entry = make_dir_node(root_entry.name.clone(), canonical.to_path_buf(), root_meta);
+        scan_dir_recursive(canonical, root_entry, &ctx.dir_ctx(), 0, &mut seen_inodes);
+        return;
+    }
+    let mut seen_hardlinks = if ctx.any_hardlink.load(Ordering::Acquire) {
+        Some(HashSet::new())
+    } else {
+        None
+    };
+    assemble_tree(0, root_entry, all_nodes, seen_hardlinks.as_mut());
+}
+
 fn scan_dir_recursive(
     dir_path: &Path,
     parent_entry: &mut FileEntry,
-    root_dev: u64,
-    options: &ScannerOptions,
+    dir_ctx: &ScanDirCtx<'_>,
     depth: usize,
-    mount_points: &HashSet<PathBuf>,
     seen_inodes: &mut HashSet<(u64, u64)>,
 ) {
-    let dummy_files = AtomicU64::new(0);
-    let dummy_bytes = AtomicU64::new(0);
-    let dummy_last = Mutex::new(None);
-    let dummy_stop = AtomicBool::new(false);
-    let dir_ctx = ScanDirCtx {
-        root_dev,
-        options,
-        mount_points,
-        stop_signal: &dummy_stop,
-        progress_tx: &None,
-        files_counter: &dummy_files,
-        bytes_counter: &dummy_bytes,
-        last_progress: &dummy_last,
-    };
-    let mut mode: ScanMode<'_, fn(DirJob)> = ScanMode::Serial(SerialHandle {
-        root_dev,
-        options,
-        depth,
-        mount_points,
-        seen_inodes,
-    });
-    let mut raw = scan_one_dir(dir_path, depth, &dir_ctx, &mut mode);
-    parent_entry.has_err |= raw.has_err;
-    parent_entry.is_complete &= raw.is_complete;
-    parent_entry.own_incomplete |= raw.own_incomplete;
-    raw.files.reserve(raw.dirs.len());
-    for (_, dir_entry) in raw.dirs {
-        raw.files.push(dir_entry);
+    let mut scanned = scan_one_dir(dir_path, depth, dir_ctx);
+    parent_entry.has_err |= scanned.has_err;
+    parent_entry.is_complete &= scanned.is_complete;
+    parent_entry.own_incomplete |= scanned.own_incomplete;
+
+    if !scanned.multi_nlinks.is_empty() {
+        let files = &scanned.files;
+        scanned
+            .multi_nlinks
+            .sort_by(|&a, &b| files[a].name.cmp(&files[b].name));
+        for idx in scanned.multi_nlinks {
+            let file = &mut scanned.files[idx];
+            if !seen_inodes.insert((file.dev, file.ino)) {
+                mark_duplicate_hardlink(file);
+            }
+        }
     }
-    apply_aggregates(parent_entry, raw.files);
+    if scanned.pending_dirs.len() > 1 {
+        scanned.pending_dirs.sort_by(|a, b| a.2.name.cmp(&b.2.name));
+    }
+
+    scanned.files.reserve(scanned.pending_dirs.len());
+    for (descend, path, mut dir_node) in scanned.pending_dirs {
+        if descend && seen_inodes.insert((dir_node.dev, dir_node.ino)) {
+            scan_dir_recursive(&path, &mut dir_node, dir_ctx, depth + 1, seen_inodes);
+        } else {
+            dir_node.is_complete = false;
+        }
+        scanned.files.push(dir_node);
+    }
+    apply_aggregates(parent_entry, scanned.files);
 }
 
 /// Unix seconds of `meta` mtime for the age heatmap; 0 (unknown) when
@@ -712,8 +783,11 @@ pub(crate) fn rescan_entry(
 ) -> std::io::Result<FileEntry> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_dir() {
-        let dup = meta.nlink() > 1 && !seen_inodes.insert((meta.dev(), meta.ino()));
-        return Ok(build_file_entry(path.to_path_buf(), &meta, dup));
+        let mut entry = build_file_entry(path.to_path_buf(), &meta);
+        if meta.nlink() > 1 && !seen_inodes.insert((meta.dev(), meta.ino())) {
+            mark_duplicate_hardlink(&mut entry);
+        }
+        return Ok(entry);
     }
     let mut entry = make_dir_node(
         path.file_name()
@@ -729,17 +803,23 @@ pub(crate) fn rescan_entry(
         && options.max_depth.is_none_or(|max| base_depth < max)
         && seen_inodes.insert((meta.dev(), meta.ino()))
     {
-        scan_dir_recursive(
-            path,
-            &mut entry,
+        let dummy_files = AtomicU64::new(0);
+        let dummy_bytes = AtomicU64::new(0);
+        let dummy_last = Mutex::new(None);
+        let dummy_stop = AtomicBool::new(false);
+        let dir_ctx = ScanDirCtx {
             root_dev,
-            // Targeted refresh of an already-scanned path: the target itself
-            // was scanned, so only its rediscoved descendants are filtered.
             options,
-            base_depth,
-            &mounts,
-            seen_inodes,
-        );
+            mount_points: &mounts,
+            stop_signal: &dummy_stop,
+            progress_tx: &None,
+            files_counter: &dummy_files,
+            bytes_counter: &dummy_bytes,
+            last_progress: &dummy_last,
+        };
+        // Targeted refresh of an already-scanned path: the target itself
+        // was scanned, so only its rediscoved descendants are filtered.
+        scan_dir_recursive(path, &mut entry, &dir_ctx, base_depth, seen_inodes);
     } else {
         // The rescan stopped at the same boundary a full scan would hit.
         entry.is_complete = false;
@@ -1476,5 +1556,125 @@ mod race_tests {
         let mut nodes: Vec<Option<RawDir>> = vec![None];
         assemble_tree(0, &mut entry, &mut nodes, None);
         assert!(!entry.is_complete);
+    }
+
+    #[test]
+    fn worker_panic_wakes_siblings_instead_of_hanging() {
+        let (job_tx, job_rx) = unbounded::<Option<DirJob>>();
+        let pending = AtomicUsize::new(3);
+        let stop_signal = AtomicBool::new(false);
+        for dir_id in 0..3 {
+            let job = DirJob {
+                dir_id,
+                path: PathBuf::from("/unused"),
+                depth: 1,
+                ancestors: None,
+            };
+            job_tx.send(Some(job)).unwrap();
+        }
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_parallel_jobs(4, job_tx, job_rx, &pending, &stop_signal, |job, _| {
+                if job.dir_id == 0 {
+                    panic!("injected worker failure");
+                }
+                RawDir {
+                    files: Vec::new(),
+                    multi_nlinks: Vec::new(),
+                    dirs: Vec::new(),
+                    has_err: false,
+                    is_complete: true,
+                    own_incomplete: false,
+                }
+            })
+        }));
+        assert!(outcome.is_err(), "worker panic must propagate cleanly");
+        assert!(stop_signal.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn alias_collision_and_cycle_handling() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub_a = dir.path().join("a");
+        let sub_b = dir.path().join("b");
+        std::fs::create_dir(&sub_a).unwrap();
+        std::fs::create_dir(&sub_b).unwrap();
+        let shared = sub_b.join("shared.bin");
+        std::fs::write(&shared, vec![1u8; 4096]).unwrap();
+        std::fs::hard_link(&shared, sub_a.join("shared.bin")).unwrap();
+
+        let root_meta = fs::symlink_metadata(dir.path()).unwrap();
+        let sub_a_meta = fs::symlink_metadata(&sub_a).unwrap();
+        let options = ScannerOptions {
+            cross_mounts: true,
+            ..Default::default()
+        };
+        let mounts = HashSet::new();
+        let files_counter = AtomicU64::new(0);
+        let bytes_counter = AtomicU64::new(0);
+        let last_progress = Mutex::new(None);
+        let stop = AtomicBool::new(false);
+
+        let ctx = ParallelScanCtx {
+            root_dev: root_meta.dev(),
+            options: &options,
+            mount_points: &mounts,
+            seen_dirs: ShardedDirInodes::new(root_meta.dev(), root_meta.ino()),
+            alias_collision: AtomicBool::new(false),
+            any_hardlink: AtomicBool::new(false),
+            next_dir_id: AtomicUsize::new(1),
+            pending: AtomicUsize::new(0),
+            progress_tx: &None,
+            stop_signal: &stop,
+            files_counter: &files_counter,
+            bytes_counter: &bytes_counter,
+            last_progress: &last_progress,
+        };
+
+        // Self-ancestor inode stops traversal as a cycle without marking alias collision.
+        let cycle_anc = Arc::new(AncestorNode {
+            dev_ino: (sub_a_meta.dev(), sub_a_meta.ino()),
+            parent: None,
+        });
+        let raw_cycle = scan_dir_parallel(dir.path(), 0, Some(&cycle_anc), &ctx, |_| {});
+        assert!(!ctx.alias_collision.load(Ordering::Acquire));
+        assert!(raw_cycle
+            .dirs
+            .iter()
+            .any(|(id, d)| d.name == "a" && id.is_none() && !d.is_complete));
+
+        // Pre-populated sibling inode triggers canonical serial fallback via finalize_parallel_tree.
+        ctx.seen_dirs.insert(sub_a_meta.dev(), sub_a_meta.ino());
+        let root_anc = Arc::new(AncestorNode {
+            dev_ino: (root_meta.dev(), root_meta.ino()),
+            parent: None,
+        });
+        let raw_alias = scan_dir_parallel(dir.path(), 0, Some(&root_anc), &ctx, |_| {});
+        assert!(ctx.alias_collision.load(Ordering::Acquire));
+        assert!(raw_alias
+            .dirs
+            .iter()
+            .any(|(id, d)| d.name == "a" && id.is_none()));
+
+        let mut root_entry =
+            make_dir_node("root".to_string(), dir.path().to_path_buf(), &root_meta);
+        let mut nodes = vec![Some(raw_alias)];
+        finalize_parallel_tree(dir.path(), &root_meta, &mut root_entry, &mut nodes, &ctx);
+        assert_eq!(root_entry.size, 4096);
+        let a_entry = root_entry.children.iter().find(|c| c.name == "a").unwrap();
+        let b_entry = root_entry.children.iter().find(|c| c.name == "b").unwrap();
+        assert_eq!(a_entry.size, 4096);
+        assert_eq!(b_entry.size, 0);
+
+        let shared_meta = fs::symlink_metadata(&shared).unwrap();
+        let mut seen = HashSet::from([(shared_meta.dev(), shared_meta.ino())]);
+        let dup_file = rescan_entry(
+            &shared,
+            root_meta.dev(),
+            &mut seen,
+            &ScannerOptions::default(),
+            0,
+        )
+        .unwrap();
+        assert_eq!((dup_file.size, dup_file.disk_usage), (0, 0));
     }
 }
