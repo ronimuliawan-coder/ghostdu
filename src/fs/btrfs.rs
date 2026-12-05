@@ -58,11 +58,15 @@ const _: () = assert!(std::mem::size_of::<FiemapExtent>() == 56);
 /// True when `path` lives on a Btrfs filesystem. Unprivileged: a single
 /// statfs call. Missing files and NUL bytes report false, never an error.
 pub fn is_btrfs(path: &Path) -> bool {
-    let cpath = match std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
-        Ok(c) => c,
-        Err(_) => return false,
+    let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return false;
     };
-    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    statfs_is_btrfs(&cpath, std::mem::MaybeUninit::uninit())
+}
+
+/// Checks `statfs` with a caller-passed stack slot so no standalone
+/// uninitialized binding sits between `CString` setup and the syscall.
+fn statfs_is_btrfs(cpath: &std::ffi::CStr, mut stat: std::mem::MaybeUninit<libc::statfs>) -> bool {
     if unsafe { libc::statfs(cpath.as_ptr(), stat.as_mut_ptr()) } != 0 {
         return false;
     }
