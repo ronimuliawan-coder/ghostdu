@@ -562,7 +562,7 @@ fn handle_filesystem_keys(app: &mut App, key: KeyEvent) -> EventResult {
             // unlike the process working directory is always the scanned tree.
             let home = std::env::var("HOME")
                 .map(PathBuf::from)
-                .unwrap_or_else(|_| app.current_dir_entry().path.clone());
+                .unwrap_or_else(|_| app.current_path());
             EventResult::RescanPath(home)
         }
 
@@ -644,28 +644,27 @@ fn handle_filesystem_keys(app: &mut App, key: KeyEvent) -> EventResult {
         }
         // Shell & desktop integration: suspend for a subshell, or fire-and-forget.
         KeyCode::Char('!') => {
+            let cur_dir = app.current_path();
             let dir = app
                 .visible_children()
                 .get(app.cursor_index)
                 .map(|e| {
                     if e.is_dir && !e.is_symlink {
-                        e.path.clone()
+                        cur_dir.join(e.name.as_os_str())
                     } else {
-                        e.path
-                            .parent()
-                            .map(|p| p.to_path_buf())
-                            .unwrap_or_else(|| e.path.clone())
+                        cur_dir.clone()
                     }
                 })
-                .unwrap_or_else(|| app.current_dir_entry().path.clone());
+                .unwrap_or(cur_dir);
             EventResult::Subshell(dir)
         }
         KeyCode::Char('o') | KeyCode::Char('O') => {
-            if let Some(target) = app
+            if let Some(name) = app
                 .visible_children()
                 .get(app.cursor_index)
-                .map(|e| e.path.clone())
+                .map(|e| e.name.clone())
             {
+                let target = app.current_path().join(name.as_os_str());
                 use std::process::Stdio;
                 match std::process::Command::new("xdg-open")
                     .arg(&target)
@@ -688,11 +687,12 @@ fn handle_filesystem_keys(app: &mut App, key: KeyEvent) -> EventResult {
             EventResult::Continue
         }
         KeyCode::Char('y') | KeyCode::Char('Y') => {
-            if let Some(target) = app
+            if let Some(name) = app
                 .visible_children()
                 .get(app.cursor_index)
-                .map(|e| e.path.clone())
+                .map(|e| e.name.clone())
             {
+                let target = app.current_path().join(name.as_os_str());
                 let status = copy_to_clipboard(app, &target);
                 app.apply_clipboard_start(status);
             }
@@ -727,9 +727,9 @@ mod key_matrix_tests {
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(dir.path().join("a.txt"), "aaaaaaaaaa").unwrap();
         std::fs::write(sub.join("b.txt"), "b").unwrap();
-        let root = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+        let scanned = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
         Fixture {
-            app: App::new(root),
+            app: App::new(scanned.root_path, scanned.root),
             _dir: dir,
         }
     }
@@ -1358,7 +1358,7 @@ mod key_view_tests {
         let app = &mut fx.app;
         // Scope trash into the fixture: y on a trash prompt executes for
         // real, and must never reach the developer's wastebin.
-        let _xdg = crate::XdgGuard::set(&app.root_entry.path.join("xdg"));
+        let _xdg = crate::XdgGuard::set(&app.root_path.join("xdg"));
         // Plain y confirm round-trip on a trash prompt (executes for real).
         app.prompt_move_to_trash();
         assert!(matches!(
@@ -1472,7 +1472,7 @@ mod key_view_tests {
         ));
         // The y-confirmed trash above landed inside the fixture-scoped XDG
         // home, never the developer's wastebin.
-        assert!(app.root_entry.path.join("xdg").exists());
+        assert!(app.root_path.join("xdg").exists());
     }
 }
 

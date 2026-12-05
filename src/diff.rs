@@ -4,9 +4,15 @@
 //! block consumption. All lists sort by delta magnitude, then path, so output
 //! is deterministic across runs.
 
-use crate::fs::entry::{DeleteSafety, FileEntry, GhostKind, EXPORT_FORMAT_VERSION};
+use crate::fs::entry::{
+    mark_field, require_fields, DeleteSafety, EnvelopeField, FileEntry, GhostKind, NodeField,
+    PathCursor, ENV_FORMAT_VERSION, ENV_ROOT, ENV_TOOL_VERSION, EXPORT_FORMAT_VERSION,
+    NODE_CHILDREN, NODE_DELETE_SAFETY, NODE_DEV, NODE_DISK_USAGE, NODE_GHOST_KIND, NODE_HAS_ERR,
+    NODE_INO, NODE_IS_COMPLETE, NODE_IS_DIR, NODE_IS_SYMLINK, NODE_ITEMS_COUNT, NODE_MTIME_SECS,
+    NODE_NAME, NODE_OWN_MTIME_SECS, NODE_PATH, NODE_RECLAIMABLE, NODE_SAFE_ITEMS,
+    NODE_SAFE_RECLAIMABLE, NODE_SIZE, REQUIRED_ENV_FIELDS, REQUIRED_NODE_FIELDS,
+};
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use serde::Deserialize;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Read;
@@ -60,11 +66,27 @@ enum DiffSlot {
     Both(u64, u64),
 }
 
-fn collect_before<'a>(root: &'a FileEntry, map: &mut HashMap<&'a Path, DiffSlot>) {
-    map.insert(root.path.as_path(), DiffSlot::Before(root.disk_usage));
-    for child in &root.children {
-        collect_before(child, map);
+fn collect_before(root_path: &Path, root: &FileEntry, map: &mut HashMap<PathBuf, DiffSlot>) {
+    fn walk(entry: &FileEntry, cursor: &mut PathCursor, map: &mut HashMap<PathBuf, DiffSlot>) {
+        map.insert(
+            cursor.as_path().to_path_buf(),
+            DiffSlot::Before(entry.disk_usage),
+        );
+        for child in &entry.children {
+            let saved = cursor.push_entry_name(&child.name);
+            walk(child, cursor, map);
+            cursor.pop_to(saved);
+        }
     }
+    let mut cursor = PathCursor::new(root_path);
+    walk(root, &mut cursor, map);
+}
+
+fn merge_after_slot(slot: &mut DiffSlot, after_bytes: u64) {
+    *slot = match *slot {
+        DiffSlot::Before(before) | DiffSlot::Both(before, _) => DiffSlot::Both(before, after_bytes),
+        DiffSlot::After(_) => DiffSlot::After(after_bytes),
+    };
 }
 
 fn insert_after<K: Eq + std::hash::Hash>(
@@ -73,22 +95,28 @@ fn insert_after<K: Eq + std::hash::Hash>(
     after_bytes: u64,
 ) {
     map.entry(path)
-        .and_modify(|slot| {
-            *slot = match *slot {
-                DiffSlot::Before(before) | DiffSlot::Both(before, _) => {
-                    DiffSlot::Both(before, after_bytes)
-                }
-                DiffSlot::After(_) => DiffSlot::After(after_bytes),
-            };
-        })
+        .and_modify(|slot| merge_after_slot(slot, after_bytes))
         .or_insert(DiffSlot::After(after_bytes));
 }
 
-fn walk_after<'a>(root: &'a FileEntry, map: &mut HashMap<&'a Path, DiffSlot>) {
-    insert_after(map, root.path.as_path(), root.disk_usage);
-    for child in &root.children {
-        walk_after(child, map);
+fn walk_after(root_path: &Path, root: &FileEntry, map: &mut HashMap<PathBuf, DiffSlot>) {
+    fn walk(entry: &FileEntry, cursor: &mut PathCursor, map: &mut HashMap<PathBuf, DiffSlot>) {
+        if let Some(slot) = map.get_mut(cursor.as_path()) {
+            merge_after_slot(slot, entry.disk_usage);
+        } else {
+            map.insert(
+                cursor.as_path().to_path_buf(),
+                DiffSlot::After(entry.disk_usage),
+            );
+        }
+        for child in &entry.children {
+            let saved = cursor.push_entry_name(&child.name);
+            walk(child, cursor, map);
+            cursor.pop_to(saved);
+        }
     }
+    let mut cursor = PathCursor::new(root_path);
+    walk(root, &mut cursor, map);
 }
 
 fn finalize_report<K: Into<PathBuf>>(map: HashMap<K, DiffSlot>) -> DiffReport {
@@ -137,116 +165,20 @@ fn finalize_report<K: Into<PathBuf>>(map: HashMap<K, DiffSlot>) -> DiffReport {
     report
 }
 
-/// Compare two scanned trees using one shared `HashMap<&Path, DiffSlot>`,
-/// preserving last-wins semantics for any duplicate paths without cloning
-/// `PathBuf` keys for unchanged/non-top-10 entries.
-pub fn diff_trees(before: &FileEntry, after: &FileEntry) -> DiffReport {
+/// Compare two scanned trees using one shared `HashMap<PathBuf, DiffSlot>`,
+/// reconstructing descendant paths from `before_root_path` / `after_root_path`
+/// and preserving last-wins semantics for duplicate paths without allocating a
+/// `PathBuf` for existing entries in `after`.
+pub fn diff_trees(
+    before_root_path: &Path,
+    before: &FileEntry,
+    after_root_path: &Path,
+    after: &FileEntry,
+) -> DiffReport {
     let mut map = HashMap::new();
-    collect_before(before, &mut map);
-    walk_after(after, &mut map);
+    collect_before(before_root_path, before, &mut map);
+    walk_after(after_root_path, after, &mut map);
     finalize_report(map)
-}
-
-#[derive(Deserialize)]
-#[serde(field_identifier, rename_all = "snake_case")]
-enum EnvelopeField {
-    FormatVersion,
-    ToolVersion,
-    Root,
-    #[serde(other)]
-    Other,
-}
-
-#[derive(Deserialize)]
-#[serde(field_identifier, rename_all = "snake_case")]
-enum NodeField {
-    Name,
-    Path,
-    Size,
-    DiskUsage,
-    Reclaimable,
-    ItemsCount,
-    SafeReclaimable,
-    SafeItems,
-    IsDir,
-    IsSymlink,
-    Dev,
-    Ino,
-    GhostKind,
-    DeleteSafety,
-    HasErr,
-    IsComplete,
-    MtimeSecs,
-    OwnMtimeSecs,
-    Children,
-    #[serde(other)]
-    Other,
-}
-
-const ENV_FORMAT_VERSION: u32 = 1 << 0;
-const ENV_TOOL_VERSION: u32 = 1 << 1;
-const ENV_ROOT: u32 = 1 << 2;
-
-const REQUIRED_ENV_FIELDS: &[(u32, &str)] = &[
-    (ENV_FORMAT_VERSION, "format_version"),
-    (ENV_TOOL_VERSION, "tool_version"),
-    (ENV_ROOT, "root"),
-];
-
-const NODE_NAME: u32 = 1 << 0;
-const NODE_PATH: u32 = 1 << 1;
-const NODE_SIZE: u32 = 1 << 2;
-const NODE_DISK_USAGE: u32 = 1 << 3;
-const NODE_RECLAIMABLE: u32 = 1 << 4;
-const NODE_ITEMS_COUNT: u32 = 1 << 5;
-const NODE_SAFE_RECLAIMABLE: u32 = 1 << 6;
-const NODE_SAFE_ITEMS: u32 = 1 << 7;
-const NODE_IS_DIR: u32 = 1 << 8;
-const NODE_IS_SYMLINK: u32 = 1 << 9;
-const NODE_DEV: u32 = 1 << 10;
-const NODE_INO: u32 = 1 << 11;
-const NODE_GHOST_KIND: u32 = 1 << 12;
-const NODE_DELETE_SAFETY: u32 = 1 << 13;
-const NODE_HAS_ERR: u32 = 1 << 14;
-const NODE_CHILDREN: u32 = 1 << 15;
-const NODE_IS_COMPLETE: u32 = 1 << 16;
-const NODE_MTIME_SECS: u32 = 1 << 17;
-const NODE_OWN_MTIME_SECS: u32 = 1 << 18;
-
-const REQUIRED_NODE_FIELDS: &[(u32, &str)] = &[
-    (NODE_NAME, "name"),
-    (NODE_PATH, "path"),
-    (NODE_SIZE, "size"),
-    (NODE_DISK_USAGE, "disk_usage"),
-    (NODE_RECLAIMABLE, "reclaimable"),
-    (NODE_ITEMS_COUNT, "items_count"),
-    (NODE_SAFE_RECLAIMABLE, "safe_reclaimable"),
-    (NODE_SAFE_ITEMS, "safe_items"),
-    (NODE_IS_DIR, "is_dir"),
-    (NODE_IS_SYMLINK, "is_symlink"),
-    (NODE_DEV, "dev"),
-    (NODE_INO, "ino"),
-    (NODE_GHOST_KIND, "ghost_kind"),
-    (NODE_DELETE_SAFETY, "delete_safety"),
-    (NODE_HAS_ERR, "has_err"),
-    (NODE_CHILDREN, "children"),
-];
-
-fn mark_field<E: de::Error>(seen: &mut u32, bit: u32, name: &'static str) -> Result<(), E> {
-    if (*seen & bit) != 0 {
-        return Err(E::duplicate_field(name));
-    }
-    *seen |= bit;
-    Ok(())
-}
-
-fn require_fields<E: de::Error>(seen: u32, required: &[(u32, &'static str)]) -> Result<(), E> {
-    for &(bit, name) in required {
-        if (seen & bit) == 0 {
-            return Err(E::missing_field(name));
-        }
-    }
-    Ok(())
 }
 
 fn validate_format_version<E: de::Error>(version: u32) -> Result<(), E> {
@@ -520,10 +452,9 @@ mod tests {
     use super::*;
     use crate::fs::entry::{DeleteSafety, GhostKind};
 
-    fn file(path: &str, disk_usage: u64) -> FileEntry {
+    fn file(name: &str, disk_usage: u64) -> FileEntry {
         FileEntry::new_file(
-            path.to_string(),
-            PathBuf::from(path),
+            name.to_string(),
             disk_usage,
             disk_usage,
             false,
@@ -537,7 +468,6 @@ mod tests {
     fn tree(children: Vec<FileEntry>) -> FileEntry {
         let mut root = FileEntry::new_dir(
             "root".to_string(),
-            PathBuf::from("/root"),
             1,
             1,
             GhostKind::None,
@@ -554,23 +484,24 @@ mod tests {
     #[test]
     fn diff_categorizes_every_change_kind() {
         let before_children = vec![
-            file("/root/gone.txt", 100),
-            file("/root/gone2.txt", 200),
-            file("/root/grow.txt", 100),
-            file("/root/same.txt", 100),
-            file("/root/shrink2.txt", 200),
-            file("/root/steady.txt", 100),
+            file("gone.txt", 100),
+            file("gone2.txt", 200),
+            file("grow.txt", 100),
+            file("same.txt", 100),
+            file("shrink2.txt", 200),
+            file("steady.txt", 100),
         ];
         let before = tree(before_children);
         let after = tree(vec![
-            file("/root/grow.txt", 300),
-            file("/root/new.txt", 50),
-            file("/root/new2.txt", 60),
-            file("/root/same.txt", 50),
-            file("/root/shrink2.txt", 80),
-            file("/root/steady.txt", 100),
+            file("grow.txt", 300),
+            file("new.txt", 50),
+            file("new2.txt", 60),
+            file("same.txt", 50),
+            file("shrink2.txt", 80),
+            file("steady.txt", 100),
         ]);
-        let report = diff_trees(&before, &after);
+        let root_path = Path::new("/root");
+        let report = diff_trees(root_path, &before, root_path, &after);
         assert_eq!(report.added.len(), 2);
         assert_eq!(report.added[0].path, PathBuf::from("/root/new2.txt"));
         assert_eq!(report.removed.len(), 2);
@@ -597,8 +528,9 @@ mod tests {
     #[test]
     fn report_sanitizes_control_characters_in_paths() {
         let before = tree(vec![]);
-        let after = tree(vec![file("/root/evil\u{1b}]0;pwned\u{7}.txt", 10)]);
-        let report = diff_trees(&before, &after).to_string();
+        let after = tree(vec![file("evil\u{1b}]0;pwned\u{7}.txt", 10)]);
+        let root_path = Path::new("/root");
+        let report = diff_trees(root_path, &before, root_path, &after).to_string();
         assert!(!report.contains('\u{1b}'));
         assert!(!report.contains('\u{7}'));
         assert!(report.contains("evil\u{241b}]0;pwned\u{2407}.txt"));
@@ -609,10 +541,11 @@ mod tests {
         let before = tree(vec![]);
         let after = tree(
             (0..12u64)
-                .map(|i| file(&format!("/root/f{i:02}.txt"), 100 + i))
+                .map(|i| file(&format!("f{i:02}.txt"), 100 + i))
                 .collect(),
         );
-        let report = diff_trees(&before, &after);
+        let root_path = Path::new("/root");
+        let report = diff_trees(root_path, &before, root_path, &after);
         assert_eq!(report.added.len(), 10);
         assert_eq!(report.added_count, 12);
         assert_eq!(report.added_bytes, (0..12u64).map(|i| 100 + i).sum::<u64>());
@@ -624,16 +557,17 @@ mod tests {
     #[test]
     fn large_u64_deltas_and_totals_do_not_wrap_or_overflow() {
         let before = tree(vec![
-            file("/root/shrank_huge.bin", u64::MAX),
-            file("/root/removed_a.bin", u64::MAX - 10),
-            file("/root/removed_b.bin", 100),
+            file("shrank_huge.bin", u64::MAX),
+            file("removed_a.bin", u64::MAX - 10),
+            file("removed_b.bin", 100),
         ]);
         let after = tree(vec![
-            file("/root/shrank_huge.bin", 1),
-            file("/root/grew_huge.bin", u64::MAX),
-            file("/root/added_b.bin", 100),
+            file("shrank_huge.bin", 1),
+            file("grew_huge.bin", u64::MAX),
+            file("added_b.bin", 100),
         ]);
-        let report = diff_trees(&before, &after);
+        let root_path = Path::new("/root");
+        let report = diff_trees(root_path, &before, root_path, &after);
         assert_eq!(report.added_bytes, u64::MAX);
         assert_eq!(report.removed_bytes, u64::MAX);
         assert_eq!(report.shrunk[0].change(), -(u64::MAX as i128 - 1));
@@ -647,23 +581,26 @@ mod tests {
         use crate::fs::entry::ExportEnvelope;
 
         let before = tree(vec![
-            file("/root/gone.txt", 200),
-            file("/root/grow.txt", 100),
-            file("/root/shrink.txt", 300),
-            file("/root/same.txt", 50),
+            file("gone.txt", 200),
+            file("grow.txt", 100),
+            file("shrink.txt", 300),
+            file("same.txt", 50),
         ]);
         let after = tree(vec![
-            file("/root/new.txt", 90),
-            file("/root/grow.txt", 400),
-            file("/root/shrink.txt", 120),
-            file("/root/same.txt", 50),
+            file("new.txt", 90),
+            file("grow.txt", 400),
+            file("shrink.txt", 120),
+            file("same.txt", 50),
         ]);
+        let root_path = Path::new("/root");
 
-        let before_json = serde_json::to_vec(&ExportEnvelope::wrap(before.clone())).unwrap();
-        let after_json = serde_json::to_vec(&ExportEnvelope::wrap(after.clone())).unwrap();
+        let before_json =
+            serde_json::to_vec(&ExportEnvelope::wrap(root_path, before.clone())).unwrap();
+        let after_json =
+            serde_json::to_vec(&ExportEnvelope::wrap(root_path, after.clone())).unwrap();
         let streamed =
             diff_snapshot_readers(before_json.as_slice(), after_json.as_slice()).unwrap();
-        assert_eq!(streamed, diff_trees(&before, &after));
+        assert_eq!(streamed, diff_trees(root_path, &before, root_path, &after));
 
         // Unsupported format_version and malformed structures fail cleanly.
         let v1 = br#"{"format_version":1,"tool_version":"0.1.0","root":{"path":"/r","disk_usage":0,"children":[]}}"#;
@@ -701,14 +638,15 @@ mod tests {
     fn duplicate_paths_preserve_last_wins_without_inflating_totals() {
         use crate::fs::entry::ExportEnvelope;
 
-        let before = tree(vec![file("/root/dup.txt", 10), file("/root/dup.txt", 20)]);
+        let before = tree(vec![file("dup.txt", 10), file("dup.txt", 20)]);
         let after = tree(vec![
-            file("/root/dup.txt", 30),
-            file("/root/dup.txt", 50),
-            file("/root/new_dup.txt", 5),
-            file("/root/new_dup.txt", 15),
+            file("dup.txt", 30),
+            file("dup.txt", 50),
+            file("new_dup.txt", 5),
+            file("new_dup.txt", 15),
         ]);
-        let report = diff_trees(&before, &after);
+        let root_path = Path::new("/root");
+        let report = diff_trees(root_path, &before, root_path, &after);
         assert_eq!(report.added_count, 1);
         assert_eq!(report.added_bytes, 15);
         assert_eq!(report.grown.len(), 2);
@@ -720,8 +658,8 @@ mod tests {
         assert_eq!(dup.before_bytes, 20);
         assert_eq!(dup.after_bytes, 50);
 
-        let before_json = serde_json::to_vec(&ExportEnvelope::wrap(before)).unwrap();
-        let after_json = serde_json::to_vec(&ExportEnvelope::wrap(after)).unwrap();
+        let before_json = serde_json::to_vec(&ExportEnvelope::wrap(root_path, before)).unwrap();
+        let after_json = serde_json::to_vec(&ExportEnvelope::wrap(root_path, after)).unwrap();
         let streamed =
             diff_snapshot_readers(before_json.as_slice(), after_json.as_slice()).unwrap();
         assert_eq!(streamed, report);

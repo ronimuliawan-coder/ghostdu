@@ -1,14 +1,15 @@
-use serde::{Deserialize, Serialize, Serializer};
-use std::path::PathBuf;
+use serde::{
+    de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor},
+    Deserialize, Serialize, Serializer,
+};
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::ops::Deref;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
-
-/// Filesystem paths are arbitrary bytes; JSON export must not fail on
-/// non-UTF-8 names (the scanner accepts them), so serialize lossily.
-#[allow(clippy::ptr_arg)] // serde's serialize_with requires the field type here
-fn lossy_path<S: Serializer>(path: &PathBuf, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(&path.to_string_lossy())
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(dead_code)]
@@ -173,12 +174,151 @@ impl DeleteSafety {
     }
 }
 
+/// Compact entry filename storing valid UTF-8 inline as a `Box<str>` and
+/// preserving raw OS bytes out-of-line only for non-UTF-8 filenames. Keeps
+/// `size_of::<EntryName>() == 16` (`size_of::<FileEntry>() == 128`) while
+/// making live filesystem operations lossless on non-UTF-8 paths.
+#[derive(Debug, Clone, Eq)]
+pub enum EntryName {
+    Utf8(Box<str>),
+    NonUtf8(Box<(Box<str>, Box<[u8]>)>),
+}
+
+impl EntryName {
+    pub fn from_os_str(raw: &OsStr) -> Self {
+        let bytes = raw.as_encoded_bytes();
+        match std::str::from_utf8(bytes) {
+            Ok(s) => Self::Utf8(Box::from(s)),
+            Err(_) => Self::NonUtf8(Box::new((
+                Box::from(raw.to_string_lossy().as_ref()),
+                Box::from(bytes),
+            ))),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Utf8(s) => s,
+            Self::NonUtf8(pair) => &pair.0,
+        }
+    }
+
+    pub fn as_os_bytes(&self) -> &[u8] {
+        match self {
+            Self::Utf8(s) => s.as_bytes(),
+            Self::NonUtf8(pair) => &pair.1,
+        }
+    }
+
+    pub fn as_os_str(&self) -> &OsStr {
+        OsStr::from_bytes(self.as_os_bytes())
+    }
+}
+
+impl Deref for EntryName {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for EntryName {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<OsStr> for EntryName {
+    fn as_ref(&self) -> &OsStr {
+        self.as_os_str()
+    }
+}
+
+impl fmt::Display for EntryName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl PartialEq for EntryName {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_os_bytes() == other.as_os_bytes()
+    }
+}
+
+impl Hash for EntryName {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_os_bytes().hash(state);
+    }
+}
+
+impl PartialEq<str> for EntryName {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for EntryName {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialOrd for EntryName {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for EntryName {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_str()
+            .cmp(other.as_str())
+            .then_with(|| self.as_os_bytes().cmp(other.as_os_bytes()))
+    }
+}
+
+impl From<&str> for EntryName {
+    fn from(s: &str) -> Self {
+        Self::Utf8(Box::from(s))
+    }
+}
+
+impl From<String> for EntryName {
+    fn from(s: String) -> Self {
+        Self::Utf8(s.into_boxed_str())
+    }
+}
+
+impl From<&OsStr> for EntryName {
+    fn from(s: &OsStr) -> Self {
+        Self::from_os_str(s)
+    }
+}
+
+impl From<OsString> for EntryName {
+    fn from(s: OsString) -> Self {
+        Self::from_os_str(s.as_os_str())
+    }
+}
+
+impl Serialize for EntryName {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for EntryName {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::from)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[allow(dead_code)]
 pub struct FileEntry {
-    pub name: String,
-    #[serde(serialize_with = "lossy_path")]
-    pub path: PathBuf,
+    pub name: EntryName,
     pub size: u64,             // Apparent file size in bytes
     pub disk_usage: u64,       // Allocated disk space (blocks * 512)
     pub reclaimable: u64,      // Conservative blocks freed; excludes all multiply-linked files
@@ -285,8 +425,7 @@ pub fn age_glyph(tier: AgeTier) -> &'static str {
 impl FileEntry {
     #[allow(clippy::too_many_arguments)]
     pub fn new_file(
-        name: String,
-        path: PathBuf,
+        name: impl Into<EntryName>,
         size: u64,
         disk_usage: u64,
         is_symlink: bool,
@@ -301,8 +440,7 @@ impl FileEntry {
             (0, 0)
         };
         Self {
-            name,
-            path,
+            name: name.into(),
             size,
             disk_usage,
             reclaimable: disk_usage,
@@ -325,16 +463,14 @@ impl FileEntry {
     }
 
     pub fn new_dir(
-        name: String,
-        path: PathBuf,
+        name: impl Into<EntryName>,
         dev: u64,
         ino: u64,
         ghost_kind: GhostKind,
         delete_safety: DeleteSafety,
     ) -> Self {
         Self {
-            name,
-            path,
+            name: name.into(),
             size: 0,
             disk_usage: 0,
             reclaimable: 0,
@@ -383,22 +519,85 @@ impl FileEntry {
     }
 }
 
+/// Completed directory tree anchored at its canonical root path.
+#[derive(Debug, Clone)]
+pub struct ScannedTree {
+    pub root_path: PathBuf,
+    pub root: FileEntry,
+}
+
+/// Reusable path buffer for tree walks without per-node `PathBuf` allocations.
+#[derive(Clone)]
+pub(crate) struct PathCursor {
+    bytes: Vec<u8>,
+}
+
+impl PathCursor {
+    pub(crate) fn new(root: &Path) -> Self {
+        let raw = root.as_os_str().as_encoded_bytes();
+        let mut bytes = Vec::with_capacity(raw.len() + 256);
+        bytes.extend_from_slice(raw);
+        Self { bytes }
+    }
+
+    #[inline]
+    pub(crate) fn as_path(&self) -> &Path {
+        Path::new(OsStr::from_bytes(&self.bytes))
+    }
+
+    #[inline]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(crate) fn push_bytes(&mut self, segment: &[u8]) -> usize {
+        let saved = self.bytes.len();
+        if !self.bytes.is_empty() && !self.bytes.ends_with(b"/") {
+            self.bytes.push(b'/');
+        }
+        self.bytes.extend_from_slice(segment);
+        saved
+    }
+
+    #[inline]
+    pub(crate) fn push_entry_name(&mut self, name: &EntryName) -> usize {
+        self.push_bytes(name.as_os_bytes())
+    }
+
+    #[inline]
+    pub(crate) fn pop_to(&mut self, saved: usize) {
+        self.bytes.truncate(saved);
+    }
+
+    pub(crate) fn matches_joined(parent: &[u8], segment: &[u8], actual: &[u8]) -> bool {
+        let sep = usize::from(!parent.is_empty() && !parent.ends_with(b"/"));
+        actual.len() == parent.len() + sep + segment.len()
+            && actual.starts_with(parent)
+            && (sep == 0 || actual[parent.len()] == b'/')
+            && actual[parent.len() + sep..] == *segment
+    }
+}
+
 /// Versioned `--export` envelope. Bump on breaking tree-shape changes;
 /// `--import`/`diff` reject unknown versions. Version 2 adds `is_complete`.
+/// In memory only `root_path` is stored alongside `FileEntry`; v2 JSON still
+/// emits and validates `"path"` on every node by reconstructing ancestry.
 pub const EXPORT_FORMAT_VERSION: u32 = 2;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct ExportEnvelope {
     pub format_version: u32,
     pub tool_version: String,
+    pub root_path: PathBuf,
     pub root: FileEntry,
 }
 
 impl ExportEnvelope {
-    pub fn wrap(root: FileEntry) -> Self {
+    pub fn wrap(root_path: impl Into<PathBuf>, root: FileEntry) -> Self {
         Self {
             format_version: EXPORT_FORMAT_VERSION,
             tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            root_path: root_path.into(),
             root,
         }
     }
@@ -412,6 +611,505 @@ impl ExportEnvelope {
             )));
         }
         Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+pub(crate) enum EnvelopeField {
+    FormatVersion,
+    ToolVersion,
+    Root,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+pub(crate) enum NodeField {
+    Name,
+    Path,
+    Size,
+    DiskUsage,
+    Reclaimable,
+    ItemsCount,
+    SafeReclaimable,
+    SafeItems,
+    IsDir,
+    IsSymlink,
+    Dev,
+    Ino,
+    GhostKind,
+    DeleteSafety,
+    HasErr,
+    IsComplete,
+    MtimeSecs,
+    OwnMtimeSecs,
+    Children,
+    #[serde(other)]
+    Other,
+}
+
+pub(crate) const ENV_FORMAT_VERSION: u32 = 1 << 0;
+pub(crate) const ENV_TOOL_VERSION: u32 = 1 << 1;
+pub(crate) const ENV_ROOT: u32 = 1 << 2;
+
+pub(crate) const REQUIRED_ENV_FIELDS: &[(u32, &str)] = &[
+    (ENV_FORMAT_VERSION, "format_version"),
+    (ENV_TOOL_VERSION, "tool_version"),
+    (ENV_ROOT, "root"),
+];
+
+pub(crate) const NODE_NAME: u32 = 1 << 0;
+pub(crate) const NODE_PATH: u32 = 1 << 1;
+pub(crate) const NODE_SIZE: u32 = 1 << 2;
+pub(crate) const NODE_DISK_USAGE: u32 = 1 << 3;
+pub(crate) const NODE_RECLAIMABLE: u32 = 1 << 4;
+pub(crate) const NODE_ITEMS_COUNT: u32 = 1 << 5;
+pub(crate) const NODE_SAFE_RECLAIMABLE: u32 = 1 << 6;
+pub(crate) const NODE_SAFE_ITEMS: u32 = 1 << 7;
+pub(crate) const NODE_IS_DIR: u32 = 1 << 8;
+pub(crate) const NODE_IS_SYMLINK: u32 = 1 << 9;
+pub(crate) const NODE_DEV: u32 = 1 << 10;
+pub(crate) const NODE_INO: u32 = 1 << 11;
+pub(crate) const NODE_GHOST_KIND: u32 = 1 << 12;
+pub(crate) const NODE_DELETE_SAFETY: u32 = 1 << 13;
+pub(crate) const NODE_HAS_ERR: u32 = 1 << 14;
+pub(crate) const NODE_CHILDREN: u32 = 1 << 15;
+pub(crate) const NODE_IS_COMPLETE: u32 = 1 << 16;
+pub(crate) const NODE_MTIME_SECS: u32 = 1 << 17;
+pub(crate) const NODE_OWN_MTIME_SECS: u32 = 1 << 18;
+
+pub(crate) const REQUIRED_NODE_FIELDS: &[(u32, &str)] = &[
+    (NODE_NAME, "name"),
+    (NODE_PATH, "path"),
+    (NODE_SIZE, "size"),
+    (NODE_DISK_USAGE, "disk_usage"),
+    (NODE_RECLAIMABLE, "reclaimable"),
+    (NODE_ITEMS_COUNT, "items_count"),
+    (NODE_SAFE_RECLAIMABLE, "safe_reclaimable"),
+    (NODE_SAFE_ITEMS, "safe_items"),
+    (NODE_IS_DIR, "is_dir"),
+    (NODE_IS_SYMLINK, "is_symlink"),
+    (NODE_DEV, "dev"),
+    (NODE_INO, "ino"),
+    (NODE_GHOST_KIND, "ghost_kind"),
+    (NODE_DELETE_SAFETY, "delete_safety"),
+    (NODE_HAS_ERR, "has_err"),
+    (NODE_CHILDREN, "children"),
+];
+
+pub(crate) fn mark_field<E: de::Error>(
+    seen: &mut u32,
+    bit: u32,
+    name: &'static str,
+) -> Result<(), E> {
+    if (*seen & bit) != 0 {
+        return Err(E::duplicate_field(name));
+    }
+    *seen |= bit;
+    Ok(())
+}
+
+pub(crate) fn require_fields<E: de::Error>(
+    seen: u32,
+    required: &[(u32, &'static str)],
+) -> Result<(), E> {
+    for &(bit, name) in required {
+        if (seen & bit) == 0 {
+            return Err(E::missing_field(name));
+        }
+    }
+    Ok(())
+}
+
+struct ExportNode<'a> {
+    path: &'a Path,
+    entry: &'a FileEntry,
+}
+
+struct ExportChildren<'a> {
+    parent_path: &'a Path,
+    children: &'a [FileEntry],
+}
+
+impl Serialize for ExportChildren<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        if self.children.is_empty() {
+            return serializer.serialize_seq(Some(0))?.end();
+        }
+        let mut seq = serializer.serialize_seq(Some(self.children.len()))?;
+        let mut cursor = PathCursor::new(self.parent_path);
+        for child in self.children {
+            let saved = cursor.push_entry_name(&child.name);
+            let path = cursor.as_path();
+            let node = ExportNode { path, entry: child };
+            seq.serialize_element(&node)?;
+            cursor.pop_to(saved);
+        }
+        seq.end()
+    }
+}
+
+impl Serialize for ExportNode<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let lossy = self.path.to_string_lossy();
+        let mut st = serializer.serialize_struct("FileEntry", 19)?;
+        st.serialize_field("name", &self.entry.name)?;
+        st.serialize_field("path", lossy.as_ref())?;
+        st.serialize_field("size", &self.entry.size)?;
+        st.serialize_field("disk_usage", &self.entry.disk_usage)?;
+        st.serialize_field("reclaimable", &self.entry.reclaimable)?;
+        st.serialize_field("items_count", &self.entry.items_count)?;
+        st.serialize_field("safe_reclaimable", &self.entry.safe_reclaimable)?;
+        st.serialize_field("safe_items", &self.entry.safe_items)?;
+        st.serialize_field("is_dir", &self.entry.is_dir)?;
+        st.serialize_field("is_symlink", &self.entry.is_symlink)?;
+        st.serialize_field("dev", &self.entry.dev)?;
+        st.serialize_field("ino", &self.entry.ino)?;
+        st.serialize_field("ghost_kind", &self.entry.ghost_kind)?;
+        st.serialize_field("delete_safety", &self.entry.delete_safety)?;
+        st.serialize_field("has_err", &self.entry.has_err)?;
+        st.serialize_field("is_complete", &self.entry.is_complete)?;
+        st.serialize_field("mtime_secs", &self.entry.mtime_secs)?;
+        st.serialize_field("own_mtime_secs", &self.entry.own_mtime_secs)?;
+        st.serialize_field(
+            "children",
+            &ExportChildren {
+                parent_path: self.path,
+                children: &self.entry.children,
+            },
+        )?;
+        st.end()
+    }
+}
+
+impl Serialize for ExportEnvelope {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut st = serializer.serialize_struct("ExportEnvelope", 3)?;
+        st.serialize_field("format_version", &self.format_version)?;
+        st.serialize_field("tool_version", &self.tool_version)?;
+        st.serialize_field(
+            "root",
+            &ExportNode {
+                path: &self.root_path,
+                entry: &self.root,
+            },
+        )?;
+        st.end()
+    }
+}
+
+fn validate_child_name<E: de::Error>(name: &str) -> Result<(), E> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return Err(E::custom(format!("Invalid child entry name {name:?}")));
+    }
+    Ok(())
+}
+
+fn check_child_path<E: de::Error>(parent: &[u8], segment: &[u8], actual: &[u8]) -> Result<(), E> {
+    if !PathCursor::matches_joined(parent, segment, actual) {
+        return Err(E::custom("Snapshot child path does not match parent/name"));
+    }
+    Ok(())
+}
+
+struct ChildPathSeed<'a> {
+    expected: Option<(&'a [u8], &'a [u8])>,
+}
+
+impl<'de> DeserializeSeed<'de> for ChildPathSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ChildPathSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a path string")
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
+        if let Some((parent, segment)) = self.expected {
+            check_child_path(parent, segment, value.as_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+struct ExportChildrenSeed<'a> {
+    cursor: &'a mut PathCursor,
+    validating: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for ExportChildrenSeed<'_> {
+    type Value = Vec<FileEntry>;
+
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Vec<FileEntry>, D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ExportChildrenSeed<'_> {
+    type Value = Vec<FileEntry>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a sequence of FileEntry objects")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<FileEntry>, A::Error> {
+        let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        while let Some(entry) =
+            seq.next_element_seed(ExportNodeSeed(None, self.cursor, self.validating))?
+        {
+            out.push(entry);
+        }
+        Ok(out)
+    }
+}
+
+struct ExportNodeSeed<'a>(Option<&'a mut Option<PathBuf>>, &'a mut PathCursor, bool);
+
+impl<'de> DeserializeSeed<'de> for ExportNodeSeed<'_> {
+    type Value = FileEntry;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<FileEntry, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ExportNodeSeed<'_> {
+    type Value = FileEntry;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a FileEntry object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<FileEntry, A::Error> {
+        let mut seen = 0u32;
+        let mut name: Option<EntryName> = None;
+        let mut deferred_path: Option<String> = None;
+        let mut size = None;
+        let mut disk_usage = None;
+        let mut reclaimable = None;
+        let mut items_count = None;
+        let mut safe_reclaimable = None;
+        let mut safe_items = None;
+        let mut is_dir = None;
+        let mut is_symlink = None;
+        let mut dev = None;
+        let mut ino = None;
+        let mut ghost_kind = None;
+        let mut delete_safety = None;
+        let mut has_err = None;
+        let mut is_complete = None;
+        let mut mtime_secs = None;
+        let mut own_mtime_secs = None;
+        let mut children = None;
+
+        while let Some(key) = map.next_key::<NodeField>()? {
+            match key {
+                NodeField::Name => {
+                    mark_field(&mut seen, NODE_NAME, "name")?;
+                    let raw: String = map.next_value()?;
+                    if self.0.is_none() {
+                        validate_child_name(&raw)?;
+                    }
+                    let parsed = EntryName::from(raw);
+                    if let Some(actual) = deferred_path.take() {
+                        check_child_path(
+                            self.1.as_bytes(),
+                            parsed.as_os_bytes(),
+                            actual.as_bytes(),
+                        )?;
+                    }
+                    name = Some(parsed);
+                }
+                NodeField::Path => {
+                    mark_field(&mut seen, NODE_PATH, "path")?;
+                    if let Some(ref mut root_slot) = self.0 {
+                        **root_slot = Some(map.next_value()?);
+                    } else if !self.2 || name.is_some() {
+                        let expected = self.2.then(|| {
+                            let n = name.as_ref().unwrap();
+                            (self.1.as_bytes(), n.as_os_bytes())
+                        });
+                        map.next_value_seed(ChildPathSeed { expected })?;
+                    } else {
+                        deferred_path = Some(map.next_value()?);
+                    }
+                }
+                NodeField::Size => {
+                    mark_field(&mut seen, NODE_SIZE, "size")?;
+                    size = Some(map.next_value()?);
+                }
+                NodeField::DiskUsage => {
+                    mark_field(&mut seen, NODE_DISK_USAGE, "disk_usage")?;
+                    disk_usage = Some(map.next_value()?);
+                }
+                NodeField::Reclaimable => {
+                    mark_field(&mut seen, NODE_RECLAIMABLE, "reclaimable")?;
+                    reclaimable = Some(map.next_value()?);
+                }
+                NodeField::ItemsCount => {
+                    mark_field(&mut seen, NODE_ITEMS_COUNT, "items_count")?;
+                    items_count = Some(map.next_value()?);
+                }
+                NodeField::SafeReclaimable => {
+                    mark_field(&mut seen, NODE_SAFE_RECLAIMABLE, "safe_reclaimable")?;
+                    safe_reclaimable = Some(map.next_value()?);
+                }
+                NodeField::SafeItems => {
+                    mark_field(&mut seen, NODE_SAFE_ITEMS, "safe_items")?;
+                    safe_items = Some(map.next_value()?);
+                }
+                NodeField::IsDir => {
+                    mark_field(&mut seen, NODE_IS_DIR, "is_dir")?;
+                    is_dir = Some(map.next_value()?);
+                }
+                NodeField::IsSymlink => {
+                    mark_field(&mut seen, NODE_IS_SYMLINK, "is_symlink")?;
+                    is_symlink = Some(map.next_value()?);
+                }
+                NodeField::Dev => {
+                    mark_field(&mut seen, NODE_DEV, "dev")?;
+                    dev = Some(map.next_value()?);
+                }
+                NodeField::Ino => {
+                    mark_field(&mut seen, NODE_INO, "ino")?;
+                    ino = Some(map.next_value()?);
+                }
+                NodeField::GhostKind => {
+                    mark_field(&mut seen, NODE_GHOST_KIND, "ghost_kind")?;
+                    ghost_kind = Some(map.next_value()?);
+                }
+                NodeField::DeleteSafety => {
+                    mark_field(&mut seen, NODE_DELETE_SAFETY, "delete_safety")?;
+                    delete_safety = Some(map.next_value()?);
+                }
+                NodeField::HasErr => {
+                    mark_field(&mut seen, NODE_HAS_ERR, "has_err")?;
+                    has_err = Some(map.next_value()?);
+                }
+                NodeField::IsComplete => {
+                    mark_field(&mut seen, NODE_IS_COMPLETE, "is_complete")?;
+                    is_complete = Some(map.next_value()?);
+                }
+                NodeField::MtimeSecs => {
+                    mark_field(&mut seen, NODE_MTIME_SECS, "mtime_secs")?;
+                    mtime_secs = Some(map.next_value()?);
+                }
+                NodeField::OwnMtimeSecs => {
+                    mark_field(&mut seen, NODE_OWN_MTIME_SECS, "own_mtime_secs")?;
+                    own_mtime_secs = Some(map.next_value()?);
+                }
+                NodeField::Children => {
+                    mark_field(&mut seen, NODE_CHILDREN, "children")?;
+                    let saved = if let Some(Some(ref root_path)) = self.0.as_deref() {
+                        Some(self.1.push_bytes(root_path.as_os_str().as_encoded_bytes()))
+                    } else if self.2 {
+                        name.as_ref().map(|n| self.1.push_entry_name(n))
+                    } else {
+                        None
+                    };
+                    let parsed = map.next_value_seed(ExportChildrenSeed {
+                        cursor: self.1,
+                        validating: saved.is_some(),
+                    });
+                    if let Some(mark) = saved {
+                        self.1.pop_to(mark);
+                    }
+                    children = Some(parsed?);
+                }
+                NodeField::Other => {
+                    let _: IgnoredAny = map.next_value()?;
+                }
+            }
+        }
+        require_fields(seen, REQUIRED_NODE_FIELDS)?;
+        let mut entry = FileEntry::new_dir(
+            name.unwrap(),
+            dev.unwrap(),
+            ino.unwrap(),
+            ghost_kind.unwrap(),
+            delete_safety.unwrap(),
+        );
+        entry.size = size.unwrap();
+        entry.disk_usage = disk_usage.unwrap();
+        entry.reclaimable = reclaimable.unwrap();
+        entry.items_count = items_count.unwrap();
+        entry.safe_reclaimable = safe_reclaimable.unwrap();
+        entry.safe_items = safe_items.unwrap();
+        entry.is_dir = is_dir.unwrap();
+        entry.is_symlink = is_symlink.unwrap();
+        entry.has_err = has_err.unwrap();
+        entry.is_complete = is_complete.unwrap_or(false);
+        entry.mtime_secs = mtime_secs.unwrap_or(0);
+        entry.own_mtime_secs = own_mtime_secs.unwrap_or(0);
+        entry.children = children.unwrap();
+        Ok(entry)
+    }
+}
+
+struct ExportEnvelopeVisitor;
+
+impl<'de> Visitor<'de> for ExportEnvelopeVisitor {
+    type Value = ExportEnvelope;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an ExportEnvelope object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ExportEnvelope, A::Error> {
+        let mut seen = 0u32;
+        let mut format_version = None;
+        let mut tool_version = None;
+        let mut root_path: Option<PathBuf> = None;
+        let mut root: Option<FileEntry> = None;
+        let mut cursor = PathCursor::new(Path::new(""));
+        while let Some(key) = map.next_key::<EnvelopeField>()? {
+            match key {
+                EnvelopeField::FormatVersion => {
+                    mark_field(&mut seen, ENV_FORMAT_VERSION, "format_version")?;
+                    format_version = Some(map.next_value()?);
+                }
+                EnvelopeField::ToolVersion => {
+                    mark_field(&mut seen, ENV_TOOL_VERSION, "tool_version")?;
+                    tool_version = Some(map.next_value()?);
+                }
+                EnvelopeField::Root => {
+                    mark_field(&mut seen, ENV_ROOT, "root")?;
+                    let seed = ExportNodeSeed(Some(&mut root_path), &mut cursor, false);
+                    root = Some(map.next_value_seed(seed)?);
+                }
+                EnvelopeField::Other => {
+                    let _: IgnoredAny = map.next_value()?;
+                }
+            }
+        }
+        require_fields(seen, REQUIRED_ENV_FIELDS)?;
+        Ok(ExportEnvelope {
+            format_version: format_version.unwrap(),
+            tool_version: tool_version.unwrap(),
+            root_path: root_path.unwrap(),
+            root: root.unwrap(),
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for ExportEnvelope {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(ExportEnvelopeVisitor)
     }
 }
 
@@ -518,7 +1216,6 @@ mod coverage_tests {
     fn legacy_snapshot_without_mtime_parses() {
         let entry = FileEntry::new_file(
             "f".to_string(),
-            PathBuf::from("/f"),
             10,
             10,
             false,
@@ -537,7 +1234,6 @@ mod coverage_tests {
     fn snapshot_without_completeness_parses_as_incomplete() {
         let entry = FileEntry::new_file(
             "f".to_string(),
-            PathBuf::from("/f"),
             10,
             10,
             false,
@@ -554,9 +1250,15 @@ mod coverage_tests {
 
     #[test]
     fn version_one_envelope_reports_the_version_error() {
-        let entry = FileEntry::new_file(
+        let mut dir = FileEntry::new_dir(
+            "root".to_string(),
+            1,
+            1,
+            GhostKind::None,
+            DeleteSafety::UserData,
+        );
+        dir.children.push(FileEntry::new_file(
             "f".to_string(),
-            PathBuf::from("/f"),
             10,
             10,
             false,
@@ -564,8 +1266,10 @@ mod coverage_tests {
             100,
             GhostKind::None,
             DeleteSafety::UserData,
-        );
-        let mut v = serde_json::to_value(ExportEnvelope::wrap(entry)).unwrap();
+        ));
+        let mut v = serde_json::to_value(ExportEnvelope::wrap("/r", dir)).unwrap();
+        assert_eq!(v["root"]["path"], "/r");
+        assert_eq!(v["root"]["children"][0]["path"], "/r/f");
         v["format_version"] = serde_json::json!(1);
         fn strip_completeness(value: &mut serde_json::Value) {
             match value {
@@ -587,11 +1291,138 @@ mod coverage_tests {
         // Missing fields deserialize conservatively, so the version guard is
         // what rejects the old snapshot, with its precise message.
         let envelope: ExportEnvelope = serde_json::from_value(v).unwrap();
+        assert_eq!(envelope.root_path, PathBuf::from("/r"));
         assert!(!envelope.root.is_complete);
         let error = envelope.check_format_version().unwrap_err();
         assert!(error
             .to_string()
             .contains("Unsupported export format version 1"));
+    }
+
+    #[test]
+    fn file_entry_omits_path_and_reconstructs_root_and_nested_paths() {
+        use std::collections::HashSet;
+        use std::ffi::{OsStr, OsString};
+        use std::os::unix::ffi::OsStrExt;
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<EntryName>(), 16);
+            assert_eq!(std::mem::size_of::<FileEntry>(), 128);
+        }
+
+        // Lossless non-UTF-8 vs UTF-8 EntryName handling and ordering.
+        let raw_ff = OsStr::from_bytes(b"bad\xff");
+        let raw_fe = OsStr::from_bytes(b"bad\xfe");
+        let raw_utf = OsStr::from_bytes("bad\u{FFFD}".as_bytes());
+        let name_ff = EntryName::from(raw_ff);
+        let name_fe = EntryName::from(OsString::from(raw_fe));
+        let name_utf = EntryName::from(raw_utf);
+        assert_eq!(name_ff.as_os_bytes(), b"bad\xff");
+        assert_eq!(name_fe.as_os_str(), raw_fe);
+        assert_eq!(name_ff.as_str(), "bad\u{FFFD}");
+        assert_eq!(AsRef::<str>::as_ref(&name_ff), "bad\u{FFFD}");
+        assert_eq!(AsRef::<OsStr>::as_ref(&name_ff), raw_ff);
+        assert_eq!(format!("{name_ff}"), "bad\u{FFFD}");
+        assert!(name_ff == *"bad\u{FFFD}");
+        assert!(name_ff == "bad\u{FFFD}");
+        assert_ne!(name_ff, name_fe);
+        assert_ne!(name_ff, name_utf);
+        assert!(name_fe < name_ff);
+        assert!(name_utf <= name_fe || name_fe < name_utf);
+        let mut set = HashSet::new();
+        set.insert(name_ff.clone());
+        set.insert(name_fe.clone());
+        set.insert(name_utf);
+        assert_eq!(set.len(), 3);
+
+        let mut root_cursor = PathCursor::new(Path::new("/"));
+        let saved = root_cursor.push_bytes(b"etc");
+        assert_eq!(root_cursor.as_path(), Path::new("/etc"));
+        root_cursor.pop_to(saved);
+        assert_eq!(root_cursor.as_path(), Path::new("/"));
+
+        let mut empty_cursor = PathCursor::new(Path::new(""));
+        let saved = empty_cursor.push_bytes(b"rel");
+        assert_eq!(empty_cursor.as_path(), Path::new("rel"));
+        empty_cursor.pop_to(saved);
+        assert_eq!(empty_cursor.as_path(), Path::new(""));
+
+        let mut dir = FileEntry::new_dir(
+            "/".to_string(),
+            1,
+            1,
+            GhostKind::None,
+            DeleteSafety::UserData,
+        );
+        dir.children.push(FileEntry::new_file(
+            name_ff,
+            10,
+            10,
+            false,
+            1,
+            2,
+            GhostKind::None,
+            DeleteSafety::UserData,
+        ));
+        let json = serde_json::to_vec(&ExportEnvelope::wrap("/", dir)).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(parsed["root"]["path"], "/");
+        assert_eq!(parsed["root"]["children"][0]["path"], "/bad\u{FFFD}");
+        let back: ExportEnvelope = serde_json::from_slice(&json).unwrap();
+        assert_eq!(back.root_path, PathBuf::from("/"));
+        assert_eq!(back.root.children.len(), 1);
+
+        let mut with_extras = parsed;
+        with_extras["future_envelope_field"] = serde_json::json!({"ok": true});
+        with_extras["root"]["future_node_field"] = serde_json::json!([1, 2]);
+        let roundtrip: ExportEnvelope = serde_json::from_value(with_extras).unwrap();
+        assert_eq!(roundtrip.root_path, PathBuf::from("/"));
+        assert_eq!(roundtrip.root.children.len(), 1);
+
+        // Reordered keys ("path" before "name", "children" before "name", and root "children" before "path").
+        let child_template = |name: &str, path: &str| {
+            format!(
+                r#"{{"path":{path:?},"name":{name:?},"size":1,"disk_usage":1,"reclaimable":1,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":false,"is_symlink":false,"dev":1,"ino":2,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"children":[]}}"#
+            )
+        };
+        let reordered_ok = format!(
+            r#"{{"format_version":2,"tool_version":"0.1.1","root":{{"name":"r","path":"/r","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"children":[{{"children":[],"path":"/r/sub","name":"sub","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":3,"ghost_kind":"None","delete_safety":"UserData","has_err":false}},{}]}}}}"#,
+            child_template("f", "/r/f")
+        );
+        let parsed_reordered: ExportEnvelope = serde_json::from_str(&reordered_ok).unwrap();
+        assert_eq!(parsed_reordered.root.children.len(), 2);
+
+        let root_children_first = format!(
+            r#"{{"format_version":2,"tool_version":"0.1.1","root":{{"name":"r","children":[{}],"path":"/r","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false}}}}"#,
+            child_template("f", "/r/f")
+        );
+        let parsed_rcf: ExportEnvelope = serde_json::from_str(&root_children_first).unwrap();
+        assert_eq!(parsed_rcf.root.children.len(), 1);
+
+        // Reject invalid child names, mismatched child paths, and non-string child paths.
+        let bad_type = r#"{"format_version":2,"tool_version":"0.1.1","root":{"name":"r","path":"/r","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"children":[{"name":"f","path":123,"size":1,"disk_usage":1,"reclaimable":1,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":false,"is_symlink":false,"dev":1,"ino":2,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"children":[]}]}}"#.to_string();
+        for bad_json in [
+            format!(
+                r#"{{"format_version":2,"tool_version":"0.1.1","root":{{"name":"r","path":"/r","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"children":[{}]}}}}"#,
+                child_template("../escape", "/r/../escape")
+            ),
+            format!(
+                r#"{{"format_version":2,"tool_version":"0.1.1","root":{{"name":"r","path":"/r","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"children":[{}]}}}}"#,
+                child_template("/etc/passwd", "/etc/passwd")
+            ),
+            format!(
+                r#"{{"format_version":2,"tool_version":"0.1.1","root":{{"name":"r","path":"/r","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"children":[{}]}}}}"#,
+                child_template("f", "/wrong/f")
+            ),
+            r#"{"format_version":2,"tool_version":"0.1.1","root":{"name":"r","path":"/r","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"children":[{"name":"f","path":"/wrong/f","size":1,"disk_usage":1,"reclaimable":1,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":false,"is_symlink":false,"dev":1,"ino":2,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"children":[]}]}}"#.to_string(),
+            bad_type,
+        ] {
+            assert!(
+                serde_json::from_str::<ExportEnvelope>(&bad_json).is_err(),
+                "expected rejection for {bad_json}"
+            );
+        }
     }
 
     #[test]
@@ -675,7 +1506,6 @@ mod coverage_tests {
 
         let file = FileEntry::new_file(
             "f".to_string(),
-            PathBuf::from("/f"),
             10,
             4096,
             false,
@@ -691,7 +1521,6 @@ mod coverage_tests {
 
         let user = FileEntry::new_file(
             "u".to_string(),
-            PathBuf::from("/u"),
             10,
             4096,
             false,
@@ -703,14 +1532,7 @@ mod coverage_tests {
         assert_eq!(user.safe_reclaimable_bytes(), 0);
         assert_eq!(user.safe_items_count(), 0);
 
-        let dir = FileEntry::new_dir(
-            "d".to_string(),
-            PathBuf::from("/d"),
-            1,
-            4,
-            GhostKind::None,
-            DeleteSafety::Safe,
-        );
+        let dir = FileEntry::new_dir("d".to_string(), 1, 4, GhostKind::None, DeleteSafety::Safe);
         assert!(dir.is_dir && !dir.is_symlink);
         assert_eq!(dir.safe_reclaimable_bytes(), 0);
         assert_eq!(dir.safe_items_count(), 1);

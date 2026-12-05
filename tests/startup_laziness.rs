@@ -11,7 +11,7 @@ use ghostdu::ui::App;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-fn scanned(path: &std::path::Path) -> ghostdu::fs::FileEntry {
+fn scanned(path: &std::path::Path) -> ghostdu::fs::ScannedTree {
     ghostdu::fs::scan_directory(path, None, Arc::new(AtomicBool::new(false))).unwrap()
 }
 
@@ -20,7 +20,8 @@ fn app_construction_does_not_fetch_ghost_data() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("f.bin"), b"x").unwrap();
 
-    let app = App::new(scanned(dir.path()));
+    let tree = scanned(dir.path());
+    let app = App::new(tree.root_path, tree.root);
 
     // Nothing was fetched, and nothing pretends a fetch failed.
     assert!(!app.docker_info.is_available);
@@ -33,7 +34,8 @@ fn app_construction_does_not_fetch_ghost_data() {
 fn first_ghost_open_fetches_exactly_once() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("f.bin"), b"x").unwrap();
-    let mut app = App::new(scanned(dir.path()));
+    let tree = scanned(dir.path());
+    let mut app = App::new(tree.root_path, tree.root);
 
     app.ensure_ghost_loaded();
     // The fetch ran: either it found a daemon or it recorded why it could not.
@@ -55,7 +57,8 @@ fn first_ghost_open_fetches_exactly_once() {
 fn rescan_before_first_ghost_open_stays_lazy() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("f.bin"), b"x").unwrap();
-    let mut app = App::new(scanned(dir.path()));
+    let tree = scanned(dir.path());
+    let mut app = App::new(tree.root_path, tree.root);
 
     app.refresh_all();
     assert!(
@@ -80,7 +83,8 @@ fn rescan_before_first_ghost_open_stays_lazy() {
 fn rescan_after_ghost_load_refreshes_the_data() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("f.bin"), b"x").unwrap();
-    let mut app = App::new(scanned(dir.path()));
+    let tree = scanned(dir.path());
+    let mut app = App::new(tree.root_path, tree.root);
 
     app.ensure_ghost_loaded();
     // Wipe the observed payload, so a stale read is distinguishable from a
