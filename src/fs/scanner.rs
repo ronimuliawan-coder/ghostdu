@@ -787,16 +787,16 @@ fn mtime_secs(meta: &fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
-/// Refresh one failed target without reading sibling subtrees. Preserve the original
-/// scan's mount boundary and seed hard-link accounting from the retained tree.
-/// `base_depth` is the target's level below the original scan root, so the shared
-/// depth budget keeps applying; exclusions filter rediscoved descendants.
 fn entry_name_for_path(path: &Path) -> EntryName {
     path.file_name()
         .map(EntryName::from)
         .unwrap_or_else(|| EntryName::from("/"))
 }
 
+/// Refresh one failed target without reading sibling subtrees. Preserve the original
+/// scan's mount boundary and seed hard-link accounting from the retained tree.
+/// `base_depth` is the target's level below the original scan root, so the shared
+/// depth budget keeps applying; exclusions filter rediscoved descendants.
 pub(crate) fn rescan_entry(
     path: &Path,
     root_dev: u64,

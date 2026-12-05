@@ -810,16 +810,36 @@ fn validate_child_name<E: de::Error>(name: &str) -> Result<(), E> {
     Ok(())
 }
 
+fn path_mismatch_error<E: de::Error>() -> E {
+    E::custom("Snapshot child path does not match parent/name")
+}
+
 fn check_child_path<E: de::Error>(parent: &[u8], segment: &[u8], actual: &[u8]) -> Result<(), E> {
     if !PathCursor::matches_joined(parent, segment, actual) {
-        return Err(E::custom("Snapshot child path does not match parent/name"));
+        return Err(path_mismatch_error());
     }
     Ok(())
 }
 
-struct ChildPathSeed<'a> {
-    expected: Option<(&'a [u8], &'a [u8])>,
+fn verify_deferred_paths<E: de::Error>(
+    children: &[FileEntry],
+    cursor: &mut PathCursor,
+    paths: &mut std::vec::IntoIter<Box<str>>,
+) -> Result<(), E> {
+    for child in children {
+        let saved = cursor.push_entry_name(&child.name);
+        if let Some(actual) = paths.next() {
+            if cursor.as_bytes() != actual.as_bytes() {
+                return Err(path_mismatch_error());
+            }
+        }
+        verify_deferred_paths(&child.children, cursor, paths)?;
+        cursor.pop_to(saved);
+    }
+    Ok(())
 }
+
+struct ChildPathSeed<'a>(&'a [u8], &'a [u8]);
 
 impl<'de> DeserializeSeed<'de> for ChildPathSeed<'_> {
     type Value = ();
@@ -837,17 +857,11 @@ impl<'de> Visitor<'de> for ChildPathSeed<'_> {
     }
 
     fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
-        if let Some((parent, segment)) = self.expected {
-            check_child_path(parent, segment, value.as_bytes())?;
-        }
-        Ok(())
+        check_child_path(self.0, self.1, value.as_bytes())
     }
 }
 
-struct ExportChildrenSeed<'a> {
-    cursor: &'a mut PathCursor,
-    validating: bool,
-}
+struct ExportChildrenSeed<'a>(&'a mut PathCursor, Option<&'a mut Vec<Box<str>>>);
 
 impl<'de> DeserializeSeed<'de> for ExportChildrenSeed<'_> {
     type Value = Vec<FileEntry>;
@@ -868,9 +882,10 @@ impl<'de> Visitor<'de> for ExportChildrenSeed<'_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<FileEntry>, A::Error> {
+        let ExportChildrenSeed(cursor, mut deferred) = self;
         let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
         while let Some(entry) =
-            seq.next_element_seed(ExportNodeSeed(None, self.cursor, self.validating))?
+            seq.next_element_seed(ExportNodeSeed(None, cursor, deferred.as_deref_mut()))?
         {
             out.push(entry);
         }
@@ -878,7 +893,11 @@ impl<'de> Visitor<'de> for ExportChildrenSeed<'_> {
     }
 }
 
-struct ExportNodeSeed<'a>(Option<&'a mut Option<PathBuf>>, &'a mut PathCursor, bool);
+struct ExportNodeSeed<'a>(
+    Option<&'a mut Option<PathBuf>>,
+    &'a mut PathCursor,
+    Option<&'a mut Vec<Box<str>>>,
+);
 
 impl<'de> DeserializeSeed<'de> for ExportNodeSeed<'_> {
     type Value = FileEntry;
@@ -895,7 +914,13 @@ impl<'de> Visitor<'de> for ExportNodeSeed<'_> {
         f.write_str("a FileEntry object")
     }
 
-    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<FileEntry, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<FileEntry, A::Error> {
+        let ExportNodeSeed(mut root_slot, cursor, mut deferred) = self;
+        let my_deferred_idx = deferred.as_deref_mut().map(|buf| {
+            buf.push(Box::from(""));
+            buf.len() - 1
+        });
+        let mut own_deferred: Option<Vec<Box<str>>> = None;
         let mut seen = 0u32;
         let mut name: Option<EntryName> = None;
         let mut deferred_path: Option<String> = None;
@@ -922,13 +947,13 @@ impl<'de> Visitor<'de> for ExportNodeSeed<'_> {
                 NodeField::Name => {
                     mark_field(&mut seen, NODE_NAME, "name")?;
                     let raw: String = map.next_value()?;
-                    if self.0.is_none() {
+                    if root_slot.is_none() {
                         validate_child_name(&raw)?;
                     }
                     let parsed = EntryName::from(raw);
                     if let Some(actual) = deferred_path.take() {
                         check_child_path(
-                            self.1.as_bytes(),
+                            cursor.as_bytes(),
                             parsed.as_os_bytes(),
                             actual.as_bytes(),
                         )?;
@@ -937,14 +962,14 @@ impl<'de> Visitor<'de> for ExportNodeSeed<'_> {
                 }
                 NodeField::Path => {
                     mark_field(&mut seen, NODE_PATH, "path")?;
-                    if let Some(ref mut root_slot) = self.0 {
-                        **root_slot = Some(map.next_value()?);
-                    } else if !self.2 || name.is_some() {
-                        let expected = self.2.then(|| {
-                            let n = name.as_ref().unwrap();
-                            (self.1.as_bytes(), n.as_os_bytes())
-                        });
-                        map.next_value_seed(ChildPathSeed { expected })?;
+                    if let Some(ref mut slot) = root_slot {
+                        **slot = Some(map.next_value()?);
+                    } else if let Some(idx) = my_deferred_idx {
+                        let actual: String = map.next_value()?;
+                        deferred.as_deref_mut().unwrap()[idx] = actual.into_boxed_str();
+                    } else if let Some(ref n) = name {
+                        let seed = ChildPathSeed(cursor.as_bytes(), n.as_os_bytes());
+                        map.next_value_seed(seed)?;
                     } else {
                         deferred_path = Some(map.next_value()?);
                     }
@@ -1015,21 +1040,27 @@ impl<'de> Visitor<'de> for ExportNodeSeed<'_> {
                 }
                 NodeField::Children => {
                     mark_field(&mut seen, NODE_CHILDREN, "children")?;
-                    let saved = if let Some(Some(ref root_path)) = self.0.as_deref() {
-                        Some(self.1.push_bytes(root_path.as_os_str().as_encoded_bytes()))
-                    } else if self.2 {
-                        name.as_ref().map(|n| self.1.push_entry_name(n))
+                    if let Some(buf) = deferred.as_deref_mut() {
+                        children =
+                            Some(map.next_value_seed(ExportChildrenSeed(cursor, Some(buf)))?);
                     } else {
-                        None
-                    };
-                    let parsed = map.next_value_seed(ExportChildrenSeed {
-                        cursor: self.1,
-                        validating: saved.is_some(),
-                    });
-                    if let Some(mark) = saved {
-                        self.1.pop_to(mark);
+                        let saved = if let Some(ref slot) = root_slot {
+                            slot.as_ref()
+                                .map(|rp| cursor.push_bytes(rp.as_os_str().as_encoded_bytes()))
+                        } else {
+                            name.as_ref().map(|n| cursor.push_entry_name(n))
+                        };
+                        if let Some(mark) = saved {
+                            let parsed = map.next_value_seed(ExportChildrenSeed(cursor, None));
+                            cursor.pop_to(mark);
+                            children = Some(parsed?);
+                        } else {
+                            let mut buf = Vec::new();
+                            let seed = ExportChildrenSeed(cursor, Some(&mut buf));
+                            children = Some(map.next_value_seed(seed)?);
+                            own_deferred = Some(buf);
+                        }
                     }
-                    children = Some(parsed?);
                 }
                 NodeField::Other => {
                     let _: IgnoredAny = map.next_value()?;
@@ -1037,6 +1068,17 @@ impl<'de> Visitor<'de> for ExportNodeSeed<'_> {
             }
         }
         require_fields(seen, REQUIRED_NODE_FIELDS)?;
+        let children = children.unwrap();
+        if let Some(buf) = own_deferred {
+            let saved = if let Some(Some(ref root_path)) = root_slot.as_deref() {
+                cursor.push_bytes(root_path.as_os_str().as_encoded_bytes())
+            } else {
+                cursor.push_entry_name(name.as_ref().unwrap())
+            };
+            let check = verify_deferred_paths(&children, cursor, &mut buf.into_iter());
+            cursor.pop_to(saved);
+            check?;
+        }
         let mut entry = FileEntry::new_dir(
             name.unwrap(),
             dev.unwrap(),
@@ -1056,7 +1098,7 @@ impl<'de> Visitor<'de> for ExportNodeSeed<'_> {
         entry.is_complete = is_complete.unwrap_or(false);
         entry.mtime_secs = mtime_secs.unwrap_or(0);
         entry.own_mtime_secs = own_mtime_secs.unwrap_or(0);
-        entry.children = children.unwrap();
+        entry.children = children;
         Ok(entry)
     }
 }
@@ -1089,7 +1131,7 @@ impl<'de> Visitor<'de> for ExportEnvelopeVisitor {
                 }
                 EnvelopeField::Root => {
                     mark_field(&mut seen, ENV_ROOT, "root")?;
-                    let seed = ExportNodeSeed(Some(&mut root_path), &mut cursor, false);
+                    let seed = ExportNodeSeed(Some(&mut root_path), &mut cursor, None);
                     root = Some(map.next_value_seed(seed)?);
                 }
                 EnvelopeField::Other => {
@@ -1387,20 +1429,22 @@ mod coverage_tests {
             )
         };
         let reordered_ok = format!(
-            r#"{{"format_version":2,"tool_version":"0.1.1","root":{{"name":"r","path":"/r","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"children":[{{"children":[],"path":"/r/sub","name":"sub","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":3,"ghost_kind":"None","delete_safety":"UserData","has_err":false}},{}]}}}}"#,
+            r#"{{"format_version":2,"tool_version":"0.1.1","root":{{"name":"r","path":"/r","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"children":[{{"children":[{}],"path":"/r/sub","name":"sub","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":3,"ghost_kind":"None","delete_safety":"UserData","has_err":false}},{}]}}}}"#,
+            child_template("leaf", "/r/sub/leaf"),
             child_template("f", "/r/f")
         );
         let parsed_reordered: ExportEnvelope = serde_json::from_str(&reordered_ok).unwrap();
         assert_eq!(parsed_reordered.root.children.len(), 2);
 
         let root_children_first = format!(
-            r#"{{"format_version":2,"tool_version":"0.1.1","root":{{"name":"r","children":[{}],"path":"/r","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false}}}}"#,
-            child_template("f", "/r/f")
+            r#"{{"format_version":2,"tool_version":"0.1.1","root":{{"name":"r","children":[{{"name":"sub","children":[{}],"path":"/r/sub","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":3,"ghost_kind":"None","delete_safety":"UserData","has_err":false}}],"path":"/r","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false}}}}"#,
+            child_template("leaf", "/r/sub/leaf")
         );
         let parsed_rcf: ExportEnvelope = serde_json::from_str(&root_children_first).unwrap();
         assert_eq!(parsed_rcf.root.children.len(), 1);
 
-        // Reject invalid child names, mismatched child paths, and non-string child paths.
+        // Reject invalid child names, mismatched child paths (including key-reordered subtrees),
+        // and non-string child paths.
         let bad_type = r#"{"format_version":2,"tool_version":"0.1.1","root":{"name":"r","path":"/r","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"children":[{"name":"f","path":123,"size":1,"disk_usage":1,"reclaimable":1,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":false,"is_symlink":false,"dev":1,"ino":2,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"children":[]}]}}"#.to_string();
         for bad_json in [
             format!(
@@ -1414,6 +1458,14 @@ mod coverage_tests {
             format!(
                 r#"{{"format_version":2,"tool_version":"0.1.1","root":{{"name":"r","path":"/r","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"children":[{}]}}}}"#,
                 child_template("f", "/wrong/f")
+            ),
+            format!(
+                r#"{{"format_version":2,"tool_version":"0.1.1","root":{{"name":"r","children":[{}],"path":"/r","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false}}}}"#,
+                child_template("f", "/wrong/f")
+            ),
+            format!(
+                r#"{{"format_version":2,"tool_version":"0.1.1","root":{{"name":"r","path":"/r","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"children":[{{"children":[{}],"path":"/r/sub","name":"sub","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":3,"ghost_kind":"None","delete_safety":"UserData","has_err":false}}]}}}}"#,
+                child_template("leaf", "/wrong/leaf")
             ),
             r#"{"format_version":2,"tool_version":"0.1.1","root":{"name":"r","path":"/r","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"children":[{"name":"f","path":"/wrong/f","size":1,"disk_usage":1,"reclaimable":1,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":false,"is_symlink":false,"dev":1,"ino":2,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"children":[]}]}}"#.to_string(),
             bad_type,
