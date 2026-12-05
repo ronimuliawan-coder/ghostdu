@@ -234,6 +234,29 @@ pub enum AgeTier {
 
 const DAY_SECS: i64 = 86400;
 
+/// Current wall-clock time as non-negative seconds since the Unix epoch.
+pub fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Earliest Unix timestamp strictly after `now_secs` at which `age_tier` or
+/// stale filtering for `mtime_secs` changes, or `None` once `Cold` / `Unknown`.
+pub fn next_age_tier_transition(mtime_secs: i64, now_secs: i64) -> Option<i64> {
+    if mtime_secs <= 0 {
+        return None;
+    }
+    let threshold = match now_secs.saturating_sub(mtime_secs) {
+        age if age < 7 * DAY_SECS => 7 * DAY_SECS,
+        age if age < 30 * DAY_SECS => 30 * DAY_SECS,
+        age if age < 180 * DAY_SECS => 180 * DAY_SECS,
+        _ => return None,
+    };
+    mtime_secs.checked_add(threshold)
+}
+
 /// Tier boundaries only; rendering maps tiers to glyphs and colors.
 pub fn age_tier(mtime_secs: i64, now_secs: i64) -> AgeTier {
     if mtime_secs <= 0 {
@@ -434,41 +457,32 @@ pub fn format_count(count: usize) -> String {
 
 /// Truncates string from the end to fit within `max_width` terminal columns,
 /// appending "..." if truncated. Never splits a grapheme cluster.
+/// Uses binary search over grapheme boundaries (`O(n log g)` without inner
+/// heap allocations) while measuring full prefix widths for exact multi-codepoint
+/// sequence sizing (audit M17).
 pub fn truncate_end_by_width(s: &str, max_width: usize) -> String {
-    let total_width = s.width();
-    if total_width <= max_width {
+    if s.width() <= max_width {
         return s.to_string();
     }
     let marker = if max_width > 3 { "..." } else { "" };
-    let mut end = 0;
-    for (index, grapheme) in s.grapheme_indices(true) {
-        let next_end = index + grapheme.len();
-        // Sequence widths can differ from the sum of individual character widths.
-        let candidate = format!("{}{}", &s[..next_end], marker);
-        if candidate.width() > max_width {
-            break;
-        }
-        end = next_end;
-    }
+    let budget = max_width - marker.len();
+    let ends: Vec<usize> = s.grapheme_indices(true).map(|(i, g)| i + g.len()).collect();
+    let fit_count = ends.partition_point(|&end| s[..end].width() <= budget);
+    let end = fit_count.checked_sub(1).map_or(0, |idx| ends[idx]);
     format!("{}{}", &s[..end], marker)
 }
 
 /// Truncates string from the beginning to fit within `max_width` terminal columns,
 /// prepending "..." if truncated. Never splits a grapheme cluster.
 pub fn truncate_start_by_width(s: &str, max_width: usize) -> String {
-    let total_width = s.width();
-    if total_width <= max_width {
+    if s.width() <= max_width {
         return s.to_string();
     }
     let marker = if max_width > 3 { "..." } else { "" };
-    let mut start = s.len();
-    for (index, _) in s.grapheme_indices(true).rev() {
-        let candidate = format!("{}{}", marker, &s[index..]);
-        if candidate.width() > max_width {
-            break;
-        }
-        start = index;
-    }
+    let budget = max_width - marker.len();
+    let starts: Vec<usize> = s.grapheme_indices(true).map(|(i, _)| i).collect();
+    let pos = starts.partition_point(|&start| s[start..].width() > budget);
+    let start = starts.get(pos).copied().unwrap_or(s.len());
     format!("{}{}", marker, &s[start..])
 }
 
@@ -718,6 +732,9 @@ mod coverage_tests {
         assert_eq!(truncate_end_by_width("xye\u{301}zzz", 5), "xy...");
         assert_eq!(truncate_start_by_width("xye\u{301}", 2), "ye\u{301}");
         assert_eq!(truncate_start_by_width("zzzzye\u{301}", 5), "...ye\u{301}");
+        // When even a single grapheme + "..." exceeds max_width, only "..." fits.
+        assert_eq!(truncate_end_by_width("😀😀😀", 4), "...");
+        assert_eq!(truncate_start_by_width("😀😀😀", 4), "...");
     }
 
     #[test]
@@ -739,6 +756,21 @@ mod coverage_tests {
         assert_eq!(age_glyph(AgeTier::Warm), "💤");
         assert_eq!(age_glyph(AgeTier::Cold), "🧊");
         assert_eq!(age_glyph(AgeTier::Unknown), "");
+
+        assert_eq!(next_age_tier_transition(0, now), None);
+        assert_eq!(next_age_tier_transition(-10, now), None);
+        assert_eq!(next_age_tier_transition(now, now), Some(now + 7 * DAY));
+        assert_eq!(
+            next_age_tier_transition(now - 7 * DAY, now),
+            Some(now + 23 * DAY)
+        );
+        assert_eq!(
+            next_age_tier_transition(now - 30 * DAY, now),
+            Some(now + 150 * DAY)
+        );
+        assert_eq!(next_age_tier_transition(now - 180 * DAY, now), None);
+        assert_eq!(next_age_tier_transition(i64::MAX, i64::MAX), None);
+        assert!(unix_now_secs() >= 0);
     }
 
     /// Audit M1: control characters render as pictures so a crafted name

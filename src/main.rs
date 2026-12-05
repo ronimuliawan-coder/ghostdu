@@ -460,6 +460,35 @@ enum MainFlow {
     Refresh,
 }
 
+/// Tracks idle-redraw triggers across event-loop ticks without redrawing
+/// on steady-state 100 ms poll wakeups.
+#[derive(Default)]
+struct UiPollState {
+    status_was_visible: bool,
+    next_age_transition: Option<i64>,
+}
+
+impl UiPollState {
+    fn poll(&mut self, app: &mut App, now_secs: i64) -> bool {
+        let mut dirty = app.poll_clipboard();
+        if self.status_was_visible && app.current_status().is_none() {
+            app.status_message = None;
+            self.status_was_visible = false;
+            dirty = true;
+        }
+        if self.next_age_transition.is_some_and(|at| now_secs >= at) {
+            self.next_age_transition = None;
+            dirty = true;
+        }
+        dirty
+    }
+
+    fn after_draw(&mut self, app: &App, now_secs: i64) {
+        self.status_was_visible = app.current_status().is_some();
+        self.next_age_transition = app.next_age_transition_secs(now_secs);
+    }
+}
+
 /// Interactive scan/browse loop. The event source and subshell runner are
 /// injected so headless tests can drive every arm with scripted events;
 /// production passes the live crossterm globals (see `run_interactive`).
@@ -524,13 +553,23 @@ where
             app.set_status("⚡ Rescanned entire tree from root");
         }
 
-        // Step 2: Main interactive loop
+        // Step 2: Main interactive loop — redraw only on initial entry, input,
+        // resize, clipboard completion, status expiry, or age-tier boundary (audit M10).
+        let mut needs_redraw = true;
+        let mut ui_state = UiPollState::default();
         let flow = loop {
-            app.poll_clipboard();
-            terminal.draw(|f| render_ui(f, &app))?;
+            let now_secs = ghostdu::fs::unix_now_secs();
+            needs_redraw |= ui_state.poll(&mut app, now_secs);
+            if needs_redraw {
+                terminal.draw(|f| render_ui(f, &app))?;
+                ui_state.after_draw(&app, now_secs);
+                needs_redraw = false;
+            }
 
             if main_poll(Duration::from_millis(100))? {
-                if let Event::Key(key) = main_read()? {
+                let event = main_read()?;
+                if let Event::Key(key) = event {
+                    needs_redraw = true;
                     match handle_key_event(&mut app, key) {
                         EventResult::Exit => break MainFlow::Quit,
                         // Empty by design: most keys only mutate app state
@@ -580,6 +619,8 @@ where
                             }
                         }
                     }
+                } else if matches!(event, Event::Resize(_, _)) {
+                    needs_redraw = true;
                 }
             }
         };
@@ -2222,5 +2263,43 @@ mod interactive_driver_tests {
         // A rescan would hit the panicking scan fakes above, so Ok proves
         // every mutating arm refused instead of rescanning.
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn idle_ticks_resize_and_status_expiry_control_redraws() {
+        let dir = fixture(5);
+        let root = ghostdu::fs::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)))
+            .unwrap();
+        let mut app = App::new(root);
+
+        let now = 1_000_000_000i64;
+        let day = 86400i64;
+        app.root_entry_mut().children[0].mtime_secs = now - (180 * day - 5);
+        let mut ui_state = UiPollState::default();
+        ui_state.after_draw(&app, now);
+        assert_eq!(ui_state.next_age_transition, Some(now + 5));
+
+        assert!(!ui_state.poll(&mut app, now));
+        assert_eq!(ui_state.next_age_transition, Some(now + 5));
+        assert!(ui_state.poll(&mut app, now + 5));
+        assert_eq!(ui_state.next_age_transition, None);
+
+        // Active status expiry clears status_message and triggers a redraw.
+        app.status_message = Some((
+            "expired".to_string(),
+            Instant::now() - Duration::from_secs(10),
+        ));
+        ui_state.status_was_visible = true;
+        assert!(ui_state.poll(&mut app, now + 5));
+        assert!(!ui_state.status_was_visible && app.status_message.is_none());
+
+        // Idle polls, resize, and non-key events run cleanly without panicking.
+        let driver = Driver::new(
+            vec![],
+            vec![],
+            vec![false, false, true, true, true],
+            vec![Event::Resize(90, 30), Event::FocusGained, Driver::quit()],
+        );
+        run(dir.path().to_path_buf(), &driver, &subshell_ok).unwrap();
     }
 }

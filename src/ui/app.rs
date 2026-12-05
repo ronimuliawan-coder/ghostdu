@@ -11,8 +11,10 @@ use crate::ghost::{
 use crate::ops::delete::permanently_delete_confirmed;
 use crate::ops::trash::move_to_trash_confirmed;
 use crate::ops::{TargetIdentities, TargetIdentity};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -171,8 +173,45 @@ pub enum ConfirmAction {
     },
 }
 
+mod tracked_root {
+    use std::ops::Deref;
+
+    use crate::fs::FileEntry;
+
+    /// Read-only wrapper around the root `FileEntry` that forces mutations
+    /// through `&mut App` accessors so derived UI caches stay coherent.
+    #[derive(Debug, Clone)]
+    pub struct TrackedRoot(FileEntry);
+
+    impl TrackedRoot {
+        pub(super) fn new(entry: FileEntry) -> Self {
+            Self(entry)
+        }
+
+        pub(super) fn as_mut(&mut self, tree_epoch: &mut u64) -> &mut FileEntry {
+            *tree_epoch = tree_epoch.wrapping_add(1);
+            &mut self.0
+        }
+
+        pub(super) fn replace(&mut self, entry: FileEntry, tree_epoch: &mut u64) {
+            *tree_epoch = tree_epoch.wrapping_add(1);
+            self.0 = entry;
+        }
+    }
+
+    impl Deref for TrackedRoot {
+        type Target = FileEntry;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+}
+
+pub use tracked_root::TrackedRoot;
+
 pub struct App {
-    pub root_entry: FileEntry,
+    pub root_entry: TrackedRoot,
     /// Scan flags in effect; refreshes reuse them so CLI options persist.
     pub scan_options: ScannerOptions,
     pub path_stack: Vec<usize>, // Index stack navigating into child directories
@@ -248,6 +287,84 @@ pub struct App {
     clipboard_seq: u64,
     clipboard_status_seq: u64,
     clipboard_cancel: Option<Arc<AtomicBool>>,
+    tree_epoch: u64,
+    visible_cache: RefCell<Option<VisibleChildrenCache>>,
+    selection_cache: RefCell<Option<SelectionSummaryCache>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VisibleCacheKey {
+    dir_ptr: usize,
+    children_ptr: usize,
+    children_len: usize,
+    dir_disk_usage: u64,
+    dir_size: u64,
+    dir_items_count: usize,
+    dir_mtime_secs: i64,
+    tree_epoch: u64,
+    ghost_filter: GhostFilterMode,
+    sort_mode: SortMode,
+    apparent_size: bool,
+    safe_only_filter: bool,
+    stale_only_filter: bool,
+    search_query: String,
+}
+
+#[derive(Debug, Clone)]
+struct VisibleChildrenCache {
+    key: VisibleCacheKey,
+    stale_floor: Option<i64>,
+    stale_ceil: Option<i64>,
+    indices: Vec<usize>,
+    #[cfg(test)]
+    rebuilds: usize,
+}
+
+fn stale_validity_window(children: &[FileEntry], now_secs: i64) -> (Option<i64>, Option<i64>) {
+    let mut floor: Option<i64> = None;
+    let mut ceil: Option<i64> = None;
+    for entry in children {
+        if entry.mtime_secs <= 0 {
+            continue;
+        }
+        if let Some(cutoff) = entry.mtime_secs.checked_add(180 * 86400) {
+            if cutoff <= now_secs {
+                floor = Some(floor.map_or(cutoff, |f| f.max(cutoff)));
+            } else {
+                ceil = Some(ceil.map_or(cutoff, |c| c.min(cutoff)));
+            }
+        }
+    }
+    (floor, ceil)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SelectionCacheKey {
+    tree_epoch: u64,
+    root_items_count: usize,
+    root_disk_usage: u64,
+    root_size: u64,
+    apparent_size: bool,
+    selected_len: usize,
+    selected_fingerprint: u64,
+}
+
+#[derive(Debug, Clone)]
+struct SelectionSummaryCache {
+    key: SelectionCacheKey,
+    total_size: u64,
+    #[cfg(test)]
+    rebuilds: usize,
+}
+
+fn hash_paths_fingerprint(paths: &HashSet<PathBuf>) -> u64 {
+    let mut acc = 0u64;
+    for path in paths {
+        let mut h = DefaultHasher::new();
+        path.hash(&mut h);
+        acc = acc.wrapping_add(h.finish());
+    }
+    acc
 }
 
 impl App {
@@ -263,7 +380,7 @@ impl App {
         let (clipboard_tx, clipboard_rx) = crossbeam_channel::unbounded();
 
         Self {
-            root_entry,
+            root_entry: TrackedRoot::new(root_entry),
             scan_options: ScannerOptions::default(),
             path_stack: Vec::new(),
             selected_paths: HashSet::new(),
@@ -315,6 +432,9 @@ impl App {
             clipboard_seq: 0,
             clipboard_status_seq: 0,
             clipboard_cancel: None,
+            tree_epoch: 0,
+            visible_cache: RefCell::new(None),
+            selection_cache: RefCell::new(None),
         }
     }
 
@@ -343,12 +463,16 @@ impl App {
 
     /// Applies completed background clipboard status updates only when neither a
     /// newer copy job nor any other UI status message has superseded it.
-    pub fn poll_clipboard(&mut self) {
+    /// Returns `true` if a status message changed so the render loop can redraw.
+    pub fn poll_clipboard(&mut self) -> bool {
+        let mut updated = false;
         while let Ok((seq, message)) = self.clipboard_rx.try_recv() {
             if seq == self.clipboard_seq && self.status_seq == self.clipboard_status_seq {
                 self.set_status(message);
+                updated = true;
             }
         }
+        updated
     }
 
     /// True when a snapshot-like btrfs subvolume is mounted anywhere:
@@ -392,7 +516,7 @@ impl App {
 
     /// Retrieve the current directory node by traversing path_stack
     pub fn current_dir_entry(&self) -> &FileEntry {
-        let mut curr = &self.root_entry;
+        let mut curr: &FileEntry = &self.root_entry;
         for &idx in &self.path_stack {
             if idx < curr.children.len() {
                 curr = &curr.children[idx];
@@ -403,10 +527,16 @@ impl App {
         curr
     }
 
-    /// Mutable traversal to current directory
+    /// Mutable access to the root tree; bumps `tree_epoch` so UI caches
+    /// never serve stale orderings or selected-byte totals after an edit.
+    pub fn root_entry_mut(&mut self) -> &mut FileEntry {
+        self.root_entry.as_mut(&mut self.tree_epoch)
+    }
+
+    /// Mutable traversal to current directory; bumps `tree_epoch` for cache coherence.
     #[allow(dead_code)]
     pub fn current_dir_entry_mut(&mut self) -> &mut FileEntry {
-        let mut curr = &mut self.root_entry;
+        let mut curr = self.root_entry.as_mut(&mut self.tree_epoch);
         for &idx in &self.path_stack {
             if idx < curr.children.len() {
                 curr = &mut curr.children[idx];
@@ -417,108 +547,174 @@ impl App {
         curr
     }
 
-    /// Filtered and sorted child list for display
-    pub fn visible_children(&self) -> Vec<&FileEntry> {
-        let current = self.current_dir_entry();
-        let query_lower = if self.search_query.is_empty() {
-            None
-        } else {
-            Some(self.search_query.to_lowercase())
-        };
-
-        // Clock read once per call so every entry shares the same age
-        // reference (and the syscall runs once per frame, not per row).
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-
-        let mut list: Vec<&FileEntry> = current
+    /// Earliest Unix timestamp strictly after `now_secs` when any child in
+    /// the active explorer directory crosses a 7d/30d/180d age boundary.
+    pub fn next_age_transition_secs(&self, now_secs: i64) -> Option<i64> {
+        if self.active_view != ActiveView::Filesystem {
+            return None;
+        }
+        self.current_dir_entry()
             .children
             .iter()
-            .filter(|entry| {
-                // 1. Ghost filter
-                match self.ghost_filter {
+            .filter_map(|e| crate::fs::next_age_tier_transition(e.mtime_secs, now_secs))
+            .min()
+    }
+
+    /// Filtered and sorted child list for display (cached across cursor moves
+    /// and redraws until directory, tree, filter, or sort inputs change).
+    pub fn visible_children(&self) -> Vec<&FileEntry> {
+        let now_secs = if self.stale_only_filter {
+            crate::fs::unix_now_secs()
+        } else {
+            0
+        };
+        self.visible_children_at(now_secs)
+    }
+
+    pub(crate) fn visible_children_at(&self, now_secs: i64) -> Vec<&FileEntry> {
+        let current = self.current_dir_entry();
+
+        let key = VisibleCacheKey {
+            dir_ptr: current as *const FileEntry as usize,
+            children_ptr: current.children.as_ptr() as usize,
+            children_len: current.children.len(),
+            dir_disk_usage: current.disk_usage,
+            dir_size: current.size,
+            dir_items_count: current.items_count,
+            dir_mtime_secs: current.mtime_secs,
+            tree_epoch: self.tree_epoch,
+            ghost_filter: self.ghost_filter,
+            sort_mode: self.sort_mode,
+            apparent_size: self.apparent_size,
+            safe_only_filter: self.safe_only_filter,
+            stale_only_filter: self.stale_only_filter,
+            search_query: self.search_query.clone(),
+        };
+
+        let mut cache = self.visible_cache.borrow_mut();
+        let cache_hit = cache.as_ref().is_some_and(|c| {
+            c.key == key
+                && (!self.stale_only_filter
+                    || (c.stale_floor.is_none_or(|floor| now_secs >= floor)
+                        && c.stale_ceil.is_none_or(|ceil| now_secs < ceil)))
+        });
+        if !cache_hit {
+            let query_lower = if self.search_query.is_empty() {
+                None
+            } else {
+                Some(self.search_query.to_lowercase())
+            };
+
+            let mut indices: Vec<usize> = current
+                .children
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| match self.ghost_filter {
                     GhostFilterMode::ShowAll => true,
                     GhostFilterMode::HideGhost => !entry.ghost_kind.is_ghost(),
                     GhostFilterMode::GhostOnly => entry.ghost_kind.is_ghost(),
-                }
-            })
-            .filter(|entry| {
-                // 2. Search filter
-                match &query_lower {
+                })
+                .filter(|(_, entry)| match &query_lower {
                     None => true,
                     Some(q) => entry.name.to_lowercase().contains(q),
-                }
-            })
-            .filter(|entry| {
-                // 3. Safe-to-clean filter (c key)
-                if self.safe_only_filter {
-                    entry.delete_safety.is_safe()
-                } else {
-                    true
-                }
-            })
-            .filter(|entry| {
-                // 4. Stale-only filter (m key): proven-stale entries with a
-                // known mtime at least 180 days old. Unknown mtimes never
-                // match, so the filter only shows what it can prove.
-                if self.stale_only_filter {
-                    entry.mtime_secs > 0 && now_secs.saturating_sub(entry.mtime_secs) >= 180 * 86400
-                } else {
-                    true
-                }
-            })
-            .collect();
+                })
+                .filter(|(_, entry)| !self.safe_only_filter || entry.delete_safety.is_safe())
+                .filter(|(_, entry)| {
+                    !self.stale_only_filter
+                        || (entry.mtime_secs > 0
+                            && now_secs.saturating_sub(entry.mtime_secs) >= 180 * 86400)
+                })
+                .map(|(idx, _)| idx)
+                .collect();
 
-        // Sort items
-        match self.sort_mode {
-            SortMode::BySizeDesc => {
-                list.sort_by(|a, b| {
-                    let s_b = b.display_size(self.apparent_size);
-                    let s_a = a.display_size(self.apparent_size);
-                    s_b.cmp(&s_a).then_with(|| a.name.cmp(&b.name))
-                });
+            match self.sort_mode {
+                SortMode::BySizeDesc => {
+                    // The scanner already outputs children in descending disk_usage +
+                    // ascending name order; skip re-sorting when that invariant holds.
+                    let cmp = |&ia: &usize, &ib: &usize| {
+                        let a = &current.children[ia];
+                        let b = &current.children[ib];
+                        b.display_size(self.apparent_size)
+                            .cmp(&a.display_size(self.apparent_size))
+                            .then_with(|| a.name.cmp(&b.name))
+                    };
+                    if !indices
+                        .windows(2)
+                        .all(|w| cmp(&w[0], &w[1]) != std::cmp::Ordering::Greater)
+                    {
+                        indices.sort_by(cmp);
+                    }
+                }
+                SortMode::BySizeAsc => {
+                    indices.sort_by(|&ia, &ib| {
+                        let a = &current.children[ia];
+                        let b = &current.children[ib];
+                        a.display_size(self.apparent_size)
+                            .cmp(&b.display_size(self.apparent_size))
+                            .then_with(|| a.name.cmp(&b.name))
+                    });
+                }
+                SortMode::ByName => {
+                    indices.sort_by_cached_key(|&idx| current.children[idx].name.to_lowercase());
+                }
+                SortMode::ByItems => {
+                    indices.sort_by(|&ia, &ib| {
+                        let a = &current.children[ia];
+                        let b = &current.children[ib];
+                        b.items_count
+                            .cmp(&a.items_count)
+                            .then_with(|| a.name.cmp(&b.name))
+                    });
+                }
+                SortMode::ByAgeDesc => {
+                    indices.sort_by(|&ia, &ib| {
+                        let a = &current.children[ia];
+                        let b = &current.children[ib];
+                        // Unknown mtimes (0) sort after every known one: they
+                        // carry no age information, so ranking them oldest would
+                        // lie. Same rule as the stale-only filter.
+                        (a.mtime_secs <= 0)
+                            .cmp(&(b.mtime_secs <= 0))
+                            .then_with(|| a.mtime_secs.cmp(&b.mtime_secs))
+                            .then_with(|| a.name.cmp(&b.name))
+                    });
+                }
+                SortMode::ByAgeAsc => {
+                    indices.sort_by(|&ia, &ib| {
+                        let a = &current.children[ia];
+                        let b = &current.children[ib];
+                        (a.mtime_secs <= 0)
+                            .cmp(&(b.mtime_secs <= 0))
+                            .then_with(|| b.mtime_secs.cmp(&a.mtime_secs))
+                            .then_with(|| a.name.cmp(&b.name))
+                    });
+                }
             }
-            SortMode::BySizeAsc => {
-                list.sort_by(|a, b| {
-                    let s_a = a.display_size(self.apparent_size);
-                    let s_b = b.display_size(self.apparent_size);
-                    s_a.cmp(&s_b).then_with(|| a.name.cmp(&b.name))
-                });
-            }
-            SortMode::ByName => {
-                list.sort_by_key(|a| a.name.to_lowercase());
-            }
-            SortMode::ByItems => {
-                list.sort_by(|a, b| {
-                    b.items_count
-                        .cmp(&a.items_count)
-                        .then_with(|| a.name.cmp(&b.name))
-                });
-            }
-            SortMode::ByAgeDesc => {
-                list.sort_by(|a, b| {
-                    // Unknown mtimes (0) sort after every known one: they
-                    // carry no age information, so ranking them oldest would
-                    // lie. Same rule as the stale-only filter.
-                    (a.mtime_secs <= 0)
-                        .cmp(&(b.mtime_secs <= 0))
-                        .then_with(|| a.mtime_secs.cmp(&b.mtime_secs))
-                        .then_with(|| a.name.cmp(&b.name))
-                });
-            }
-            SortMode::ByAgeAsc => {
-                list.sort_by(|a, b| {
-                    (a.mtime_secs <= 0)
-                        .cmp(&(b.mtime_secs <= 0))
-                        .then_with(|| b.mtime_secs.cmp(&a.mtime_secs))
-                        .then_with(|| a.name.cmp(&b.name))
-                });
-            }
+
+            let (stale_floor, stale_ceil) = if self.stale_only_filter {
+                stale_validity_window(&current.children, now_secs)
+            } else {
+                (None, None)
+            };
+            #[cfg(test)]
+            let rebuilds = cache.as_ref().map_or(0, |c| c.rebuilds) + 1;
+            *cache = Some(VisibleChildrenCache {
+                key,
+                stale_floor,
+                stale_ceil,
+                indices,
+                #[cfg(test)]
+                rebuilds,
+            });
         }
 
-        list
+        cache
+            .as_ref()
+            .unwrap()
+            .indices
+            .iter()
+            .map(|&idx| &current.children[idx])
+            .collect()
     }
 
     /// Move cursor down
@@ -905,12 +1101,31 @@ impl App {
             .retain(|path, _| self.selected_paths.contains(path));
     }
 
-    /// Selected items count and total size
+    /// Selected items count and total size (cached until selections, tree, or
+    /// apparent-size display mode change so frames skip full-tree walks).
     pub fn selection_summary(&self) -> (usize, u64) {
         let count = self.selected_paths.len();
         if count == 0 {
             return (0, 0);
         }
+
+        let key = SelectionCacheKey {
+            tree_epoch: self.tree_epoch,
+            root_items_count: self.root_entry.items_count,
+            root_disk_usage: self.root_entry.disk_usage,
+            root_size: self.root_entry.size,
+            apparent_size: self.apparent_size,
+            selected_len: count,
+            selected_fingerprint: hash_paths_fingerprint(&self.selected_paths),
+        };
+
+        let mut cache = self.selection_cache.borrow_mut();
+        if let Some(ref c) = *cache {
+            if c.key == key {
+                return (count, c.total_size);
+            }
+        }
+
         let mut total_size = 0u64;
 
         // Traverse tree to calculate sizes
@@ -935,6 +1150,14 @@ impl App {
             self.apparent_size,
             &mut total_size,
         );
+        #[cfg(test)]
+        let rebuilds = cache.as_ref().map_or(0, |c| c.rebuilds) + 1;
+        *cache = Some(SelectionSummaryCache {
+            key,
+            total_size,
+            #[cfg(test)]
+            rebuilds,
+        });
         (count, total_size)
     }
 
@@ -1866,7 +2089,7 @@ impl App {
             Ok(entry) => {
                 if path == self.root_entry.path {
                     let current = self.current_dir_entry().path.clone();
-                    self.root_entry = entry;
+                    self.root_entry.replace(entry, &mut self.tree_epoch);
                     self.navigate_to_path(&current);
                 } else {
                     self.replace_subtree(path, entry);
@@ -1964,11 +2187,11 @@ impl App {
         }
         self.apply_tree_updates(updates);
         if !reconciled {
-            self.root_entry.has_err = true;
+            self.root_entry_mut().has_err = true;
         }
         if unverified_orphan {
             // No cached entry could carry the marker, so downgrade the root.
-            self.root_entry.is_complete = false;
+            self.root_entry_mut().is_complete = false;
         }
         self.navigate_to_path(current_path);
         self.discard_changed_selections();
@@ -2083,9 +2306,10 @@ impl App {
             .flat_map(|path| path.ancestors().skip(1).map(Path::to_path_buf))
             .collect();
         let mut visited = 0;
-        apply(&mut self.root_entry, &mut updates, &ancestors, &mut visited);
+        let root_mut = self.root_entry.as_mut(&mut self.tree_epoch);
+        apply(root_mut, &mut updates, &ancestors, &mut visited);
         // Navigation is restored from its saved path by action callers.
-        let mut curr = &self.root_entry;
+        let mut curr: &FileEntry = &self.root_entry;
         let mut valid_depth = 0;
         for &idx in &self.path_stack {
             if let Some(child) = curr.children.get(idx) {
@@ -2130,7 +2354,7 @@ impl App {
     pub fn apply_refresh(&mut self, target: &Path, scanned: FileEntry) {
         self.discard_changed_selections();
         if target == self.root_entry.path {
-            self.root_entry = scanned;
+            self.root_entry.replace(scanned, &mut self.tree_epoch);
         } else {
             self.replace_subtree(target, scanned);
         }
@@ -2201,7 +2425,7 @@ impl App {
             return true;
         }
 
-        let mut curr = &self.root_entry;
+        let mut curr: &FileEntry = &self.root_entry;
         loop {
             let mut matched = false;
             for (idx, child) in curr.children.iter().enumerate() {
@@ -2234,7 +2458,7 @@ impl App {
         if target == self.root_entry.path {
             return Some(&self.root_entry);
         }
-        let mut curr = &self.root_entry;
+        let mut curr: &FileEntry = &self.root_entry;
         loop {
             let mut matched = false;
             for child in &curr.children {
@@ -3163,7 +3387,7 @@ mod prompt_branch_tests {
         app.cursor_to_start();
         app.cursor_to_end();
         // Scan root without a parent has nowhere to ascend.
-        app.root_entry.path = PathBuf::from("/");
+        app.root_entry_mut().path = PathBuf::from("/");
         app.path_stack.clear();
         assert!(app.go_up().is_none());
     }
@@ -3895,10 +4119,10 @@ mod age_heatmap_tests {
         assert!(app.stale_only_filter);
         assert!(app.visible_children().is_empty());
         // A 200-day-old row passes; unknown mtime never does.
-        app.root_entry.children.push(aged_row("old.txt", 200));
+        app.root_entry_mut().children.push(aged_row("old.txt", 200));
         let mut unknown = aged_row("mystery.txt", 1);
         unknown.mtime_secs = 0;
-        app.root_entry.children.push(unknown);
+        app.root_entry_mut().children.push(unknown);
         let visible = app.visible_children();
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].name, "old.txt");
@@ -3917,13 +4141,13 @@ mod age_heatmap_tests {
     #[test]
     fn age_sort_orders_by_mtime() {
         let (_dir, mut app) = app_with_files(0);
-        app.root_entry.children.push(aged_row("new.txt", 1));
-        app.root_entry.children.push(aged_row("old.txt", 300));
-        app.root_entry.children.push(aged_row("mid.txt", 30));
+        app.root_entry_mut().children.push(aged_row("new.txt", 1));
+        app.root_entry_mut().children.push(aged_row("old.txt", 300));
+        app.root_entry_mut().children.push(aged_row("mid.txt", 30));
         // Unknown mtimes carry no age info: last in both directions.
         let mut unknown = aged_row("mystery.txt", 1);
         unknown.mtime_secs = 0;
-        app.root_entry.children.push(unknown);
+        app.root_entry_mut().children.push(unknown);
         app.sort_mode = SortMode::ByAgeDesc;
         let names: Vec<_> = app
             .visible_children()
@@ -3946,7 +4170,7 @@ mod age_heatmap_tests {
         let target = app.root_entry.children[0].path.clone();
         // Backdate the ancestor, then refresh the child with a newer mtime:
         // incremental updates must surface it just like a full scan.
-        app.root_entry.mtime_secs = 1;
+        app.root_entry_mut().mtime_secs = 1;
         let mut fresh = app.root_entry.children[0].clone();
         let now = now_secs();
         fresh.mtime_secs = now;
@@ -3961,8 +4185,8 @@ mod age_heatmap_tests {
         // The ancestor previously aggregated as recent; replacing its child
         // with an older one must move the aggregate down, reseeded from the
         // directory's own mtime rather than the stored maximum.
-        app.root_entry.own_mtime_secs = 1;
-        app.root_entry.mtime_secs = now_secs();
+        app.root_entry_mut().own_mtime_secs = 1;
+        app.root_entry_mut().mtime_secs = now_secs();
         let mut older = app.root_entry.children[0].clone();
         older.mtime_secs = 2;
         app.replace_subtree(&target, older);
@@ -4101,5 +4325,125 @@ mod imported_snapshot_tests {
             .unwrap_or("")
             .contains("disabled for imported snapshots"));
         assert!(app.pending_action.is_none());
+    }
+
+    #[test]
+    fn visible_children_and_selection_caches_reuse_and_invalidate() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.bin"), vec![1u8; 4096]).unwrap();
+        std::fs::write(dir.path().join("b.bin"), vec![2u8; 8192]).unwrap();
+        let root =
+            crate::fs::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+        let mut app = App::new(root);
+
+        assert_eq!(app.visible_children().len(), 2);
+        assert_eq!(app.visible_cache.borrow().as_ref().unwrap().rebuilds, 1);
+        app.cursor_down();
+        assert_eq!(app.visible_children().len(), 2);
+        assert_eq!(app.visible_cache.borrow().as_ref().unwrap().rebuilds, 1);
+
+        app.sort_mode = SortMode::ByName;
+        let names: Vec<&str> = app
+            .visible_children()
+            .into_iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(names, ["a.bin", "b.bin"]);
+        assert_eq!(app.visible_cache.borrow().as_ref().unwrap().rebuilds, 2);
+
+        app.toggle_selection();
+        let first = app.selection_summary();
+        assert_eq!(first.0, 1);
+        assert_eq!(app.selection_cache.borrow().as_ref().unwrap().rebuilds, 1);
+        assert_eq!(app.selection_summary(), first);
+        assert_eq!(app.selection_cache.borrow().as_ref().unwrap().rebuilds, 1);
+
+        app.apparent_size = true;
+        let apparent = app.selection_summary();
+        assert_eq!(apparent.0, 1);
+        assert_eq!(app.selection_cache.borrow().as_ref().unwrap().rebuilds, 2);
+        assert_eq!(app.visible_children().len(), 2);
+        assert_eq!(app.visible_cache.borrow().as_ref().unwrap().rebuilds, 3);
+
+        // Clipboard polling reports whether status changed for idle redraw control.
+        assert!(!app.poll_clipboard());
+        let (seq, tx, _cancel) = app.begin_clipboard_job();
+        app.apply_clipboard_start("Copying...".to_string());
+        tx.send((seq, "Copied".to_string())).unwrap();
+        assert!(app.poll_clipboard());
+        assert_eq!(app.current_status(), Some("Copied"));
+
+        // In-place child edits through root_entry_mut advance tree_epoch so
+        // both visible_children and selection_summary invalidate immediately.
+        app.sort_mode = SortMode::BySizeDesc;
+        app.apparent_size = true;
+        assert_eq!(
+            app.visible_children()
+                .into_iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            ["b.bin", "a.bin"]
+        );
+        let idx_a = app
+            .root_entry
+            .children
+            .iter()
+            .position(|c| c.name == "a.bin")
+            .unwrap();
+        app.root_entry_mut().children[idx_a].size = 16384;
+        let updated_names: Vec<&str> = app
+            .visible_children()
+            .into_iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(updated_names, ["a.bin", "b.bin"]);
+        assert_eq!(app.visible_cache.borrow().as_ref().unwrap().rebuilds, 5);
+
+        app.selected_paths
+            .insert(app.root_entry.children[idx_a].path.clone());
+        let before_edit = app.selection_summary();
+        app.root_entry_mut().children[idx_a].size = 20000;
+        let after_edit = app.selection_summary();
+        assert!(after_edit.1 > before_edit.1);
+
+        // Stale-only cache reuses across non-boundary seconds and invalidates
+        // cleanly when a child crosses the 180-day threshold.
+        const DAY: i64 = 86400;
+        let base_t = 1_000_000_000i64;
+        app.root_entry_mut().children[0].mtime_secs = 0;
+        app.root_entry_mut().children[1].mtime_secs = base_t;
+        let mut already_old = app.root_entry.children[0].clone();
+        already_old.name = "old.bin".to_string();
+        already_old.path = app.root_entry.path.join("old.bin");
+        already_old.mtime_secs = base_t - 200 * DAY;
+        app.root_entry_mut().children.push(already_old);
+        let mut warmer = app.root_entry.children[0].clone();
+        warmer.name = "mid.bin".to_string();
+        warmer.path = app.root_entry.path.join("mid.bin");
+        warmer.mtime_secs = base_t - 5 * DAY;
+        app.root_entry_mut().children.push(warmer);
+
+        app.stale_only_filter = true;
+        assert_eq!(app.visible_children_at(base_t + 100 * DAY).len(), 1);
+        let stale_rebuilds = app.visible_cache.borrow().as_ref().unwrap().rebuilds;
+        assert_eq!(app.visible_children_at(base_t + 174 * DAY).len(), 1);
+        assert_eq!(
+            app.visible_cache.borrow().as_ref().unwrap().rebuilds,
+            stale_rebuilds
+        );
+        // Earliest transition across children covers 7d (mid: +2d) and 180d (+175d).
+        assert_eq!(app.next_age_transition_secs(base_t), Some(base_t + 2 * DAY));
+        assert_eq!(
+            app.next_age_transition_secs(base_t + 174 * DAY),
+            Some(base_t + 175 * DAY)
+        );
+        assert_eq!(app.visible_children_at(base_t + 175 * DAY).len(), 2);
+        assert_eq!(
+            app.visible_cache.borrow().as_ref().unwrap().rebuilds,
+            stale_rebuilds + 1
+        );
+
+        app.active_view = ActiveView::HelpModal;
+        assert_eq!(app.next_age_transition_secs(base_t), None);
     }
 }
