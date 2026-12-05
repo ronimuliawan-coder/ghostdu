@@ -639,6 +639,18 @@ impl<W: std::io::Write> std::io::Write for LimitedWriter<W> {
     }
 }
 
+fn open_limited_snapshot_reader(
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> std::io::Result<std::io::BufReader<LimitedReader<std::fs::File>>> {
+    let file = std::fs::File::open(path)?;
+    Ok(std::io::BufReader::new(LimitedReader {
+        inner: file,
+        read_bytes: 0,
+        max_bytes,
+    }))
+}
+
 /// Reads a snapshot file into a verified tree root. Every line runs on the
 /// happy path; failures propagate with context.
 fn load_snapshot(path: &std::path::Path) -> Result<fs::FileEntry, Box<dyn std::error::Error>> {
@@ -649,26 +661,21 @@ fn load_snapshot_with_limit(
     path: &std::path::Path,
     max_bytes: u64,
 ) -> Result<fs::FileEntry, Box<dyn std::error::Error>> {
-    use std::io::BufReader;
-    let file = std::fs::File::open(path)?;
-    let reader = BufReader::new(LimitedReader {
-        inner: file,
-        read_bytes: 0,
-        max_bytes,
-    });
+    let reader = open_limited_snapshot_reader(path, max_bytes)?;
     let envelope: fs::ExportEnvelope = serde_json::from_reader(reader)?;
     envelope.check_format_version()?;
     Ok(envelope.root)
 }
 
-/// Compares two snapshot files and prints growth deltas.
+/// Compares two snapshot files and prints growth deltas by streaming each JSON
+/// file instead of instantiating two full `FileEntry` trees in memory.
 fn run_diff(
     before_path: &std::path::Path,
     after_path: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let before = load_snapshot(before_path)?;
-    let after = load_snapshot(after_path)?;
-    let report = ghostdu::diff::diff_trees(&before, &after);
+    let before_reader = open_limited_snapshot_reader(before_path, MAX_SNAPSHOT_BYTES)?;
+    let after_reader = open_limited_snapshot_reader(after_path, MAX_SNAPSHOT_BYTES)?;
+    let report = ghostdu::diff::diff_snapshot_readers(before_reader, after_reader)?;
     println!("{report}");
     Ok(())
 }
@@ -1148,6 +1155,12 @@ mod cli_tests {
         std::fs::write(&before, "not json at all").unwrap();
         let cli = parse(&["ghostdu", "diff", &before_str, &after_str]);
         assert!(run(cli).is_err());
+        let v1_json = r#"{"format_version":1,"tool_version":"0.1.0","root":{"path":"/r","disk_usage":0,"children":[]}}"#;
+        std::fs::write(&before, v1_json).unwrap();
+        let err = run(parse(&["ghostdu", "diff", &before_str, &after_str])).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("Unsupported export format version 1"));
     }
 
     #[test]
