@@ -1561,10 +1561,7 @@ impl App {
             self.set_status("Docker prune is disabled for imported snapshots");
             return;
         }
-        let total_reclaimable = self.docker_info.images_reclaimable_size
-            + self.docker_info.containers_reclaimable_size
-            + self.docker_info.volumes_reclaimable_size
-            + self.docker_info.build_cache_reclaimable_size;
+        let total_reclaimable = self.docker_info.total_reclaimable_size();
 
         self.action_targets.clear();
         self.action_identities.clear();

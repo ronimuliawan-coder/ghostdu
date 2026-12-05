@@ -1554,15 +1554,8 @@ fn render_docker_tab(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_docker_summary(f: &mut Frame, app: &App, area: Rect) {
-    let total_reclaimable = app.docker_info.images_reclaimable_size
-        + app.docker_info.containers_reclaimable_size
-        + app.docker_info.volumes_reclaimable_size
-        + app.docker_info.build_cache_reclaimable_size;
-
-    let total_docker = app.docker_info.images_total_size
-        + app.docker_info.containers_total_size
-        + app.docker_info.volumes_total_size
-        + app.docker_info.build_cache_total_size;
+    let total_reclaimable = app.docker_info.total_reclaimable_size();
+    let total_docker = app.docker_info.total_size();
 
     let line = Line::from(vec![
         Span::styled(
@@ -1717,7 +1710,7 @@ fn render_deleted_open_tab(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_deleted_open_summary(f: &mut Frame, app: &App, area: Rect) {
-    let total_held: u64 = app.deleted_open_files.iter().map(|f| f.size).sum();
+    let total_held = crate::ghost::total_held_bytes(&app.deleted_open_files);
 
     let line = Line::from(vec![
         Span::styled(

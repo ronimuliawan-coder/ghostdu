@@ -16,6 +16,11 @@ pub struct DeletedOpenFile {
     pub start_time: Option<u64>,
 }
 
+/// Saturating sum of bytes held across deleted-open descriptor rows.
+pub fn total_held_bytes(files: &[DeletedOpenFile]) -> u64 {
+    files.iter().fold(0u64, |acc, f| acc.saturating_add(f.size))
+}
+
 /// Process start time (field 22 of /proc/<pid>/stat) as a stable instance
 /// identity. `None` when the process is gone or unreadable.
 pub(crate) fn proc_start_time(pid: u32) -> Option<u64> {
@@ -230,5 +235,28 @@ mod tests {
         assert!(row.original_path.ends_with("note (deleted)"));
         assert!(!row.original_path.ends_with("note"));
         drop(held);
+    }
+
+    #[test]
+    fn total_held_bytes_saturates_without_overflow() {
+        let rows = [
+            DeletedOpenFile {
+                pid: 1,
+                process_name: "a".to_string(),
+                original_path: "/a".to_string(),
+                size: u64::MAX - 5,
+                fd: "3".to_string(),
+                start_time: None,
+            },
+            DeletedOpenFile {
+                pid: 2,
+                process_name: "b".to_string(),
+                original_path: "/b".to_string(),
+                size: 100,
+                fd: "4".to_string(),
+                start_time: None,
+            },
+        ];
+        assert_eq!(total_held_bytes(&rows), u64::MAX);
     }
 }
