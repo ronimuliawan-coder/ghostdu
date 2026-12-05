@@ -1,4 +1,4 @@
-use crate::fs::entry::{DeleteSafety, FileEntry};
+use crate::fs::entry::{DeleteSafety, EntryName, FileEntry, PathCursor, ScannedTree};
 use crate::ghost::{classify_path, classify_safety, is_virtual_fs_path};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use std::collections::{HashMap, HashSet};
@@ -47,10 +47,16 @@ fn sort_children(children: &mut [FileEntry]) {
     });
 }
 
-fn make_dir_node(name: String, path: PathBuf, meta: &fs::Metadata) -> FileEntry {
-    let ghost = classify_path(&path);
-    let safety = classify_safety(&path, ghost);
-    let mut node = FileEntry::new_dir(name, path, meta.dev(), meta.ino(), ghost, safety);
+fn entry_name_for_path(path: &Path) -> EntryName {
+    path.file_name()
+        .map(EntryName::from)
+        .unwrap_or_else(|| EntryName::from("/"))
+}
+
+fn make_dir_node(name: EntryName, path: &Path, meta: &fs::Metadata) -> FileEntry {
+    let ghost = classify_path(path);
+    let safety = classify_safety(path, ghost);
+    let mut node = FileEntry::new_dir(name, meta.dev(), meta.ino(), ghost, safety);
     // A directory's own inode can claim blocks (routinely on ext4, and on
     // btrfs with many entries). Seed it so aggregation covers container blocks.
     node.disk_usage = meta.blocks() * 512;
@@ -60,10 +66,10 @@ fn make_dir_node(name: String, path: PathBuf, meta: &fs::Metadata) -> FileEntry 
     node
 }
 
-fn make_err_entry(name: String, path: PathBuf) -> FileEntry {
-    let ghost = classify_path(&path);
-    let safety = classify_safety(&path, ghost);
-    let mut entry = FileEntry::new_file(name, path, 0, 0, false, 0, 0, ghost, safety);
+fn make_err_entry(name: EntryName, path: &Path) -> FileEntry {
+    let ghost = classify_path(path);
+    let safety = classify_safety(path, ghost);
+    let mut entry = FileEntry::new_file(name, 0, 0, false, 0, 0, ghost, safety);
     entry.has_err = true;
     entry.is_complete = false;
     entry
@@ -77,21 +83,17 @@ fn mark_duplicate_hardlink(entry: &mut FileEntry) {
     entry.safe_items = 0;
 }
 
-fn build_file_entry(path: PathBuf, meta: &fs::Metadata) -> FileEntry {
+fn build_file_entry(name: EntryName, path: &Path, meta: &fs::Metadata) -> FileEntry {
     let dev = meta.dev();
     let ino = meta.ino();
     let is_symlink = meta.is_symlink();
     let apparent_size = meta.len();
     let disk_usage = meta.blocks() * 512;
-    let ghost_kind = classify_path(&path);
-    let delete_safety = classify_safety(&path, ghost_kind);
+    let ghost_kind = classify_path(path);
+    let delete_safety = classify_safety(path, ghost_kind);
 
     let mut file_node = FileEntry::new_file(
-        path.file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-        path,
+        name,
         apparent_size,
         disk_usage,
         is_symlink,
@@ -236,7 +238,7 @@ struct DirJob {
 struct ScannedEntries {
     files: Vec<FileEntry>,
     multi_nlinks: Vec<usize>,
-    pending_dirs: Vec<(bool, PathBuf, FileEntry)>,
+    pending_dirs: Vec<(Option<PathBuf>, FileEntry)>,
     has_err: bool,
     is_complete: bool,
     own_incomplete: bool,
@@ -246,7 +248,7 @@ impl ScannedEntries {
     fn stopped(
         files: Vec<FileEntry>,
         multi_nlinks: Vec<usize>,
-        pending_dirs: Vec<(bool, PathBuf, FileEntry)>,
+        pending_dirs: Vec<(Option<PathBuf>, FileEntry)>,
     ) -> Self {
         Self {
             files,
@@ -354,6 +356,7 @@ fn scan_one_dir_with_hook(
     let mut files = Vec::new();
     let mut multi_nlinks = Vec::new();
     let mut pending_dirs = Vec::new();
+    let mut child_path = PathCursor::new(dir_path);
 
     for entry_res in entries {
         if ctx.stop_signal.load(Ordering::Relaxed) {
@@ -376,35 +379,36 @@ fn scan_one_dir_with_hook(
             }
         };
 
-        let path = entry.path();
-        if !is_virtual_fs_path(&path) && !is_excluded(&path, &ctx.options.excludes) {
+        let raw_name = entry.file_name();
+        let saved = child_path.push_bytes(raw_name.as_os_str().as_encoded_bytes());
+        let path = child_path.as_path();
+        if !is_virtual_fs_path(path) && !is_excluded(path, &ctx.options.excludes) {
             before_stat(&entry);
+            let name = EntryName::from(raw_name.as_os_str());
             match entry.metadata() {
                 Err(_) => {
-                    files.push(make_err_entry(
-                        entry.file_name().to_string_lossy().into_owned(),
-                        path,
-                    ));
+                    files.push(make_err_entry(name, path));
                 }
                 Ok(meta) => {
                     let dev = meta.dev();
                     let is_dir = meta.is_dir() && !meta.is_symlink();
-                    record_scanned_item(ctx, meta.blocks() * 512, &path);
+                    record_scanned_item(ctx, meta.blocks() * 512, path);
 
                     if is_dir {
-                        let file_name = entry.file_name().to_string_lossy().into_owned();
-                        let dir_node = make_dir_node(file_name, path.clone(), &meta);
-                        let descend = should_descend_dir(ctx, &path, dev, depth);
-                        pending_dirs.push((descend, path, dir_node));
+                        let dir_node = make_dir_node(name, path, &meta);
+                        let descend_path =
+                            should_descend_dir(ctx, path, dev, depth).then(|| path.to_path_buf());
+                        pending_dirs.push((descend_path, dir_node));
                     } else {
                         if meta.nlink() > 1 {
                             multi_nlinks.push(files.len());
                         }
-                        files.push(build_file_entry(path, &meta));
+                        files.push(build_file_entry(name, path, &meta));
                     }
                 }
             }
         }
+        child_path.pop_to(saved);
     }
 
     ScannedEntries {
@@ -430,26 +434,33 @@ fn scan_dir_parallel<F: FnMut(DirJob)>(
     }
 
     let mut dirs = Vec::with_capacity(scanned.pending_dirs.len());
-    for (descend, path, mut dir_node) in scanned.pending_dirs {
+    for (descend_path, mut dir_node) in scanned.pending_dirs {
         let (dev, ino) = (dir_node.dev, dir_node.ino);
-        let child_id = if !descend || has_ancestor(ancestors, dev, ino) {
-            dir_node.is_complete = false;
-            None
-        } else if ctx.seen_dirs.insert(dev, ino) {
-            let dir_id = ctx.next_dir_id.fetch_add(1, Ordering::Relaxed);
-            let child_anc = AncestorNode::child(dev, ino, ancestors);
-            let job = DirJob {
-                dir_id,
-                path,
-                depth: depth + 1,
-                ancestors: Some(child_anc),
-            };
-            enqueue(job);
-            Some(dir_id)
+        let next_path = if descend_path.is_some() && !has_ancestor(ancestors, dev, ino) {
+            descend_path
         } else {
-            // Two non-ancestor paths alias the same directory inode; re-walk in
-            // canonical name order so ownership never varies with worker timing.
-            ctx.alias_collision.store(true, Ordering::Release);
+            None
+        };
+        let child_id = if let Some(path) = next_path {
+            if ctx.seen_dirs.insert(dev, ino) {
+                let dir_id = ctx.next_dir_id.fetch_add(1, Ordering::Relaxed);
+                let child_anc = AncestorNode::child(dev, ino, ancestors);
+                let job = DirJob {
+                    dir_id,
+                    path,
+                    depth: depth + 1,
+                    ancestors: Some(child_anc),
+                };
+                enqueue(job);
+                Some(dir_id)
+            } else {
+                // Two non-ancestor paths alias the same directory inode; re-walk in
+                // canonical name order so ownership never varies with worker timing.
+                ctx.alias_collision.store(true, Ordering::Release);
+                dir_node.is_complete = false;
+                None
+            }
+        } else {
             dir_node.is_complete = false;
             None
         };
@@ -583,7 +594,7 @@ pub fn scan_directory(
     root_path: &Path,
     progress_tx: Option<Sender<ScanProgress>>,
     stop_signal: Arc<AtomicBool>,
-) -> Result<FileEntry, String> {
+) -> Result<ScannedTree, String> {
     scan_directory_with_options(
         root_path,
         progress_tx,
@@ -597,7 +608,7 @@ pub fn scan_directory_with_options(
     progress_tx: Option<Sender<ScanProgress>>,
     stop_signal: Arc<AtomicBool>,
     options: ScannerOptions,
-) -> Result<FileEntry, String> {
+) -> Result<ScannedTree, String> {
     let canonical = root_path
         .canonicalize()
         .map_err(|e| format!("Cannot resolve path {:?}: {}", root_path, e))?;
@@ -608,11 +619,8 @@ pub fn scan_directory_with_options(
     let root_dev = root_meta.dev();
     let root_ino = root_meta.ino();
 
-    let root_name = canonical
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "/".to_string());
-    let mut root_entry = make_dir_node(root_name, canonical.clone(), &root_meta);
+    let root_name = entry_name_for_path(&canonical);
+    let mut root_entry = make_dir_node(root_name, &canonical, &root_meta);
 
     let mount_points = if options.cross_mounts {
         HashSet::new()
@@ -694,12 +702,15 @@ pub fn scan_directory_with_options(
         let _ = tx.send(ScanProgress {
             files_scanned: files_counter.load(Ordering::Relaxed),
             bytes_scanned: bytes_counter.load(Ordering::Relaxed),
-            current_path: canonical,
+            current_path: canonical.clone(),
             is_finished: true,
         });
     }
 
-    Ok(root_entry)
+    Ok(ScannedTree {
+        root_path: canonical,
+        root: root_entry,
+    })
 }
 
 /// Progress-send cadence: every 200 files, at most every 50 ms. Pure so
@@ -718,7 +729,7 @@ fn finalize_parallel_tree(
     if ctx.alias_collision.load(Ordering::Acquire) {
         let mut seen_inodes = HashSet::new();
         seen_inodes.insert((root_meta.dev(), root_meta.ino()));
-        *root_entry = make_dir_node(root_entry.name.clone(), canonical.to_path_buf(), root_meta);
+        *root_entry = make_dir_node(root_entry.name.clone(), canonical, root_meta);
         scan_dir_recursive(canonical, root_entry, &ctx.dir_ctx(), 0, &mut seen_inodes);
         return;
     }
@@ -755,12 +766,14 @@ fn scan_dir_recursive(
         }
     }
     if scanned.pending_dirs.len() > 1 {
-        scanned.pending_dirs.sort_by(|a, b| a.2.name.cmp(&b.2.name));
+        scanned.pending_dirs.sort_by(|a, b| a.1.name.cmp(&b.1.name));
     }
 
     scanned.files.reserve(scanned.pending_dirs.len());
-    for (descend, path, mut dir_node) in scanned.pending_dirs {
-        if descend && seen_inodes.insert((dir_node.dev, dir_node.ino)) {
+    for (descend_path, mut dir_node) in scanned.pending_dirs {
+        if let Some(path) =
+            descend_path.filter(|_| seen_inodes.insert((dir_node.dev, dir_node.ino)))
+        {
             scan_dir_recursive(&path, &mut dir_node, dir_ctx, depth + 1, seen_inodes);
         } else {
             dir_node.is_complete = false;
@@ -792,24 +805,23 @@ pub(crate) fn rescan_entry(
     base_depth: usize,
 ) -> std::io::Result<FileEntry> {
     let meta = fs::symlink_metadata(path)?;
+    let name = entry_name_for_path(path);
     if !meta.is_dir() {
-        let mut entry = build_file_entry(path.to_path_buf(), &meta);
+        let mut entry = build_file_entry(name, path, &meta);
         if meta.nlink() > 1 && !seen_inodes.insert((meta.dev(), meta.ino())) {
             mark_duplicate_hardlink(&mut entry);
         }
         return Ok(entry);
     }
-    let mut entry = make_dir_node(
-        path.file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-        path.to_path_buf(),
-        &meta,
-    );
-    let mounts = parse_mount_points(&fs::read("/proc/self/mountinfo")?);
-    if meta.dev() == root_dev
-        && !mounts.contains(path)
+    let mut entry = make_dir_node(name, path, &meta);
+    let mounts = if options.cross_mounts {
+        HashSet::new()
+    } else {
+        parse_mount_points(&fs::read("/proc/self/mountinfo")?)
+    };
+    let can_descend = options.cross_mounts
+        || (meta.dev() == root_dev && (base_depth == 0 || !mounts.contains(path)));
+    if can_descend
         && options.max_depth.is_none_or(|max| base_depth < max)
         && seen_inodes.insert((meta.dev(), meta.ino()))
     {
@@ -978,7 +990,9 @@ mod tests {
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(sub.join("payload.bin"), vec![3u8; 8192]).unwrap();
 
-        let scanned = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+        let scanned = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)))
+            .unwrap()
+            .root;
         let child_disk: u64 = scanned.children.iter().map(|c| c.disk_usage).sum();
         let own_inode = fs::symlink_metadata(dir.path()).unwrap().blocks() * 512;
 
@@ -995,7 +1009,7 @@ mod tests {
             .iter()
             .find(|c| c.name == "nested")
             .expect("nested dir was scanned");
-        let nested_inode = fs::symlink_metadata(&nested.path).unwrap().blocks() * 512;
+        let nested_inode = fs::symlink_metadata(&sub).unwrap().blocks() * 512;
         let nested_children: u64 = nested.children.iter().map(|c| c.disk_usage).sum();
         assert_eq!(
             nested.disk_usage,
@@ -1045,8 +1059,7 @@ mod tests {
         use crate::fs::entry::GhostKind;
         fn entry(name: &str, disk_usage: u64) -> FileEntry {
             FileEntry::new_file(
-                name.into(),
-                PathBuf::from(name),
+                name,
                 0,
                 disk_usage,
                 false,
@@ -1082,8 +1095,9 @@ mod tests {
         // passes even without the tie-break; the comparator test above is the
         // regression proof. This still catches a scan that bypasses it.
         for _ in 0..5 {
-            let scanned =
-                scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+            let scanned = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)))
+                .unwrap()
+                .root;
             let names: Vec<&str> = scanned.children.iter().map(|c| c.name.as_str()).collect();
             assert_eq!(
                 names,
@@ -1186,7 +1200,7 @@ mod coverage_tests {
                 .unwrap();
             assert!(st.success());
         }
-        let root = scan_directory(dir.path(), None, stop()).unwrap();
+        let root = scan_directory(dir.path(), None, stop()).unwrap().root;
         assert!(
             root.mtime_secs > 1_000_000_000,
             "root follows its newest content, not its own inode"
@@ -1208,7 +1222,8 @@ mod coverage_tests {
                 ..Default::default()
             },
         )
-        .unwrap();
+        .unwrap()
+        .root;
         assert_eq!(root.children.len(), 1);
     }
 
@@ -1289,7 +1304,7 @@ mod coverage_tests {
         use std::os::unix::fs::PermissionsExt;
         perms.set_mode(0o000);
         std::fs::set_permissions(&sub, perms).unwrap();
-        let root = scan_directory(dir.path(), None, stop()).unwrap();
+        let root = scan_directory(dir.path(), None, stop()).unwrap().root;
         let locked = root.children.iter().find(|e| e.name == "locked").unwrap();
         assert!(locked.has_err);
         assert!(!locked.is_complete, "an unreadable subtree is truncated");
@@ -1343,8 +1358,7 @@ mod coverage_tests {
             .unwrap();
         assert!(vanished_entry.has_err);
         assert!(!vanished_entry.is_complete);
-        let mut root_entry =
-            make_dir_node("root".to_string(), dir.path().to_path_buf(), &root_meta);
+        let mut root_entry = make_dir_node(EntryName::from("root"), dir.path(), &root_meta);
         apply_aggregates(&mut root_entry, scanned.files);
         assert!(!root_entry.is_complete);
     }
@@ -1356,7 +1370,7 @@ mod coverage_tests {
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(nested.join("payload.bin"), vec![7u8; 16384]).unwrap();
 
-        let full = scan_directory(dir.path(), None, stop()).unwrap();
+        let full = scan_directory(dir.path(), None, stop()).unwrap().root;
         assert!(full.is_complete);
         let outer = full.children.iter().find(|e| e.name == "outer").unwrap();
         assert!(outer.is_complete);
@@ -1370,7 +1384,8 @@ mod coverage_tests {
                 ..Default::default()
             },
         )
-        .unwrap();
+        .unwrap()
+        .root;
         assert!(!one.is_complete);
         let outer = one.children.iter().find(|e| e.name == "outer").unwrap();
         assert!(!outer.is_complete);
@@ -1389,7 +1404,8 @@ mod coverage_tests {
                 ..Default::default()
             },
         )
-        .unwrap();
+        .unwrap()
+        .root;
         assert!(!zero.is_complete);
         assert!(zero.children.is_empty());
     }
@@ -1488,8 +1504,8 @@ mod race_tests {
             let root = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)));
             killer.join().unwrap();
             // Either the scan finished first or it recorded the failure.
-            if let Ok(root) = root {
-                let _ = root.has_err;
+            if let Ok(scanned) = root {
+                let _ = scanned.root.has_err;
             }
         }
     }
@@ -1507,7 +1523,8 @@ mod race_tests {
                     let _ = std::fs::remove_file(victim.join(format!("f{i}")));
                 }
             });
-            let root = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+            let scanned =
+                scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
             churn.join().unwrap();
             // Whatever survived the race is counted exactly once.
             let mut seen = std::collections::HashSet::new();
@@ -1520,7 +1537,7 @@ mod race_tests {
                     check(child, seen);
                 }
             }
-            check(&root, &mut seen);
+            check(&scanned.root, &mut seen);
         }
     }
 
@@ -1536,14 +1553,18 @@ mod race_tests {
         std::fs::hard_link(&f_b, sub_a.join("shared.bin")).unwrap();
         std::fs::hard_link(&f_b, dir.path().join("root_shared.bin")).unwrap();
 
-        let first = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
-        let second = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+        let first = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)))
+            .unwrap()
+            .root;
+        let second = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)))
+            .unwrap()
+            .root;
         assert_eq!(first.size, 8192);
         assert_eq!(first.disk_usage, second.disk_usage);
 
         // Pre-stopped scan returns incomplete root immediately, and mid-scan cancel drains cleanly.
         let preset_stop = Arc::new(AtomicBool::new(true));
-        let stopped_root = scan_directory(dir.path(), None, preset_stop).unwrap();
+        let stopped_root = scan_directory(dir.path(), None, preset_stop).unwrap().root;
         assert!(!stopped_root.is_complete);
 
         // Mid-scan cancel triggers both inside a long single-dir loop and across queued subdirs.
@@ -1560,7 +1581,9 @@ mod race_tests {
             let _ = rx.recv();
             stop_trigger.store(true, Ordering::Relaxed);
         });
-        let cancelled = scan_directory(mid_dir.path(), Some(tx), mid_stop).unwrap();
+        let cancelled = scan_directory(mid_dir.path(), Some(tx), mid_stop)
+            .unwrap()
+            .root;
         canceler.join().unwrap();
         assert!(!cancelled.is_complete);
 
@@ -1574,7 +1597,8 @@ mod race_tests {
                 ..Default::default()
             },
         )
-        .unwrap();
+        .unwrap()
+        .root;
         assert!(excluded
             .children
             .iter()
@@ -1602,7 +1626,6 @@ mod race_tests {
         // Missing RawDir slot marks incomplete rather than panicking.
         let mut entry = FileEntry::new_dir(
             "missing".to_string(),
-            PathBuf::from("/missing"),
             0,
             0,
             crate::fs::entry::GhostKind::None,
@@ -1710,8 +1733,7 @@ mod race_tests {
             .iter()
             .any(|(id, d)| d.name == "a" && id.is_none()));
 
-        let mut root_entry =
-            make_dir_node("root".to_string(), dir.path().to_path_buf(), &root_meta);
+        let mut root_entry = make_dir_node(EntryName::from("root"), dir.path(), &root_meta);
         let mut nodes = vec![Some(raw_alias)];
         finalize_parallel_tree(dir.path(), &root_meta, &mut root_entry, &mut nodes, &ctx);
         assert_eq!(root_entry.size, 4096);
@@ -1731,5 +1753,20 @@ mod race_tests {
         )
         .unwrap();
         assert_eq!((dup_file.size, dup_file.disk_usage), (0, 0));
+
+        // Root paths preserve "/" name and cross_mounts skips mountinfo filtering.
+        let slash = rescan_entry(
+            Path::new("/"),
+            0,
+            &mut HashSet::new(),
+            &ScannerOptions {
+                cross_mounts: true,
+                max_depth: Some(0),
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+        assert_eq!(slash.name, "/");
     }
 }

@@ -89,16 +89,18 @@ fn bind_mount_boundaries_and_ancestor_cycles() {
             },
         )
         .unwrap();
-        assert_eq!(tree.size, if cross_mounts { 21 } else { 7 });
+        assert_eq!(tree.root.size, if cross_mounts { 21 } else { 7 });
         assert!(
-            !tree.is_complete,
+            !tree.root.is_complete,
             "skipped or aliased mounts leave the root partial"
         );
         for mount in [&bind, &other_device] {
+            let mount_name = mount.file_name().unwrap();
             let entry = tree
+                .root
                 .children
                 .iter()
-                .find(|entry| &entry.path == mount)
+                .find(|entry| entry.name.as_os_str() == mount_name)
                 .unwrap();
             assert_eq!(entry.children.len(), usize::from(cross_mounts));
             assert_eq!(
@@ -107,9 +109,10 @@ fn bind_mount_boundaries_and_ancestor_cycles() {
             );
         }
         let cycle = tree
+            .root
             .children
             .iter()
-            .find(|entry| entry.path == ancestor)
+            .find(|entry| entry.name == "ancestor")
             .unwrap();
         assert!(cycle.children.is_empty());
         assert!(!cycle.is_complete, "an inode alias is not descended");
@@ -123,8 +126,9 @@ fn bind_mount_boundaries_and_ancestor_cycles() {
             ScannerOptions::default(),
         )
         .unwrap();
-        let mut app = ghostdu::ui::App::new(tree);
-        app.search_query = target.file_name().unwrap().to_string_lossy().into_owned();
+        let mut app = ghostdu::ui::App::new(tree.root_path, tree.root);
+        let target_name = target.file_name().unwrap().to_string_lossy().into_owned();
+        app.search_query = target_name.clone();
         app.prompt_permanent_delete();
         app.execute_pending_action();
         assert!(app.current_status().unwrap().contains("1 failed"));
@@ -133,7 +137,7 @@ fn bind_mount_boundaries_and_ancestor_cycles() {
             .root_entry
             .children
             .iter()
-            .find(|entry| &entry.path == target)
+            .find(|entry| entry.name.as_str() == target_name)
             .unwrap()
             .children
             .is_empty());
@@ -296,9 +300,10 @@ fn bind_mount_boundaries_and_ancestor_cycles() {
     )
     .unwrap();
     assert!(alias_tree
+        .root
         .children
         .iter()
-        .any(|entry| entry.path == etc_alias));
+        .any(|entry| entry.name == "etc-alias"));
     let result = ghostdu::ops::permanently_delete(&[etc_alias.join("hosts")]);
     // Unmount before asserting so a failed assertion cannot leave the alias
     // mounted and cleanup always runs.
@@ -355,11 +360,24 @@ fn bind_mount_boundaries_and_ancestor_cycles() {
             },
         )
         .unwrap();
-        assert_eq!(again.safe_items, first_alias.safe_items);
-        assert_eq!(again.safe_reclaimable, first_alias.safe_reclaimable);
-        assert_eq!(again.size, first_alias.size);
-        let a_dir = again.children.iter().find(|c| c.name == "a_alias").unwrap();
-        let z_dir = again.children.iter().find(|c| c.name == "z_alias").unwrap();
+        assert_eq!(again.root.safe_items, first_alias.root.safe_items);
+        assert_eq!(
+            again.root.safe_reclaimable,
+            first_alias.root.safe_reclaimable
+        );
+        assert_eq!(again.root.size, first_alias.root.size);
+        let a_dir = again
+            .root
+            .children
+            .iter()
+            .find(|c| c.name == "a_alias")
+            .unwrap();
+        let z_dir = again
+            .root
+            .children
+            .iter()
+            .find(|c| c.name == "z_alias")
+            .unwrap();
         assert_eq!(a_dir.children[0].children.len(), 1);
         assert!(z_dir.children[0].children.is_empty());
         assert!(!z_dir.children[0].is_complete);

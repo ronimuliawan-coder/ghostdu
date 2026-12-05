@@ -1,5 +1,6 @@
 use crate::fs::entry::{
     format_count, format_count_short, format_size, sanitize_control_chars, DeleteSafety, GhostKind,
+    PathCursor,
 };
 use crate::ghost::prune_categories;
 use crate::ui::app::{ActiveView, App, ConfirmAction, GhostFilterMode};
@@ -206,7 +207,8 @@ fn render_header(f: &mut Frame, app: &App, area: Rect, header_len: u16) {
     }
 
     let current_dir = app.current_dir_entry();
-    let current_path_lossy = current_dir.path.to_string_lossy();
+    let current_path_buf = app.current_path();
+    let current_path_lossy = current_path_buf.to_string_lossy();
     let current_path = sanitize_control_chars(&current_path_lossy);
     let count_str = format_count(current_dir.items_count);
 
@@ -912,6 +914,8 @@ fn render_filesystem_view(f: &mut Frame, app: &App, area: Rect) {
 
     // Age-heatmap clock, read once per render for stable glyphs.
     let now_secs = crate::fs::unix_now_secs();
+    let current_dir_path = app.current_path();
+    let mut row_cursor = PathCursor::new(&current_dir_path);
 
     let rows: Vec<Row> = visible
         .iter()
@@ -919,8 +923,9 @@ fn render_filesystem_view(f: &mut Frame, app: &App, area: Rect) {
         .skip(scroll_offset)
         .take(viewport_height)
         .map(|(idx, entry)| {
+            let saved_cursor = row_cursor.push_entry_name(&entry.name);
             let is_cursor = idx == app.cursor_index;
-            let is_selected = app.selected_paths.contains(&entry.path);
+            let is_selected = app.selected_paths.contains(row_cursor.as_path());
 
             let cursor_str = if is_cursor { "▶" } else { " " };
             let sel_str = if is_selected {
@@ -973,10 +978,11 @@ fn render_filesystem_view(f: &mut Frame, app: &App, area: Rect) {
             // Imported snapshots carry no live topology, so no badges there.
             let subvol_suffix = app
                 .btrfs_subvols
-                .get(&entry.path)
+                .get(row_cursor.as_path())
                 .filter(|_| !app.imported)
                 .map(|name| format!(" ⛁{}", sanitize_control_chars(name)))
                 .unwrap_or_default();
+            row_cursor.pop_to(saved_cursor);
 
             // In narrow modes (2 & 3), embed ghost badge & safety directly into name column
             // Names are untrusted (audit M1): control characters render as
@@ -3027,9 +3033,9 @@ mod render_sweep_tests {
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::write(cache.join("thumb.png"), vec![0u8; 1000]).unwrap();
         std::os::unix::fs::symlink("a.txt", dir.path().join("link.txt")).unwrap();
-        let root = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+        let scanned = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
         Fixture {
-            app: App::new(root),
+            app: App::new(scanned.root_path, scanned.root),
             _dir: dir,
         }
     }
@@ -3132,7 +3138,6 @@ mod render_sweep_tests {
                 let safety = classify_safety(&path, *kind);
                 let mut row = FileEntry::new_file(
                     format!("k{i}"),
-                    path,
                     100,
                     4096,
                     false,
@@ -3148,7 +3153,6 @@ mod render_sweep_tests {
             }
             fx.app.root_entry_mut().children.push(FileEntry::new_file(
                 "link".to_string(),
-                PathBuf::from("/synth/link"),
                 10,
                 10,
                 true,
@@ -3160,7 +3164,6 @@ mod render_sweep_tests {
             // A System-safety row exercises the protected-name embedding.
             fx.app.root_entry_mut().children.push(FileEntry::new_file(
                 "hosts".to_string(),
-                PathBuf::from("/etc/hosts"),
                 10,
                 10,
                 false,
@@ -3177,7 +3180,6 @@ mod render_sweep_tests {
             ] {
                 fx.app.root_entry_mut().children.push(FileEntry::new_file(
                     name.to_string(),
-                    PathBuf::from(format!("/synth/{name}")),
                     bytes,
                     bytes,
                     false,
@@ -3192,7 +3194,6 @@ mod render_sweep_tests {
             for i in 0..50 {
                 fx.app.root_entry_mut().children.push(FileEntry::new_file(
                     format!("fill{i:02}"),
-                    PathBuf::from(format!("/synth/fill{i:02}")),
                     10,
                     10,
                     false,
@@ -3452,8 +3453,8 @@ mod render_sweep_tests {
         let evil = "evil\u{1b}]0;pwned\u{7}";
         let dir = tempfile::Builder::new().prefix(evil).tempdir().unwrap();
         std::fs::write(dir.path().join(evil), "x").unwrap();
-        let root = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
-        let mut app = App::new(root);
+        let scanned = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+        let mut app = App::new(scanned.root_path, scanned.root);
         // Filesystem table + header path.
         let out = render(&app, 140, 30);
         assert!(!out.contains('\u{1b}'), "ESC reached the filesystem view");
@@ -3677,8 +3678,8 @@ mod render_sweep_tests {
         std::fs::create_dir_all(dir.path().join("target/debug")).unwrap();
         std::fs::write(dir.path().join("target/debug/app"), "x").unwrap();
         std::fs::write(dir.path().join("plain.txt"), "x").unwrap();
-        let root = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
-        let mut app = App::new(root);
+        let scanned = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+        let mut app = App::new(scanned.root_path, scanned.root);
         // Ghost + Recheck.
         for name in ["node_modules", "pkg"] {
             let index = app
@@ -3797,7 +3798,6 @@ mod render_sweep_tests {
     #[test]
     fn age_heatmap_glyphs() {
         use crate::fs::entry::{DeleteSafety, FileEntry, GhostKind};
-        use std::path::PathBuf;
         let mut fx = fixture();
         // One row per tier plus an unknown: all visible without scrolling.
         // Margins are days wide against the same clock production reads.
@@ -3817,7 +3817,6 @@ mod render_sweep_tests {
         {
             let mut row = FileEntry::new_file(
                 name.to_string(),
-                PathBuf::from(format!("/synth/{name}")),
                 100,
                 100,
                 false,
@@ -3843,7 +3842,9 @@ mod render_sweep_tests {
         let app = &mut fx.app;
         // Fabricate mount topology: a subvolume boundary on the first
         // visible row plus a snapshot store elsewhere.
-        let first = app.visible_children()[0].path.clone();
+        let first = app
+            .current_path()
+            .join(app.visible_children()[0].name.as_os_str());
         app.btrfs_subvols.insert(first, "@home".to_string());
         app.btrfs_subvols
             .insert(PathBuf::from("/@/.snapshots"), "/@/.snapshots".to_string());
@@ -3862,7 +3863,9 @@ mod render_sweep_tests {
         use std::path::PathBuf;
         let mut fx = fixture();
         let app = &mut fx.app;
-        let first = app.visible_children()[0].path.clone();
+        let first = app
+            .current_path()
+            .join(app.visible_children()[0].name.as_os_str());
         app.btrfs_subvols.insert(first, "@home".to_string());
         app.btrfs_subvols
             .insert(PathBuf::from("/@/.snapshots"), "/@/.snapshots".to_string());
@@ -3878,11 +3881,11 @@ mod render_sweep_tests {
 
     #[test]
     fn compact_header_shows_snapshot_warning() {
-        use std::path::PathBuf;
         let mut fx = fixture();
-        fx.app
-            .btrfs_subvols
-            .insert(PathBuf::from("/@/.snapshots"), "/@/.snapshots".to_string());
+        fx.app.btrfs_subvols.insert(
+            std::path::PathBuf::from("/@/.snapshots"),
+            "/@/.snapshots".to_string(),
+        );
         assert!(fx.app.has_snapshot_volumes());
         let out = render(&fx.app, 100, 7);
         assert!(out.contains("snap"), "compact header carries the warning");
@@ -3893,7 +3896,6 @@ mod render_sweep_tests {
         let mut fx = fixture();
         let mut snap = crate::fs::FileEntry::new_dir(
             "daily-root-snapshot".to_string(),
-            fx.app.root_entry.path.join("daily-root-snapshot"),
             1,
             99,
             GhostKind::SystemSnapshot,

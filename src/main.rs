@@ -264,7 +264,7 @@ fn run_interactive(
     target_path: PathBuf,
     cli: &Cli,
     scan_options: &ScannerOptions,
-    preload: Option<fs::FileEntry>,
+    preload: Option<fs::ScannedTree>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut guard = TerminalSetupGuard::new(|raw, alt| {
         if alt {
@@ -319,7 +319,7 @@ fn run_interactive(
 /// browsing instead of discarding the session. Terminal and input I/O
 /// failures remain `Err` and propagate exactly as before.
 enum ScanOutcome {
-    Completed(fs::FileEntry),
+    Completed(fs::ScannedTree),
     Cancelled,
     Failed(String),
 }
@@ -428,16 +428,16 @@ fn fresh_app<B: ratatui::backend::Backend>(
     target: &std::path::Path,
     scan_options: &ScannerOptions,
     scan: &ScanSource,
-    preload: Option<fs::FileEntry>,
+    preload: Option<fs::ScannedTree>,
 ) -> Result<Option<App>, Box<dyn std::error::Error>>
 where
     B::Error: 'static,
 {
     let imported = preload.is_some();
-    let root_entry = match preload {
-        Some(root) => root,
+    let tree = match preload {
+        Some(tree) => tree,
         None => match scan_with_progress(terminal, target, scan_options, scan.poll, scan.read)? {
-            ScanOutcome::Completed(root) => root,
+            ScanOutcome::Completed(tree) => tree,
             // Cancelled during the opening scan: end the session.
             ScanOutcome::Cancelled => return Ok(None),
             // Nothing to show yet, so a failed opening scan is fatal.
@@ -445,7 +445,7 @@ where
         },
     };
 
-    let mut app = App::new(root_entry);
+    let mut app = App::new(tree.root_path, tree.root);
     app.imported = imported;
     app.scan_options = scan_options.clone();
     Ok(Some(app))
@@ -509,7 +509,7 @@ fn run_app<B: ratatui::backend::Backend>(
     main_poll: &dyn Fn(Duration) -> Result<bool, std::io::Error>,
     main_read: &dyn Fn() -> Result<Event, std::io::Error>,
     subshell: &SubshellRunner<B>,
-    mut preload: Option<fs::FileEntry>,
+    mut preload: Option<fs::ScannedTree>,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
     B::Error: 'static,
@@ -529,7 +529,7 @@ where
             // A scan failure must not end the session: the tree on screen is
             // still valid. Only terminal/input errors stay fatal.
             match scan_with_progress(terminal, &target, &options, refresh.poll, refresh.read)? {
-                ScanOutcome::Completed(scanned) => app.apply_refresh(&target, scanned),
+                ScanOutcome::Completed(scanned) => app.apply_refresh(&target, scanned.root),
                 // Cancelled mid-refresh: keep the tree and navigation as-is.
                 ScanOutcome::Cancelled => app.set_status("Refresh cancelled"),
                 ScanOutcome::Failed(error) => app.set_status(format!("Refresh failed: {error}")),
@@ -582,8 +582,8 @@ where
                             if app.imported {
                                 app.set_status("Rescans are disabled for imported snapshots");
                             } else {
-                                saved_current_path = Some(app.current_dir_entry().path.clone());
-                                target_path = app.root_entry.path.clone();
+                                saved_current_path = Some(app.current_path());
+                                target_path = app.root_path.clone();
                                 break MainFlow::Rescan;
                             }
                         }
@@ -694,18 +694,21 @@ fn open_limited_snapshot_reader(
 
 /// Reads a snapshot file into a verified tree root. Every line runs on the
 /// happy path; failures propagate with context.
-fn load_snapshot(path: &std::path::Path) -> Result<fs::FileEntry, Box<dyn std::error::Error>> {
+fn load_snapshot(path: &std::path::Path) -> Result<fs::ScannedTree, Box<dyn std::error::Error>> {
     load_snapshot_with_limit(path, MAX_SNAPSHOT_BYTES)
 }
 
 fn load_snapshot_with_limit(
     path: &std::path::Path,
     max_bytes: u64,
-) -> Result<fs::FileEntry, Box<dyn std::error::Error>> {
+) -> Result<fs::ScannedTree, Box<dyn std::error::Error>> {
     let reader = open_limited_snapshot_reader(path, max_bytes)?;
     let envelope: fs::ExportEnvelope = serde_json::from_reader(reader)?;
     envelope.check_format_version()?;
-    Ok(envelope.root)
+    Ok(fs::ScannedTree {
+        root_path: envelope.root_path,
+        root: envelope.root,
+    })
 }
 
 /// Compares two snapshot files and prints growth deltas by streaming each JSON
@@ -729,9 +732,9 @@ fn run_imported(
     cli: &Cli,
     scan_options: &ScannerOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let root = load_snapshot(import_file)?;
+    let tree = load_snapshot(import_file)?;
     if !(io::stdout().is_terminal() && io::stdin().is_terminal() && !cli.summary) {
-        print_headless_report(&root, false);
+        print_headless_report(&tree.root, &tree.root_path, false);
         return Ok(());
     }
 
@@ -740,8 +743,8 @@ fn run_imported(
     #[cfg(not(tarpaulin_include))]
     {
         install_panic_hook();
-        let target = root.path.clone();
-        run_interactive(target, cli, scan_options, Some(root))
+        let target = tree.root_path.clone();
+        run_interactive(target, cli, scan_options, Some(tree))
     }
     #[cfg(tarpaulin_include)]
     {
@@ -824,11 +827,11 @@ fn export_scan_with_limit(
     use std::os::unix::fs::OpenOptionsExt;
 
     let stop_signal = Arc::new(AtomicBool::new(false));
-    let root_entry =
+    let scanned =
         scan_directory_with_options(&target_path, None, stop_signal, scan_options.clone())?;
-    let items = root_entry.items_count;
-    let apparent = root_entry.size;
-    let envelope = fs::ExportEnvelope::wrap(root_entry);
+    let items = scanned.root.items_count;
+    let apparent = scanned.root.size;
+    let envelope = fs::ExportEnvelope::wrap(scanned.root_path, scanned.root);
     // Stage through a private temp file and rename: a failed export never leaves
     // a truncated destination, and the listing is never world-readable mid-write.
     // Exclusive creation fails closed if the staging name already exists (even as
@@ -954,20 +957,20 @@ fn run_headless_summary(
     );
 
     let stop_signal = Arc::new(AtomicBool::new(false));
-    let root_entry =
+    let scanned =
         scan_directory_with_options(&target_path, None, stop_signal, scan_options.clone())?;
-    print_headless_report(&root_entry, true);
+    print_headless_report(&scanned.root, &scanned.root_path, true);
     Ok(())
 }
 
 /// Prints the headless summary for an already-scanned or imported tree.
 /// Shared by live summaries and `--import` so both render identically.
-fn print_headless_report(root_entry: &fs::FileEntry, live: bool) {
+fn print_headless_report(root_entry: &fs::FileEntry, root_path: &std::path::Path, live: bool) {
     // Imported snapshots describe another host or an earlier time: live
     // queries would present this machine's capacity as part of the
     // historical report, so only live scans read the local filesystem.
     let fs_info = if live {
-        ghostdu::fs::query_fs_info(&root_entry.path)
+        ghostdu::fs::query_fs_info(root_path)
     } else {
         None
     };
@@ -976,7 +979,7 @@ fn print_headless_report(root_entry: &fs::FileEntry, live: bool) {
     println!("{SECTION_RULE}");
     println!(
         "  📂 PATH: {}",
-        sanitize_control_chars(&root_entry.path.to_string_lossy())
+        sanitize_control_chars(&root_path.to_string_lossy())
     );
     if let Some(ref fs) = fs_info {
         let percent = fs.use_percent;
@@ -1433,8 +1436,8 @@ mod cli_tests {
     #[test]
     fn apply_cli_display_covers_every_branch() {
         let dir = tempfile::tempdir().unwrap();
-        let root = ghostdu::fs::scan_directory(dir.path(), None, stop_signal()).unwrap();
-        let mut app = App::new(root);
+        let scanned = ghostdu::fs::scan_directory(dir.path(), None, stop_signal()).unwrap();
+        let mut app = App::new(scanned.root_path, scanned.root);
         apply_cli_display(&mut app, &parse(&["ghostdu"]));
         assert!(!app.safe_only_filter && !app.apparent_size);
 
@@ -2268,9 +2271,10 @@ mod interactive_driver_tests {
     #[test]
     fn idle_ticks_resize_and_status_expiry_control_redraws() {
         let dir = fixture(5);
-        let root = ghostdu::fs::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)))
-            .unwrap();
-        let mut app = App::new(root);
+        let scanned =
+            ghostdu::fs::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)))
+                .unwrap();
+        let mut app = App::new(scanned.root_path, scanned.root);
 
         let now = 1_000_000_000i64;
         let day = 86400i64;

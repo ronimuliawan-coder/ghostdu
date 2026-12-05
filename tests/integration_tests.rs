@@ -48,7 +48,9 @@ fn test_scanner_and_inode_dedup() {
 
     // Run scanner
     let stop_signal = Arc::new(AtomicBool::new(false));
-    let root_entry = ghostdu_scanner::scan_directory(base, None, stop_signal).unwrap();
+    let root_entry = ghostdu_scanner::scan_directory(base, None, stop_signal)
+        .unwrap()
+        .root;
 
     assert_eq!(root_entry.children.len(), 3); // file1.txt, hardlink_to_file1.txt, subdir
 
@@ -125,9 +127,9 @@ fn test_app_state_and_navigation() {
     fs::write(sub_b.join("b.txt"), "antigravity").unwrap();
 
     let stop_signal = Arc::new(AtomicBool::new(false));
-    let root = ghostdu_scanner::scan_directory(base, None, stop_signal).unwrap();
+    let scanned = ghostdu_scanner::scan_directory(base, None, stop_signal).unwrap();
 
-    let mut app = ghostdu::ui::App::new(root);
+    let mut app = ghostdu::ui::App::new(scanned.root_path, scanned.root);
     assert_eq!(app.visible_children().len(), 2);
 
     // Test cursor movement
@@ -247,8 +249,8 @@ fn test_in_place_refresh() {
     fs::write(&f1, "12345").unwrap(); // 5 bytes
 
     let stop_signal = Arc::new(AtomicBool::new(false));
-    let root = ghostdu_scanner::scan_directory(base, None, stop_signal).unwrap();
-    let mut app = ghostdu::ui::App::new(root);
+    let scanned = ghostdu_scanner::scan_directory(base, None, stop_signal).unwrap();
+    let mut app = ghostdu::ui::App::new(scanned.root_path, scanned.root);
 
     assert_eq!(app.visible_children().len(), 1);
     assert_eq!(app.root_entry.size, 5);
@@ -300,8 +302,8 @@ fn test_small_terminal_rendering() {
     fs::write(base.join("test.txt"), "content").unwrap();
 
     let stop_signal = Arc::new(AtomicBool::new(false));
-    let root = ghostdu_scanner::scan_directory(base, None, stop_signal).unwrap();
-    let mut app = ghostdu::ui::App::new(root);
+    let scanned = ghostdu_scanner::scan_directory(base, None, stop_signal).unwrap();
+    let mut app = ghostdu::ui::App::new(scanned.root_path, scanned.root);
 
     // Test a variety of terminal dimensions from wide to tiny, including 112 (the user's terminal size)
     let sizes = [
@@ -343,7 +345,7 @@ fn test_small_terminal_rendering() {
         // Item Info Modal
         app.active_view = ghostdu::ui::ActiveView::ItemInfoModal;
         app.item_info = ghostdu::fs::get_detailed_item_info(
-            &app.root_entry.path,
+            &app.root_path,
             1,
             Some(app.root_entry.disk_usage),
             false,
@@ -397,7 +399,8 @@ fn test_category_taxonomy_scanning() {
     fs::write(&normal_file, "hello world").unwrap();
 
     let stop_signal = Arc::new(AtomicBool::new(false));
-    let root = ghostdu_scanner::scan_directory(base, None, stop_signal).unwrap();
+    let scanned = ghostdu_scanner::scan_directory(base, None, stop_signal).unwrap();
+    let root = &scanned.root;
 
     let find_child = |name: &str| root.children.iter().find(|c| c.name == name).unwrap();
 
@@ -481,7 +484,7 @@ fn test_category_taxonomy_scanning() {
     assert_eq!(root.safe_items_count(), 3); // .Trash-1000, target, system.log
 
     // Verify Safe-Only filter in App
-    let mut app = ghostdu::ui::App::new(root);
+    let mut app = ghostdu::ui::App::new(scanned.root_path, scanned.root);
     assert_eq!(app.visible_children().len(), 7);
 
     app.toggle_safe_filter();
@@ -500,8 +503,8 @@ fn test_system_deletion_guardrail() {
     fs::write(&safe_file, "cleanable").unwrap();
 
     let stop_signal = Arc::new(AtomicBool::new(false));
-    let root = ghostdu_scanner::scan_directory(temp_dir.path(), None, stop_signal).unwrap();
-    let mut app = ghostdu::ui::App::new(root);
+    let scanned = ghostdu_scanner::scan_directory(temp_dir.path(), None, stop_signal).unwrap();
+    let mut app = ghostdu::ui::App::new(scanned.root_path, scanned.root);
 
     // 1. Trying to delete a critical system path (e.g. /etc or /usr) must be actively blocked!
     app.action_targets = vec![PathBuf::from("/etc")];
@@ -709,8 +712,9 @@ fn test_scanner_cross_mount_option() {
         cross_mounts: false,
         ..Default::default()
     };
-    let root =
-        ghostdu_scanner::scan_directory_with_options(base, None, stop_signal, options).unwrap();
+    let root = ghostdu_scanner::scan_directory_with_options(base, None, stop_signal, options)
+        .unwrap()
+        .root;
     assert_eq!(root.children.len(), 1);
 }
 
@@ -736,7 +740,8 @@ fn test_scan_excludes_and_depth_cap() {
             ..Default::default()
         },
     )
-    .unwrap();
+    .unwrap()
+    .root;
     assert!(root.children.iter().all(|e| e.name != "node_modules"));
 
     let stop_signal = Arc::new(AtomicBool::new(false));
@@ -749,7 +754,8 @@ fn test_scan_excludes_and_depth_cap() {
             ..Default::default()
         },
     )
-    .unwrap();
+    .unwrap()
+    .root;
     let deep_entry = shallow.children.iter().find(|e| e.name == "deep").unwrap();
     assert!(deep_entry.children.is_empty());
 
@@ -763,7 +769,8 @@ fn test_scan_excludes_and_depth_cap() {
             ..Default::default()
         },
     )
-    .unwrap();
+    .unwrap()
+    .root;
     assert!(root_only.children.is_empty());
 }
 
@@ -779,16 +786,15 @@ fn test_export_supports_non_utf8_names() {
     fs::write(temp_dir.path().join(name), "x").unwrap();
 
     let stop_signal = Arc::new(AtomicBool::new(false));
-    let root = ghostdu_scanner::scan_directory(temp_dir.path(), None, stop_signal).unwrap();
+    let scanned = ghostdu_scanner::scan_directory(temp_dir.path(), None, stop_signal).unwrap();
     // Serde's PathBuf serializer rejects non-UTF-8; the export path must not.
-    let json = serde_json::to_string_pretty(&root).unwrap();
+    let expected_path = scanned.root_path.join(name).to_string_lossy().into_owned();
+    let envelope = ghostdu::fs::ExportEnvelope::wrap(scanned.root_path, scanned.root);
+    let json = serde_json::to_string_pretty(&envelope).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-    let entry = &parsed["children"][0];
-    assert_eq!(entry["name"], "na\u{FFFD}me".to_string());
-    assert_eq!(
-        entry["path"],
-        root.children[0].path.to_string_lossy().into_owned()
-    );
+    let entry = &parsed["root"]["children"][0];
+    assert_eq!(entry["name"], "na\u{FFFD}me");
+    assert_eq!(entry["path"], expected_path);
 }
 
 #[test]
@@ -796,13 +802,15 @@ fn test_export_envelope_carries_version() {
     let temp_dir = tempfile::tempdir().expect("create temp dir");
     fs::write(temp_dir.path().join("a.txt"), "x").unwrap();
     let stop_signal = Arc::new(AtomicBool::new(false));
-    let root = ghostdu_scanner::scan_directory(temp_dir.path(), None, stop_signal).unwrap();
-    let envelope = ghostdu::fs::ExportEnvelope::wrap(root);
+    let scanned = ghostdu_scanner::scan_directory(temp_dir.path(), None, stop_signal).unwrap();
+    let expected_root_path = scanned.root_path.clone();
+    let envelope = ghostdu::fs::ExportEnvelope::wrap(scanned.root_path, scanned.root);
     assert_eq!(envelope.format_version, ghostdu::fs::EXPORT_FORMAT_VERSION);
     let json = serde_json::to_string(&envelope).unwrap();
     // Round-trips through the future --import path.
     let back: ghostdu::fs::ExportEnvelope = serde_json::from_str(&json).unwrap();
     assert_eq!(back.format_version, ghostdu::fs::EXPORT_FORMAT_VERSION);
+    assert_eq!(back.root_path, expected_root_path);
     assert_eq!(back.root.children.len(), 1);
     assert!(back.root.is_complete, "a full scan round-trips as complete");
     back.check_format_version().unwrap();
@@ -813,8 +821,8 @@ fn test_export_envelope_rejects_unknown_version() {
     let temp_dir = tempfile::tempdir().expect("create temp dir");
     fs::write(temp_dir.path().join("a.txt"), "x").unwrap();
     let stop_signal = Arc::new(AtomicBool::new(false));
-    let root = ghostdu_scanner::scan_directory(temp_dir.path(), None, stop_signal).unwrap();
-    let mut envelope = ghostdu::fs::ExportEnvelope::wrap(root);
+    let scanned = ghostdu_scanner::scan_directory(temp_dir.path(), None, stop_signal).unwrap();
+    let mut envelope = ghostdu::fs::ExportEnvelope::wrap(scanned.root_path, scanned.root);
     envelope.format_version += 1;
     let error = envelope.check_format_version().unwrap_err();
     assert!(error
@@ -834,7 +842,9 @@ fn test_reclaimable_precomputed_aggregates_o1() {
     fs::write(user_dir.join("notes.txt"), "my notes").unwrap();
 
     let stop_signal = Arc::new(AtomicBool::new(false));
-    let root = ghostdu_scanner::scan_directory(base, None, stop_signal).unwrap();
+    let root = ghostdu_scanner::scan_directory(base, None, stop_signal)
+        .unwrap()
+        .root;
 
     // safe_reclaimable_bytes and safe_items_count are precomputed and O(1)
     assert!(root.safe_reclaimable_bytes() > 0);
@@ -981,7 +991,6 @@ fn test_summary_flags_truncated_scan() {
 fn test_item_info_refresh_preserves_previous_view() {
     let mut root = ghostdu_scanner::FileEntry::new_dir(
         "root".to_string(),
-        PathBuf::from("/test"),
         1,
         1,
         ghostdu_scanner::GhostKind::None,
@@ -989,7 +998,6 @@ fn test_item_info_refresh_preserves_previous_view() {
     );
     root.children.push(ghostdu_scanner::FileEntry::new_file(
         "file.txt".to_string(),
-        PathBuf::from("/test/file.txt"),
         100,
         1024,
         false,
@@ -998,7 +1006,7 @@ fn test_item_info_refresh_preserves_previous_view() {
         ghostdu_scanner::GhostKind::None,
         ghostdu_scanner::DeleteSafety::UserData,
     ));
-    let mut app = ghostdu::ui::App::new(root);
+    let mut app = ghostdu::ui::App::new("/test", root);
 
     // Initial view: Filesystem
     assert_eq!(app.active_view, ghostdu::ui::ActiveView::Filesystem);
@@ -1090,7 +1098,8 @@ fn test_duplicate_safe_hardlink_stored_totals() {
     fs::write(&original, vec![b'x'; 4096]).unwrap();
     fs::hard_link(&original, dir.path().join("alias.log")).unwrap();
     let root = ghostdu_scanner::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)))
-        .unwrap();
+        .unwrap()
+        .root;
     let duplicate = root
         .children
         .iter()
@@ -1130,8 +1139,9 @@ fn test_external_hardlinks_do_not_inflate_safe_directory_savings() {
     fs::write(safe.join("linked"), vec![b'x'; 8192]).unwrap();
     fs::hard_link(safe.join("linked"), fixture.path().join("outside")).unwrap();
     fs::write(safe.join("single"), vec![b'x'; 4096]).unwrap();
-    let root =
+    let scanned =
         ghostdu_scanner::scan_directory(&safe, None, Arc::new(AtomicBool::new(false))).unwrap();
+    let root = &scanned.root;
     let linked = root.children.iter().find(|e| e.name == "linked").unwrap();
     let single = root
         .children
@@ -1144,9 +1154,10 @@ fn test_external_hardlinks_do_not_inflate_safe_directory_savings() {
     assert_eq!(root.safe_reclaimable_bytes(), single.disk_usage);
     assert_eq!(root.safe_reclaimable, single.disk_usage);
     // UI recomputation must preserve conservative estimates as subtrees change.
-    let mut app = ghostdu::ui::App::new(root);
-    app.replace_subtree(&safe.join("single"), single.clone());
-    assert_eq!(app.root_entry.safe_reclaimable_bytes(), single.disk_usage);
+    let mut app = ghostdu::ui::App::new(scanned.root_path, scanned.root);
+    let expected_disk = single.disk_usage;
+    app.replace_subtree(&safe.join("single"), single);
+    assert_eq!(app.root_entry.safe_reclaimable_bytes(), expected_disk);
 }
 
 #[test]
@@ -1155,9 +1166,10 @@ fn test_failed_deletion_reconciles_stale_tree() {
     let removed = dir.path().join("removed");
     fs::write(&removed, "already gone").unwrap();
     fs::write(dir.path().join("remaining"), "keep").unwrap();
-    let root = ghostdu_scanner::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)))
-        .unwrap();
-    let mut app = ghostdu::ui::App::new(root);
+    let scanned =
+        ghostdu_scanner::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)))
+            .unwrap();
+    let mut app = ghostdu::ui::App::new(scanned.root_path, scanned.root);
     app.search_query = "removed".into();
     app.toggle_selection();
     app.prompt_permanent_delete();
@@ -1177,13 +1189,15 @@ fn test_cleanup_preserves_navigation_when_preceding_sibling_is_removed() {
         for name in ["a", "b", "c"] {
             fs::create_dir(fixture.path().join(name)).unwrap();
         }
-        let mut root =
+        let mut scanned =
             ghostdu_scanner::scan_directory(fixture.path(), None, Arc::new(AtomicBool::new(false)))
                 .unwrap();
-        root.children
+        scanned
+            .root
+            .children
             .sort_by(|left, right| left.name.cmp(&right.name));
         let current = fixture.path().join("b");
-        let mut app = ghostdu::ui::App::new(root);
+        let mut app = ghostdu::ui::App::new(scanned.root_path, scanned.root);
         app.sort_mode = ghostdu::ui::SortMode::ByName;
         app.toggle_selection(); // a
         if fail_one {
@@ -1197,7 +1211,7 @@ fn test_cleanup_preserves_navigation_when_preceding_sibling_is_removed() {
         }
         assert!(app.navigate_to_path(&current));
         app.execute_pending_action();
-        assert_eq!(app.current_dir_entry().path, current);
+        assert_eq!(app.current_path(), current);
         assert!(!fixture.path().join("a").exists());
         assert!(fixture.path().join("c").exists());
         if fail_one {
@@ -1217,13 +1231,13 @@ fn confirmation_rejects_replacement_files_directories_and_symlinks() {
                 "symlink" => std::os::unix::fs::symlink("missing-target", &source).unwrap(),
                 _ => fs::write(&source, "original").unwrap(),
             }
-            let root = ghostdu_scanner::scan_directory(
+            let scanned = ghostdu_scanner::scan_directory(
                 fixture.path(),
                 None,
                 Arc::new(AtomicBool::new(false)),
             )
             .unwrap();
-            let mut app = ghostdu::ui::App::new(root);
+            let mut app = ghostdu::ui::App::new(scanned.root_path, scanned.root);
             if trash {
                 app.prompt_move_to_trash();
             } else {
@@ -1249,10 +1263,10 @@ fn stale_selections_require_new_confirmation_and_refresh_discards_them() {
         let fixture = tempfile::tempdir().unwrap();
         let source = fixture.path().join("selected");
         fs::write(&source, "original").unwrap();
-        let root =
+        let scanned =
             ghostdu_scanner::scan_directory(fixture.path(), None, Arc::new(AtomicBool::new(false)))
                 .unwrap();
-        let mut app = ghostdu::ui::App::new(root);
+        let mut app = ghostdu::ui::App::new(scanned.root_path, scanned.root);
         app.toggle_selection();
         fs::rename(&source, fixture.path().join("original")).unwrap();
         fs::write(&source, "replacement").unwrap();
@@ -1279,15 +1293,17 @@ fn failed_deletion_rescans_only_affected_subtrees_and_preserves_hardlink_totals(
     fs::write(affected.join("old"), "old payload").unwrap();
     let shared = unrelated.join("shared");
     fs::write(&shared, vec![b'x'; 8192]).unwrap();
-    let root = ghostdu_scanner::scan_directory(&root_path, None, Arc::new(AtomicBool::new(false)))
-        .unwrap();
-    let expected_disk = root
+    let scanned =
+        ghostdu_scanner::scan_directory(&root_path, None, Arc::new(AtomicBool::new(false)))
+            .unwrap();
+    let expected_disk = scanned
+        .root
         .children
         .iter()
-        .find(|child| child.path == unrelated)
+        .find(|child| child.name == "unrelated")
         .unwrap()
         .disk_usage;
-    let mut app = ghostdu::ui::App::new(root);
+    let mut app = ghostdu::ui::App::new(scanned.root_path, scanned.root);
     app.search_query = "affected".into();
     app.prompt_permanent_delete();
     fs::rename(&affected, fixture.path().join("original")).unwrap();
@@ -1300,7 +1316,7 @@ fn failed_deletion_rescans_only_affected_subtrees_and_preserves_hardlink_totals(
         .root_entry
         .children
         .iter()
-        .find(|child| child.path == affected)
+        .find(|child| child.name == "affected")
         .unwrap();
     assert_eq!(updated.children.len(), 1);
     assert_eq!(updated.children[0].name, "shared-link");
@@ -1315,7 +1331,7 @@ fn failed_deletion_rescans_only_affected_subtrees_and_preserves_hardlink_totals(
         .root_entry
         .children
         .iter()
-        .find(|child| child.path == unrelated)
+        .find(|child| child.name == "unrelated")
         .unwrap();
     assert_eq!(retained.children.len(), 1);
     let root_own = fs::symlink_metadata(&root_path).unwrap().blocks() * 512;
@@ -1333,7 +1349,7 @@ fn replacement_between_scan_and_confirmation_or_selection_is_rejected() {
     let fixture = tempfile::tempdir().unwrap();
     let file_path = fixture.path().join("target.txt");
     fs::write(&file_path, "initial").unwrap();
-    let root =
+    let scanned =
         ghostdu_scanner::scan_directory(fixture.path(), None, Arc::new(AtomicBool::new(false)))
             .unwrap();
 
@@ -1342,7 +1358,7 @@ fn replacement_between_scan_and_confirmation_or_selection_is_rejected() {
     fs::write(&file_path, "replaced with different ino").unwrap();
 
     // 1. Attempting to select the replaced item must fail closed
-    let mut app = ghostdu::ui::App::new(root.clone());
+    let mut app = ghostdu::ui::App::new(&scanned.root_path, scanned.root.clone());
     app.toggle_selection();
     assert!(app.selected_paths.is_empty());
     assert!(app
@@ -1351,7 +1367,7 @@ fn replacement_between_scan_and_confirmation_or_selection_is_rejected() {
         .contains("Target changed since scan"));
 
     // 2. Attempting to confirm action on replaced cursor item must fail closed
-    let mut app2 = ghostdu::ui::App::new(root);
+    let mut app2 = ghostdu::ui::App::new(scanned.root_path, scanned.root);
     app2.prompt_permanent_delete();
     assert!(app2.pending_action.is_none());
     assert!(app2
@@ -1364,14 +1380,14 @@ fn replacement_between_scan_and_confirmation_or_selection_is_rejected() {
     fs::create_dir_all(&nested_dir).unwrap();
     let nested_file = nested_dir.join("inner.txt");
     fs::write(&nested_file, "nested initial").unwrap();
-    let root_nested =
+    let scanned_nested =
         ghostdu_scanner::scan_directory(fixture.path(), None, Arc::new(AtomicBool::new(false)))
             .unwrap();
 
     fs::rename(&nested_file, nested_dir.join("inner_original.txt")).unwrap();
     fs::write(&nested_file, "nested replaced").unwrap();
 
-    let mut app3 = ghostdu::ui::App::new(root_nested);
+    let mut app3 = ghostdu::ui::App::new(scanned_nested.root_path, scanned_nested.root);
     assert!(app3.navigate_to_path(&nested_dir));
     app3.toggle_selection();
     assert!(app3.selected_paths.is_empty());
@@ -1390,13 +1406,13 @@ mod desktop_handoff_tests {
     fn test_app() -> (tempfile::TempDir, App) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "x").unwrap();
-        let root = ghostdu::fs::scan_directory(
+        let scanned = ghostdu::fs::scan_directory(
             dir.path(),
             None,
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         )
         .unwrap();
-        let app = App::new(root);
+        let app = App::new(scanned.root_path, scanned.root);
         (dir, app)
     }
 
@@ -1499,13 +1515,13 @@ fn test_temp_and_backup_files_require_recheck_and_hide_under_safe_filter() {
     fs::write(temp_dir.path().join("daemon.log"), "rotated").unwrap();
 
     let stop_signal = Arc::new(AtomicBool::new(false));
-    let root = ghostdu_scanner::scan_directory(temp_dir.path(), None, stop_signal).unwrap();
-    let mut app = ghostdu::ui::App::new(root);
+    let scanned = ghostdu_scanner::scan_directory(temp_dir.path(), None, stop_signal).unwrap();
+    let mut app = ghostdu::ui::App::new(scanned.root_path, scanned.root);
 
     let names_before: Vec<_> = app
         .visible_children()
         .iter()
-        .map(|e| (e.name.clone(), e.delete_safety))
+        .map(|e| (e.name.to_string(), e.delete_safety))
         .collect();
     assert!(names_before.contains(&(
         "draft.bak".to_string(),
