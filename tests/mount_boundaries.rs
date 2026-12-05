@@ -319,6 +319,55 @@ fn bind_mount_boundaries_and_ancestor_cycles() {
     );
     assert!(Path::new("/etc/hosts").exists(), "/etc/hosts must survive");
 
+    // Sibling bind aliases pointing at the same target must deterministically
+    // attach children and safety classification to canonical earliest path.
+    let alias_a = root.join("a_alias").join("target");
+    let alias_z = root.join("z_alias").join("node_modules");
+    fs::create_dir_all(&alias_a).unwrap();
+    fs::create_dir_all(&alias_z).unwrap();
+    for m in [&alias_a, &alias_z] {
+        assert!(Command::new("mount")
+            .arg("--bind")
+            .arg(&external)
+            .arg(m)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let first_alias = scan_directory_with_options(
+        &root,
+        None,
+        Arc::new(AtomicBool::new(false)),
+        ScannerOptions {
+            cross_mounts: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for _ in 0..8 {
+        let again = scan_directory_with_options(
+            &root,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            ScannerOptions {
+                cross_mounts: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(again.safe_items, first_alias.safe_items);
+        assert_eq!(again.safe_reclaimable, first_alias.safe_reclaimable);
+        assert_eq!(again.size, first_alias.size);
+        let a_dir = again.children.iter().find(|c| c.name == "a_alias").unwrap();
+        let z_dir = again.children.iter().find(|c| c.name == "z_alias").unwrap();
+        assert_eq!(a_dir.children[0].children.len(), 1);
+        assert!(z_dir.children[0].children.is_empty());
+        assert!(!z_dir.children[0].is_complete);
+    }
+    for m in [&alias_a, &alias_z] {
+        assert!(Command::new("umount").arg(m).status().unwrap().success());
+    }
+
     // TempDir cleanup must happen after unmounting the synthetic filesystems.
     for mount in [&ancestor, &bind, &other_device] {
         assert!(Command::new("umount")
