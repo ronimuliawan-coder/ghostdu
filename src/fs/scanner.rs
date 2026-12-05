@@ -47,6 +47,12 @@ fn sort_children(children: &mut [FileEntry]) {
     });
 }
 
+fn entry_name_for_path(path: &Path) -> EntryName {
+    path.file_name()
+        .map(EntryName::from)
+        .unwrap_or_else(|| EntryName::from("/"))
+}
+
 fn make_dir_node(name: EntryName, path: &Path, meta: &fs::Metadata) -> FileEntry {
     let ghost = classify_path(path);
     let safety = classify_safety(path, ghost);
@@ -785,12 +791,6 @@ fn mtime_secs(meta: &fs::Metadata) -> i64 {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
-}
-
-fn entry_name_for_path(path: &Path) -> EntryName {
-    path.file_name()
-        .map(EntryName::from)
-        .unwrap_or_else(|| EntryName::from("/"))
 }
 
 /// Refresh one failed target without reading sibling subtrees. Preserve the original
