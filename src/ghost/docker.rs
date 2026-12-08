@@ -22,6 +22,24 @@ pub struct DockerDiskInfo {
     pub items: Vec<DockerItemSummary>,
 }
 
+impl DockerDiskInfo {
+    /// Total disk usage across all Docker categories using saturating math.
+    pub fn total_size(&self) -> u64 {
+        self.images_total_size
+            .saturating_add(self.containers_total_size)
+            .saturating_add(self.volumes_total_size)
+            .saturating_add(self.build_cache_total_size)
+    }
+
+    /// Total reclaimable bytes across all Docker categories using saturating math.
+    pub fn total_reclaimable_size(&self) -> u64 {
+        self.images_reclaimable_size
+            .saturating_add(self.containers_reclaimable_size)
+            .saturating_add(self.volumes_reclaimable_size)
+            .saturating_add(self.build_cache_reclaimable_size)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DockerItemSummary {
     pub category: &'static str,
@@ -222,11 +240,19 @@ fn parse_docker_http_response(response_bytes: &[u8]) -> Result<String, String> {
     let raw_body = &response_bytes[sep + 4..];
 
     let status_line = header_str.lines().next().unwrap_or("");
-    let status_code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse().ok())
-        .unwrap_or(0);
+    let mut status_parts = status_line.split_whitespace();
+    let status_code: u16 = status_parts
+        .next()
+        .filter(|proto| proto.starts_with("HTTP/"))
+        .and_then(|_| status_parts.next())
+        .and_then(|code| code.parse().ok())
+        .filter(|&code| code >= 100)
+        .ok_or_else(|| {
+            format!(
+                "Invalid HTTP status line from docker socket: {}",
+                status_line.trim()
+            )
+        })?;
 
     if !(200..300).contains(&status_code) {
         return Err(format!(
@@ -286,13 +312,13 @@ pub fn parse_docker_df_json(json_body: &str) -> Result<DockerDiskInfo, String> {
     info.images_count = parsed.images.len();
     for img in parsed.images {
         let size = img.size.max(0) as u64;
-        info.images_total_size += size;
+        info.images_total_size = info.images_total_size.saturating_add(size);
         let is_untagged = img.repo_tags.as_ref().is_none_or(|tags| {
             tags.is_empty() || tags.iter().all(|t| t == "<none>:<none>" || t == "<none>")
         });
         let is_dangling = is_untagged && img.containers == 0;
         if is_dangling {
-            info.images_reclaimable_size += size;
+            info.images_reclaimable_size = info.images_reclaimable_size.saturating_add(size);
         }
         let tag = img
             .repo_tags
@@ -319,13 +345,14 @@ pub fn parse_docker_df_json(json_body: &str) -> Result<DockerDiskInfo, String> {
     info.containers_count = parsed.containers.len();
     for c in parsed.containers {
         let rw_size = c.size_rw.unwrap_or(0).max(0) as u64;
-        info.containers_total_size += rw_size;
+        info.containers_total_size = info.containers_total_size.saturating_add(rw_size);
         let is_stopped = matches!(
             c.state.as_deref(),
             Some("exited") | Some("dead") | Some("created")
         ) || c.status.as_deref().is_some_and(|s| s.starts_with("Exited"));
         if is_stopped {
-            info.containers_reclaimable_size += rw_size;
+            info.containers_reclaimable_size =
+                info.containers_reclaimable_size.saturating_add(rw_size);
         }
         let name = c
             .names
@@ -350,9 +377,9 @@ pub fn parse_docker_df_json(json_body: &str) -> Result<DockerDiskInfo, String> {
             Some(ud) => (ud.size.max(0) as u64, ud.ref_count <= 0),
             None => (0, true),
         };
-        info.volumes_total_size += vol_size;
+        info.volumes_total_size = info.volumes_total_size.saturating_add(vol_size);
         if is_reclaimable {
-            info.volumes_reclaimable_size += vol_size;
+            info.volumes_reclaimable_size = info.volumes_reclaimable_size.saturating_add(vol_size);
         }
         info.items.push(DockerItemSummary {
             category: "Volume",
@@ -369,9 +396,10 @@ pub fn parse_docker_df_json(json_body: &str) -> Result<DockerDiskInfo, String> {
 
     for bc in parsed.build_cache {
         let size = bc.size.max(0) as u64;
-        info.build_cache_total_size += size;
+        info.build_cache_total_size = info.build_cache_total_size.saturating_add(size);
         if bc.reclaimable {
-            info.build_cache_reclaimable_size += size;
+            info.build_cache_reclaimable_size =
+                info.build_cache_reclaimable_size.saturating_add(size);
         }
         info.items.push(DockerItemSummary {
             category: "BuildCache",
@@ -544,6 +572,63 @@ mod tests {
         let error = parse_docker_http_response(response).unwrap_err();
         assert!(error.contains("403"));
         assert!(error.contains("access denied"));
+
+        for bad_status in [
+            b"GARBAGE\r\n\r\n".as_slice(),
+            b"FTP/1.1 200 OK\r\n\r\n".as_slice(),
+            b"HTTP/1.1 abc OK\r\n\r\n".as_slice(),
+            b"HTTP/1.1 0 OK\r\n\r\n".as_slice(),
+        ] {
+            let err = parse_docker_http_response(bad_status).unwrap_err();
+            assert!(
+                err.contains("Invalid HTTP status line"),
+                "unexpected error for {bad_status:?}: {err}"
+            );
+            assert!(
+                !err.contains("HTTP 0"),
+                "must not conflate malformed status with HTTP 0: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn df_parsing_and_totals_saturate_without_overflow() {
+        let max = i64::MAX;
+        let body = format!(
+            r#"{{
+                "Images": [
+                    {{"Id": "a", "Size": {max}, "Containers": 0}},
+                    {{"Id": "b", "Size": {max}, "Containers": 0}},
+                    {{"Id": "c", "Size": {max}, "Containers": 0}}
+                ],
+                "Containers": [
+                    {{"Id": "c1", "SizeRw": {max}, "State": "exited"}},
+                    {{"Id": "c2", "SizeRw": {max}, "State": "exited"}},
+                    {{"Id": "c3", "SizeRw": {max}, "State": "exited"}}
+                ],
+                "Volumes": [
+                    {{"Name": "v1", "UsageData": {{"Size": {max}, "RefCount": 0}}}},
+                    {{"Name": "v2", "UsageData": {{"Size": {max}, "RefCount": 0}}}},
+                    {{"Name": "v3", "UsageData": {{"Size": {max}, "RefCount": 0}}}}
+                ],
+                "BuildCache": [
+                    {{"ID": "b1", "Size": {max}, "Reclaimable": true}},
+                    {{"ID": "b2", "Size": {max}, "Reclaimable": true}},
+                    {{"ID": "b3", "Size": {max}, "Reclaimable": true}}
+                ]
+            }}"#
+        );
+        let info = parse_docker_df_json(&body).unwrap();
+        assert_eq!(info.images_total_size, u64::MAX);
+        assert_eq!(info.images_reclaimable_size, u64::MAX);
+        assert_eq!(info.containers_total_size, u64::MAX);
+        assert_eq!(info.containers_reclaimable_size, u64::MAX);
+        assert_eq!(info.volumes_total_size, u64::MAX);
+        assert_eq!(info.volumes_reclaimable_size, u64::MAX);
+        assert_eq!(info.build_cache_total_size, u64::MAX);
+        assert_eq!(info.build_cache_reclaimable_size, u64::MAX);
+        assert_eq!(info.total_size(), u64::MAX);
+        assert_eq!(info.total_reclaimable_size(), u64::MAX);
     }
 
     #[test]

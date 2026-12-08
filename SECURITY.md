@@ -57,6 +57,24 @@ explicitly does **not** make are documented in the README:
 Read those before reporting a behavior that is documented as an accepted
 limitation; it may already be intentional.
 
+## Release verification
+
+Release archives ship with `.sha256` sidecar files for integrity checks, and
+releases built after `v0.1.1` also emit keyless Sigstore SLSA build provenance
+attestations via `actions/attest`:
+
+```sh
+sha256sum -c ghostdu-<version>-<arch>.tar.gz.sha256
+gh attestation verify ghostdu-<version>-<arch>.tar.gz \
+  --repo ronimuliawan-coder/ghostdu \
+  --signer-workflow ronimuliawan-coder/ghostdu/.github/workflows/release.yml \
+  --source-ref refs/tags/v<version>
+```
+
+The `.sha256` file catches corruption against the release page; `gh attestation
+verify` cryptographically binds the tarball digest to this repository, tag ref,
+and release workflow. `v0.1.0` and `v0.1.1` carry `.sha256` checksums only.
+
 ## Out of scope
 
 - Issues requiring an already-compromised account or root on the host.

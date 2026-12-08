@@ -9,7 +9,7 @@ use crossterm::{
 };
 use fs::{
     format_count, format_size, sanitize_control_chars, scan_directory_with_options,
-    truncate_end_by_width, ScanProgress, ScannerOptions,
+    scan_subtree_with_options, truncate_end_by_width, ScanProgress, ScannerOptions,
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::{
@@ -84,11 +84,11 @@ struct Cli {
     sort: Option<SortArg>,
 
     /// Write the scan tree as JSON to FILE and exit
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", conflicts_with = "import")]
     export: Option<PathBuf>,
 
     /// Load a snapshot FILE and browse it read-only instead of scanning
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", conflicts_with = "export")]
     import: Option<PathBuf>,
 
     /// Snapshot subcommand (compare two exports)
@@ -172,6 +172,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         max_depth: cli.depth,
     };
 
+    if cli.command.is_some() && (cli.export.is_some() || cli.import.is_some()) {
+        return Err("Cannot combine diff with --export or --import".into());
+    }
+
     if let Some(Commands::Diff { before, after }) = &cli.command {
         return run_diff(before, after);
     }
@@ -217,6 +221,41 @@ fn install_panic_hook() {
     }));
 }
 
+/// RAII guard restoring terminal raw mode and alternate screen if interactive
+/// setup or execution exits early (audit L2). Disarmed per surface after explicit restore.
+struct TerminalSetupGuard<F: FnMut(bool, bool)> {
+    raw_enabled: bool,
+    alt_entered: bool,
+    restore: F,
+}
+
+impl<F: FnMut(bool, bool)> TerminalSetupGuard<F> {
+    fn new(restore: F) -> Self {
+        Self {
+            raw_enabled: false,
+            alt_entered: false,
+            restore,
+        }
+    }
+
+    fn mark_restored(&mut self, raw_restored: bool, alt_restored: bool) {
+        if raw_restored {
+            self.raw_enabled = false;
+        }
+        if alt_restored {
+            self.alt_entered = false;
+        }
+    }
+}
+
+impl<F: FnMut(bool, bool)> Drop for TerminalSetupGuard<F> {
+    fn drop(&mut self) {
+        if self.raw_enabled || self.alt_entered {
+            (self.restore)(self.raw_enabled, self.alt_entered);
+        }
+    }
+}
+
 /// Fullscreen interactive session. Requires a real terminal, so it is
 /// excluded from ptrace-based line coverage (the pty E2E test under plain
 /// `cargo test` exercises it instead).
@@ -225,12 +264,23 @@ fn run_interactive(
     target_path: PathBuf,
     cli: &Cli,
     scan_options: &ScannerOptions,
-    preload: Option<fs::FileEntry>,
+    preload: Option<fs::ScannedTree>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let mut guard = TerminalSetupGuard::new(|raw, alt| {
+        if alt {
+            let _ = execute!(stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+        }
+        if raw {
+            let _ = disable_raw_mode();
+        }
+    });
+
     // Setup terminal
     enable_raw_mode()?;
+    guard.raw_enabled = true;
     let mut stdout = stdout();
     execute!(stdout, EnterAlternateScreen)?;
+    guard.alt_entered = true;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -247,12 +297,21 @@ fn run_interactive(
         preload,
     );
 
-    // Cleanly restore terminal
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
+    // Cleanly restore every enabled surface; disarm only surfaces that restored
+    // cleanly so Drop remains a fallback if an explicit restore step failed.
+    let restore_raw = disable_raw_mode();
+    let restore_alt = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let restore_cur = terminal.show_cursor();
+    guard.mark_restored(
+        restore_raw.is_ok(),
+        restore_alt.is_ok() && restore_cur.is_ok(),
+    );
 
-    app_result
+    app_result?;
+    restore_raw?;
+    restore_alt?;
+    restore_cur?;
+    Ok(())
 }
 
 /// How a cancellable scan phase ended. A scan failure is a value, not an
@@ -260,7 +319,7 @@ fn run_interactive(
 /// browsing instead of discarding the session. Terminal and input I/O
 /// failures remain `Err` and propagate exactly as before.
 enum ScanOutcome {
-    Completed(fs::FileEntry),
+    Completed(fs::ScannedTree),
     Cancelled,
     Failed(String),
 }
@@ -271,6 +330,7 @@ enum ScanOutcome {
 fn scan_with_progress<B: ratatui::backend::Backend>(
     terminal: &mut Terminal<B>,
     target: &std::path::Path,
+    parent_root: Option<(PathBuf, u64)>,
     options: &ScannerOptions,
     scan_poll: &dyn Fn(Duration) -> Result<bool, std::io::Error>,
     scan_read: &dyn Fn() -> Result<Event, std::io::Error>,
@@ -285,7 +345,15 @@ where
     let scan_path = target.to_path_buf();
     let thread_options = options.clone();
     let scan_handle = thread::spawn(move || {
-        scan_directory_with_options(&scan_path, Some(progress_tx), stop_clone, thread_options)
+        scan_subtree_with_options(
+            &scan_path,
+            parent_root
+                .as_ref()
+                .map(|(root, dev)| (root.as_path(), *dev)),
+            Some(progress_tx),
+            stop_clone,
+            thread_options,
+        )
     });
 
     let mut last_progress = ScanProgress {
@@ -293,6 +361,7 @@ where
         bytes_scanned: 0,
         current_path: target.to_path_buf(),
         is_finished: false,
+        is_retrying: false,
     };
 
     let scan_start = Instant::now();
@@ -369,24 +438,26 @@ fn fresh_app<B: ratatui::backend::Backend>(
     target: &std::path::Path,
     scan_options: &ScannerOptions,
     scan: &ScanSource,
-    preload: Option<fs::FileEntry>,
+    preload: Option<fs::ScannedTree>,
 ) -> Result<Option<App>, Box<dyn std::error::Error>>
 where
     B::Error: 'static,
 {
     let imported = preload.is_some();
-    let root_entry = match preload {
-        Some(root) => root,
-        None => match scan_with_progress(terminal, target, scan_options, scan.poll, scan.read)? {
-            ScanOutcome::Completed(root) => root,
-            // Cancelled during the opening scan: end the session.
-            ScanOutcome::Cancelled => return Ok(None),
-            // Nothing to show yet, so a failed opening scan is fatal.
-            ScanOutcome::Failed(error) => return Err(error.into()),
-        },
+    let tree = match preload {
+        Some(tree) => tree,
+        None => {
+            match scan_with_progress(terminal, target, None, scan_options, scan.poll, scan.read)? {
+                ScanOutcome::Completed(tree) => tree,
+                // Cancelled during the opening scan: end the session.
+                ScanOutcome::Cancelled => return Ok(None),
+                // Nothing to show yet, so a failed opening scan is fatal.
+                ScanOutcome::Failed(error) => return Err(error.into()),
+            }
+        }
     };
 
-    let mut app = App::new(root_entry);
+    let mut app = App::new(tree.root_path, tree.root);
     app.imported = imported;
     app.scan_options = scan_options.clone();
     Ok(Some(app))
@@ -399,6 +470,49 @@ enum MainFlow {
     Quit,
     Rescan,
     Refresh,
+}
+
+/// Tracks idle-redraw triggers across event-loop ticks without redrawing
+/// on steady-state 100 ms poll wakeups.
+#[derive(Default)]
+struct UiPollState {
+    status_was_visible: bool,
+    next_age_transition: Option<i64>,
+}
+
+impl UiPollState {
+    fn poll(&mut self, app: &mut App, now_secs: i64) -> bool {
+        let mut dirty = app.poll_clipboard();
+        if self.status_was_visible && app.current_status().is_none() {
+            app.status_message = None;
+            self.status_was_visible = false;
+            dirty = true;
+        }
+        if self.next_age_transition.is_some_and(|at| now_secs >= at) {
+            self.next_age_transition = None;
+            dirty = true;
+        }
+        dirty
+    }
+
+    fn after_draw(&mut self, app: &App, now_secs: i64) {
+        self.status_was_visible = app.current_status().is_some();
+        self.next_age_transition = app.next_age_transition_secs(now_secs);
+    }
+}
+
+fn refresh_with_progress<B: ratatui::backend::Backend>(
+    term: &mut Terminal<B>,
+    app: &App,
+    src: &ScanSource,
+) -> Result<(PathBuf, ScanOutcome), Box<dyn std::error::Error>>
+where
+    B::Error: 'static,
+{
+    let (target, opts) = app.refresh_plan();
+    let parent = app.refresh_parent_root(&target);
+    let outcome = scan_with_progress(term, &target, parent, &opts, src.poll, src.read)?;
+    Ok((target, outcome))
 }
 
 /// Interactive scan/browse loop. The event source and subshell runner are
@@ -421,7 +535,7 @@ fn run_app<B: ratatui::backend::Backend>(
     main_poll: &dyn Fn(Duration) -> Result<bool, std::io::Error>,
     main_read: &dyn Fn() -> Result<Event, std::io::Error>,
     subshell: &SubshellRunner<B>,
-    mut preload: Option<fs::FileEntry>,
+    mut preload: Option<fs::ScannedTree>,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
     B::Error: 'static,
@@ -437,11 +551,11 @@ where
         // preloaded snapshot tree skips scanning (and implies read-only);
         // otherwise this is a fresh scan, which re-roots the tree.
         let mut app = if let Some(mut app) = carried_app.take() {
-            let (target, options) = app.refresh_plan();
             // A scan failure must not end the session: the tree on screen is
             // still valid. Only terminal/input errors stay fatal.
-            match scan_with_progress(terminal, &target, &options, refresh.poll, refresh.read)? {
-                ScanOutcome::Completed(scanned) => app.apply_refresh(&target, scanned),
+            let (target, outcome) = refresh_with_progress(terminal, &app, refresh)?;
+            match outcome {
+                ScanOutcome::Completed(scanned) => app.apply_refresh(&target, scanned.root),
                 // Cancelled mid-refresh: keep the tree and navigation as-is.
                 ScanOutcome::Cancelled => app.set_status("Refresh cancelled"),
                 ScanOutcome::Failed(error) => app.set_status(format!("Refresh failed: {error}")),
@@ -465,12 +579,23 @@ where
             app.set_status("⚡ Rescanned entire tree from root");
         }
 
-        // Step 2: Main interactive loop
+        // Step 2: Main interactive loop — redraw only on initial entry, input,
+        // resize, clipboard completion, status expiry, or age-tier boundary (audit M10).
+        let mut needs_redraw = true;
+        let mut ui_state = UiPollState::default();
         let flow = loop {
-            terminal.draw(|f| render_ui(f, &app))?;
+            let now_secs = ghostdu::fs::unix_now_secs();
+            needs_redraw |= ui_state.poll(&mut app, now_secs);
+            if needs_redraw {
+                terminal.draw(|f| render_ui(f, &app))?;
+                ui_state.after_draw(&app, now_secs);
+                needs_redraw = false;
+            }
 
             if main_poll(Duration::from_millis(100))? {
-                if let Event::Key(key) = main_read()? {
+                let event = main_read()?;
+                if let Event::Key(key) = event {
+                    needs_redraw = true;
                     match handle_key_event(&mut app, key) {
                         EventResult::Exit => break MainFlow::Quit,
                         // Empty by design: most keys only mutate app state
@@ -483,8 +608,8 @@ where
                             if app.imported {
                                 app.set_status("Rescans are disabled for imported snapshots");
                             } else {
-                                saved_current_path = Some(app.current_dir_entry().path.clone());
-                                target_path = app.root_entry.path.clone();
+                                saved_current_path = Some(app.current_path());
+                                target_path = app.root_path.clone();
                                 break MainFlow::Rescan;
                             }
                         }
@@ -520,6 +645,8 @@ where
                             }
                         }
                     }
+                } else if matches!(event, Event::Resize(_, _)) {
+                    needs_redraw = true;
                 }
             }
         };
@@ -529,23 +656,96 @@ where
     }
 }
 
-/// Reads a snapshot file into a verified tree root. Every line runs on the
-/// happy path; failures propagate with context.
-fn load_snapshot(path: &std::path::Path) -> Result<fs::FileEntry, Box<dyn std::error::Error>> {
-    let text = std::fs::read_to_string(path)?;
-    let envelope: fs::ExportEnvelope = serde_json::from_str(&text)?;
-    envelope.check_format_version()?;
-    Ok(envelope.root)
+/// Hard cap on imported snapshot files (128 MiB) so giant or special files
+/// cannot allocate unbounded memory before JSON validation runs.
+const MAX_SNAPSHOT_BYTES: u64 = 128 * 1024 * 1024;
+
+fn snapshot_limit_error(max_bytes: u64) -> std::io::Error {
+    std::io::Error::other(format!("Snapshot exceeds {max_bytes} byte limit"))
 }
 
-/// Compares two snapshot files and prints growth deltas.
+/// Streaming reader wrapper that aborts as soon as bytes read exceed `max_bytes`.
+struct LimitedReader<R> {
+    inner: R,
+    read_bytes: u64,
+    max_bytes: u64,
+}
+
+impl<R: std::io::Read> std::io::Read for LimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read_bytes = self.read_bytes.saturating_add(n as u64);
+        if self.read_bytes > self.max_bytes {
+            return Err(snapshot_limit_error(self.max_bytes));
+        }
+        Ok(n)
+    }
+}
+
+/// Streaming writer wrapper matching `LimitedReader` so exports never succeed
+/// with snapshots too large to re-import or diff.
+struct LimitedWriter<W> {
+    inner: W,
+    written: u64,
+    max_bytes: u64,
+}
+
+impl<W: std::io::Write> std::io::Write for LimitedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.saturating_add(buf.len() as u64);
+        if next > self.max_bytes {
+            return Err(snapshot_limit_error(self.max_bytes));
+        }
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn open_limited_snapshot_reader(
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> std::io::Result<std::io::BufReader<LimitedReader<std::fs::File>>> {
+    let file = std::fs::File::open(path)?;
+    Ok(std::io::BufReader::new(LimitedReader {
+        inner: file,
+        read_bytes: 0,
+        max_bytes,
+    }))
+}
+
+/// Reads a snapshot file into a verified tree root. Every line runs on the
+/// happy path; failures propagate with context.
+fn load_snapshot(path: &std::path::Path) -> Result<fs::ScannedTree, Box<dyn std::error::Error>> {
+    load_snapshot_with_limit(path, MAX_SNAPSHOT_BYTES)
+}
+
+fn load_snapshot_with_limit(
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> Result<fs::ScannedTree, Box<dyn std::error::Error>> {
+    let reader = open_limited_snapshot_reader(path, max_bytes)?;
+    let envelope: fs::ExportEnvelope = serde_json::from_reader(reader)?;
+    envelope.check_format_version()?;
+    Ok(fs::ScannedTree {
+        root_path: envelope.root_path,
+        root: envelope.root,
+    })
+}
+
+/// Compares two snapshot files and prints growth deltas by streaming each JSON
+/// file instead of instantiating two full `FileEntry` trees in memory.
 fn run_diff(
     before_path: &std::path::Path,
     after_path: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let before = load_snapshot(before_path)?;
-    let after = load_snapshot(after_path)?;
-    let report = ghostdu::diff::diff_trees(&before, &after);
+    let before_reader = open_limited_snapshot_reader(before_path, MAX_SNAPSHOT_BYTES)?;
+    let after_reader = open_limited_snapshot_reader(after_path, MAX_SNAPSHOT_BYTES)?;
+    let report = ghostdu::diff::diff_snapshot_readers(before_reader, after_reader)?;
     println!("{report}");
     Ok(())
 }
@@ -558,9 +758,9 @@ fn run_imported(
     cli: &Cli,
     scan_options: &ScannerOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let root = load_snapshot(import_file)?;
+    let tree = load_snapshot(import_file)?;
     if !(io::stdout().is_terminal() && io::stdin().is_terminal() && !cli.summary) {
-        print_headless_report(&root, false);
+        print_headless_report(&tree.root, &tree.root_path, false);
         return Ok(());
     }
 
@@ -569,8 +769,8 @@ fn run_imported(
     #[cfg(not(tarpaulin_include))]
     {
         install_panic_hook();
-        let target = root.path.clone();
-        run_interactive(target, cli, scan_options, Some(root))
+        let target = tree.root_path.clone();
+        run_interactive(target, cli, scan_options, Some(tree))
     }
     #[cfg(tarpaulin_include)]
     {
@@ -627,36 +827,68 @@ fn apply_cli_display(app: &mut App, cli: &Cli) {
     }
 }
 
+static STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_staging_path(export_file: &std::path::Path, stamp: u128, seq: u64) -> PathBuf {
+    let dir = export_file
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    // Fixed-length hidden filename keeps staging independent of long output
+    // basenames while staying on the same directory/filesystem for atomic rename.
+    dir.join(format!(
+        ".ghostdu-export.tmp-{}-{stamp}-{seq}",
+        std::process::id()
+    ))
+}
+
 fn export_scan(
     target_path: PathBuf,
     scan_options: &ScannerOptions,
-    export_file: &PathBuf,
+    export_file: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    export_scan_with_limit(target_path, scan_options, export_file, MAX_SNAPSHOT_BYTES)
+}
+
+fn export_scan_with_limit(
+    target_path: PathBuf,
+    scan_options: &ScannerOptions,
+    export_file: &std::path::Path,
+    max_bytes: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{BufWriter, Write};
     use std::os::unix::fs::OpenOptionsExt;
 
     let stop_signal = Arc::new(AtomicBool::new(false));
-    let root_entry =
+    let scanned =
         scan_directory_with_options(&target_path, None, stop_signal, scan_options.clone())?;
-    let items = root_entry.items_count;
-    let apparent = root_entry.size;
-    let envelope = fs::ExportEnvelope::wrap(root_entry);
+    let items = scanned.root.items_count;
+    let apparent = scanned.root.size;
+    let envelope = fs::ExportEnvelope::wrap(scanned.root_path, scanned.root);
     // Stage through a private temp file and rename: a failed export never leaves
     // a truncated destination, and the listing is never world-readable mid-write.
     // Exclusive creation fails closed if the staging name already exists (even as
     // a planted symlink) instead of following it and truncating its target.
-    let mut temp = export_file.clone().into_os_string();
-    temp.push(format!(".tmp-{}", std::process::id()));
-    let temp_path = PathBuf::from(temp);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = STAGING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp_path = next_staging_path(export_file, stamp, seq);
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&temp_path)?;
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-        let mut writer = BufWriter::new(file);
-        // Stream serialization instead of buffering the whole JSON string.
-        serde_json::to_writer_pretty(&mut writer, &envelope)?;
+        let mut writer = LimitedWriter {
+            inner: BufWriter::new(file),
+            written: 0,
+            max_bytes,
+        };
+        // Stream compact JSON so large trees fit well within MAX_SNAPSHOT_BYTES
+        // and never buffer an entire snapshot string in memory.
+        serde_json::to_writer(&mut writer, &envelope)?;
         writer.flush()?;
         drop(writer);
         std::fs::rename(&temp_path, export_file)?;
@@ -686,14 +918,8 @@ fn format_docker_section(docker_info: &ghostdu::ghost::DockerDiskInfo) -> String
     out.push_str(SECTION_RULE);
     out.push('\n');
     if docker_info.is_available {
-        let total_docker = docker_info.images_total_size
-            + docker_info.containers_total_size
-            + docker_info.volumes_total_size
-            + docker_info.build_cache_total_size;
-        let total_reclaimable = docker_info.images_reclaimable_size
-            + docker_info.containers_reclaimable_size
-            + docker_info.volumes_reclaimable_size
-            + docker_info.build_cache_reclaimable_size;
+        let total_docker = docker_info.total_size();
+        let total_reclaimable = docker_info.total_reclaimable_size();
         out.push_str(&format!(
             "  Total Docker Space:       {}\n",
             format_size(total_docker)
@@ -735,7 +961,7 @@ fn format_ghost_section(deleted_open: &[ghostdu::ghost::DeletedOpenFile]) -> Str
     if deleted_open.is_empty() {
         out.push_str("  No open unlinked files currently holding significant disk space.\n");
     } else {
-        let total_held: u64 = deleted_open.iter().map(|f| f.size).sum();
+        let total_held = ghostdu::ghost::total_held_bytes(deleted_open);
         out.push_str(&format!(
             "  Total Ghost Space Held: {} ({} files)\n",
             format_size(total_held),
@@ -764,20 +990,20 @@ fn run_headless_summary(
     );
 
     let stop_signal = Arc::new(AtomicBool::new(false));
-    let root_entry =
+    let scanned =
         scan_directory_with_options(&target_path, None, stop_signal, scan_options.clone())?;
-    print_headless_report(&root_entry, true);
+    print_headless_report(&scanned.root, &scanned.root_path, true);
     Ok(())
 }
 
 /// Prints the headless summary for an already-scanned or imported tree.
 /// Shared by live summaries and `--import` so both render identically.
-fn print_headless_report(root_entry: &fs::FileEntry, live: bool) {
+fn print_headless_report(root_entry: &fs::FileEntry, root_path: &std::path::Path, live: bool) {
     // Imported snapshots describe another host or an earlier time: live
     // queries would present this machine's capacity as part of the
     // historical report, so only live scans read the local filesystem.
     let fs_info = if live {
-        ghostdu::fs::query_fs_info(&root_entry.path)
+        ghostdu::fs::query_fs_info(root_path)
     } else {
         None
     };
@@ -786,7 +1012,7 @@ fn print_headless_report(root_entry: &fs::FileEntry, live: bool) {
     println!("{SECTION_RULE}");
     println!(
         "  📂 PATH: {}",
-        sanitize_control_chars(&root_entry.path.to_string_lossy())
+        sanitize_control_chars(&root_path.to_string_lossy())
     );
     if let Some(ref fs) = fs_info {
         let percent = fs.use_percent;
@@ -809,6 +1035,9 @@ fn print_headless_report(root_entry: &fs::FileEntry, live: bool) {
     let items = format_count(root_entry.items_count);
     println!("  📊 TOTAL DISK USAGE: {disk} (Apparent: {apparent})");
     println!("  📦 TOTAL ITEMS: {items}");
+    if !root_entry.is_complete {
+        println!("  ⚠ PARTIAL SCAN: totals cover scanned entries only");
+    }
     println!("{SECTION_RULE}");
     println!(
         "{:<4} {:<40} {:<12} {:<18} {:<12}",
@@ -936,8 +1165,19 @@ mod cli_tests {
         assert!(cli.print_manpage);
 
         assert!(Cli::try_parse_from(["ghostdu", "--ghost-only", "--hide-ghost"]).is_err());
+        assert!(
+            Cli::try_parse_from(["ghostdu", "--export", "a.json", "--import", "b.json"]).is_err()
+        );
         assert!(Cli::try_parse_from(["ghostdu", "--sort", "bogus"]).is_err());
         assert!(Cli::try_parse_from(["ghostdu", "--print-completions", "bogus"]).is_err());
+        assert!(run(parse(&[
+            "ghostdu", "--export", "a.json", "diff", "b.json", "c.json"
+        ]))
+        .is_err());
+        assert!(run(parse(&[
+            "ghostdu", "--import", "a.json", "diff", "b.json", "c.json"
+        ]))
+        .is_err());
     }
 
     #[test]
@@ -992,6 +1232,12 @@ mod cli_tests {
         std::fs::write(&before, "not json at all").unwrap();
         let cli = parse(&["ghostdu", "diff", &before_str, &after_str]);
         assert!(run(cli).is_err());
+        let v1_json = r#"{"format_version":1,"tool_version":"0.1.0","root":{"path":"/r","disk_usage":0,"children":[]}}"#;
+        std::fs::write(&before, v1_json).unwrap();
+        let err = run(parse(&["ghostdu", "diff", &before_str, &after_str])).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("Unsupported export format version 1"));
     }
 
     #[test]
@@ -1002,12 +1248,42 @@ mod cli_tests {
         let snapshot = dir.path().join("snap.json");
         let snapshot_str = snapshot.to_string_lossy().into_owned();
         run(parse(&["ghostdu", "--export", &snapshot_str, &path])).unwrap();
-        // Headless in tests (piped stdout): prints the loaded tree.
-        let cli = parse(&["ghostdu", "--import", &snapshot_str]);
+        // Explicit --summary keeps the test deterministic even under an interactive PTY.
+        let cli = parse(&["ghostdu", "--summary", "--import", &snapshot_str]);
         assert!(run(cli).is_ok());
+        // Oversized snapshots fail closed before full JSON allocation.
+        assert!(load_snapshot_with_limit(&snapshot, 16).is_err());
         // Unknown versions and missing files fail closed.
         let cli = parse(&["ghostdu", "--import", "/definitely/not/here.json"]);
         assert!(run(cli).is_err());
+    }
+
+    #[test]
+    fn staging_paths_vary_across_sequential_exports() {
+        let path = PathBuf::from("/tmp/out.json");
+        let first = next_staging_path(&path, 123, 0);
+        let second = next_staging_path(&path, 123, 1);
+        assert_ne!(first, second);
+        assert!(first.to_string_lossy().contains(".tmp-"));
+
+        // Relative filename with empty parent resolves into "." and long
+        // valid basenames do not inherit destination name length.
+        let bare = next_staging_path(std::path::Path::new("out.json"), 123, 0);
+        assert_eq!(bare.parent(), Some(std::path::Path::new(".")));
+        let long_name = format!("{}.json", "x".repeat(240));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.txt"), "x").unwrap();
+        let long_out = dir.path().join(&long_name);
+        let staged = next_staging_path(&long_out, 123, 0);
+        assert!(staged.file_name().unwrap().len() < long_name.len());
+        export_scan_with_limit(
+            dir.path().to_path_buf(),
+            &ScannerOptions::default(),
+            &long_out,
+            MAX_SNAPSHOT_BYTES,
+        )
+        .unwrap();
+        assert!(long_out.exists());
     }
 
     #[test]
@@ -1031,6 +1307,35 @@ mod cli_tests {
     }
 
     #[test]
+    fn export_exceeding_limit_preserves_destination_and_cleans_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.txt"), "x").unwrap();
+        let existing = dir.path().join("keep.json");
+        std::fs::write(&existing, "prior-snapshot").unwrap();
+        let err = export_scan_with_limit(
+            dir.path().to_path_buf(),
+            &ScannerOptions::default(),
+            &existing,
+            16,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("byte limit"));
+        assert_eq!(
+            std::fs::read_to_string(&existing).unwrap(),
+            "prior-snapshot"
+        );
+        let leftover: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "staging file must be removed on size error"
+        );
+    }
+
+    #[test]
     fn headless_summary_lists_many_children() {
         // More than 20 children exercises the truncation line.
         let dir = tempfile::tempdir().unwrap();
@@ -1040,6 +1345,17 @@ mod cli_tests {
         let path = dir.path().to_string_lossy().into_owned();
         let cli = parse(&["ghostdu", "--summary", &path]);
         run(cli).expect("headless summary with many children");
+    }
+
+    #[test]
+    fn headless_summary_marks_partial_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/f.txt"), "x").unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        // A zero depth budget lists the root alone, so its total is partial.
+        run(parse(&["ghostdu", "--summary", "--depth", "0", &path]))
+            .expect("partial headless summary");
     }
 
     #[test]
@@ -1079,6 +1395,86 @@ mod cli_tests {
         assert!(!section.contains('\u{7}'));
         assert!(section.contains("\u{241b}]0;pwned"));
         assert!(section.contains("/tmp/gone\u{2407}"));
+
+        // Saturating sums prevent debug panics or wraparound on oversized counts.
+        let huge_docker = DockerDiskInfo {
+            is_available: true,
+            images_total_size: u64::MAX,
+            containers_total_size: 1,
+            images_reclaimable_size: u64::MAX,
+            build_cache_reclaimable_size: 1,
+            ..Default::default()
+        };
+        assert!(format_docker_section(&huge_docker).contains("Total Docker Space"));
+        let huge_rows = vec![
+            DeletedOpenFile {
+                pid: 1,
+                process_name: "p1".to_string(),
+                original_path: "/a".to_string(),
+                size: u64::MAX,
+                fd: "3".to_string(),
+                start_time: None,
+            },
+            DeletedOpenFile {
+                pid: 2,
+                process_name: "p2".to_string(),
+                original_path: "/b".to_string(),
+                size: 1,
+                fd: "4".to_string(),
+                start_time: None,
+            },
+        ];
+        assert!(format_ghost_section(&huge_rows).contains("Total Ghost Space Held"));
+    }
+
+    #[test]
+    fn terminal_setup_guard_restores_partial_setup_only_when_armed() {
+        let mut calls = Vec::new();
+        {
+            let _unused = TerminalSetupGuard::new(|raw, alt| calls.push((raw, alt)));
+        }
+        assert!(calls.is_empty());
+
+        {
+            let mut raw_only = TerminalSetupGuard::new(|raw, alt| calls.push((raw, alt)));
+            raw_only.raw_enabled = true;
+        }
+        assert_eq!(calls, vec![(true, false)]);
+
+        calls.clear();
+        {
+            let mut both = TerminalSetupGuard::new(|raw, alt| calls.push((raw, alt)));
+            both.raw_enabled = true;
+            both.alt_entered = true;
+        }
+        assert_eq!(calls, vec![(true, true)]);
+
+        calls.clear();
+        {
+            let mut partial = TerminalSetupGuard::new(|raw, alt| calls.push((raw, alt)));
+            partial.raw_enabled = true;
+            partial.alt_entered = true;
+            partial.mark_restored(true, false);
+        }
+        assert_eq!(calls, vec![(false, true)]);
+
+        calls.clear();
+        {
+            let mut partial_raw = TerminalSetupGuard::new(|raw, alt| calls.push((raw, alt)));
+            partial_raw.raw_enabled = true;
+            partial_raw.alt_entered = true;
+            partial_raw.mark_restored(false, true);
+        }
+        assert_eq!(calls, vec![(true, false)]);
+
+        calls.clear();
+        {
+            let mut disarmed = TerminalSetupGuard::new(|raw, alt| calls.push((raw, alt)));
+            disarmed.raw_enabled = true;
+            disarmed.alt_entered = true;
+            disarmed.mark_restored(true, true);
+        }
+        assert!(calls.is_empty());
     }
 
     #[test]
@@ -1092,8 +1488,8 @@ mod cli_tests {
     #[test]
     fn apply_cli_display_covers_every_branch() {
         let dir = tempfile::tempdir().unwrap();
-        let root = ghostdu::fs::scan_directory(dir.path(), None, stop_signal()).unwrap();
-        let mut app = App::new(root);
+        let scanned = ghostdu::fs::scan_directory(dir.path(), None, stop_signal()).unwrap();
+        let mut app = App::new(scanned.root_path, scanned.root);
         apply_cli_display(&mut app, &parse(&["ghostdu"]));
         assert!(!app.safe_only_filter && !app.apparent_size);
 
@@ -1922,5 +2318,44 @@ mod interactive_driver_tests {
         // A rescan would hit the panicking scan fakes above, so Ok proves
         // every mutating arm refused instead of rescanning.
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn idle_ticks_resize_and_status_expiry_control_redraws() {
+        let dir = fixture(5);
+        let scanned =
+            ghostdu::fs::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)))
+                .unwrap();
+        let mut app = App::new(scanned.root_path, scanned.root);
+
+        let now = 1_000_000_000i64;
+        let day = 86400i64;
+        app.root_entry_mut().children[0].mtime_secs = now - (180 * day - 5);
+        let mut ui_state = UiPollState::default();
+        ui_state.after_draw(&app, now);
+        assert_eq!(ui_state.next_age_transition, Some(now + 5));
+
+        assert!(!ui_state.poll(&mut app, now));
+        assert_eq!(ui_state.next_age_transition, Some(now + 5));
+        assert!(ui_state.poll(&mut app, now + 5));
+        assert_eq!(ui_state.next_age_transition, None);
+
+        // Active status expiry clears status_message and triggers a redraw.
+        app.status_message = Some((
+            "expired".to_string(),
+            Instant::now() - Duration::from_secs(10),
+        ));
+        ui_state.status_was_visible = true;
+        assert!(ui_state.poll(&mut app, now + 5));
+        assert!(!ui_state.status_was_visible && app.status_message.is_none());
+
+        // Idle polls, resize, and non-key events run cleanly without panicking.
+        let driver = Driver::new(
+            vec![],
+            vec![],
+            vec![false, false, true, true, true],
+            vec![Event::Resize(90, 30), Event::FocusGained, Driver::quit()],
+        );
+        run(dir.path().to_path_buf(), &driver, &subshell_ok).unwrap();
     }
 }

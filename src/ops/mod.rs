@@ -22,7 +22,7 @@ impl TargetIdentity {
             path,
             rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
             rustix::fs::Mode::empty(),
-            rustix::fs::ResolveFlags::empty(),
+            rustix::fs::ResolveFlags::NO_SYMLINKS,
         )?;
         Ok(Self(Arc::new(File::from(file))))
     }
@@ -99,5 +99,21 @@ mod coverage_tests {
         let mut full = TargetIdentities::new();
         full.insert(path.clone(), identity);
         assert!(verify_confirmed(&full, &path, &file).is_ok());
+
+        // Final symlink itself is captured with NOFOLLOW, while an intermediate
+        // symlinked parent is refused by ResolveFlags::NO_SYMLINKS.
+        let real_dir = dir.path().join("real");
+        std::fs::create_dir(&real_dir).unwrap();
+        let nested = real_dir.join("child.txt");
+        std::fs::write(&nested, "y").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real_dir, &link).unwrap();
+        let link_id = TargetIdentity::capture(&link).expect("final symlink captures");
+        let link_meta = std::fs::symlink_metadata(&link).unwrap();
+        assert!(link_id.matches_ids(link_meta.dev(), link_meta.ino(), false, true));
+        assert!(
+            TargetIdentity::capture(&link.join("child.txt")).is_err(),
+            "intermediate symlink ancestor must be rejected"
+        );
     }
 }

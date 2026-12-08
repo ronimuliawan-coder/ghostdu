@@ -3,11 +3,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-stable-brightgreen.svg)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Linux-orange.svg)]()
-[![Binary Size](https://img.shields.io/badge/binary-1.4_MB-purple.svg)]()
+[![Binary Size](https://img.shields.io/badge/binary-2.1_MB-purple.svg)]()
 
 > **Modern, native Linux disk usage & ghost file analyzer with wastebin support, smart deletion safety tiers, and zero-flag headaches.**
 
-`ghostdu` is a compact (1.9 MB native binary) terminal disk usage analyzer engineered in Rust. Inspired by `ncdu`, it is designed to eliminate common frustrations: no need to remember complex exclusion flags, automatic isolation of Docker and ghost artifacts, 4-tier deletion safety badges, native FreeDesktop wastebin/trash integration, and responsive rendering down to the smallest terminal window.
+`ghostdu` is a compact (2.1 MB native binary) terminal disk usage analyzer engineered in Rust. Inspired by `ncdu`, it is designed to eliminate common frustrations: no need to remember complex exclusion flags, automatic isolation of Docker and ghost artifacts, 4-tier deletion safety badges, native FreeDesktop wastebin/trash integration, and responsive rendering down to the smallest terminal window.
 
 ---
 
@@ -15,8 +15,8 @@
 
 ### 🛡️ Smart Deletion Safety System & Guardrails
 - **4 Safety Tiers**: Every file and folder is evaluated and labeled with an intuitive color-coded safety glyph:
-  - 🟢 **`SAFE`**: Caches (`~/.cache`, build artifacts `target/`, `.pytest_cache`), FreeDesktop trash, rotated logs (`*.log`), crash dumps, browser caches, and editor temp files (`.tmp`, `.bak`, `.swp`).
-  - 🟡 **`RECHECK`**: Dependency trees (`node_modules`, `.venv`), local AI model weights (`*.safetensors`, `*.gguf`), ISO images, VM disks, system snapshots, and Wine prefixes. Reproducible, but redownloading or rebuilding takes time and bandwidth.
+  - 🟢 **`SAFE`**: Caches (`~/.cache`, build artifacts `target/`, `.pytest_cache`), FreeDesktop trash, rotated logs (`*.log`), crash dumps, and browser caches.
+  - 🟡 **`RECHECK`**: Dependency trees (`node_modules`, `.venv`), local AI model weights (`*.safetensors`, `*.gguf`), ISO images, VM disks, system snapshots, Wine prefixes, and pattern-only temp/backup files (`.tmp`, `.temp`, `.bak`, `.swp`, `~`, `.#`). Reproducible or transient, but removing unbacked work takes care.
   - ⚪ **`USER`**: Personal documents, source code, repositories, and private user files.
   - 🔴 **`SYSTEM`**: Protected Linux operating system roots (`/`, `/bin`, `/boot`, `/etc`, `/lib`, `/usr`, `/tmp` mount). **Deletion is actively blocked**.
 - **Safe-to-Clean Quick Filter (`c`)**: Press `c` anytime to instantly filter the view to show only 🟢 **`SAFE`** cleanable items.
@@ -66,7 +66,7 @@ High-impact disk consumers across modern Linux desktop and developer environment
 - `💿 VM/ISO` — Virtual disks (`.qcow2`, `.vdi`) and installer ISOs
 - `🌐 BROWSER` — Web browser caches (Chrome, Firefox, Brave, Edge, Discord, Slack)
 - `💥 CRASH` — Systemd core dumps and crash reports
-- `🔒 SNAP` — Timeshift and Snapper snapshots
+- `🔒 SNAPSHOT` — Timeshift and Snapper snapshots (`🔒 SNAP` in narrow columns)
 - `🐳 DOCKER` — Docker images, containers, volumes, and BuildKit caches
 - `🦭 PODMAN` — Rootless Podman container storage
 - `👻 GHOST` — Unlinked open files held open by active processes
@@ -91,8 +91,8 @@ High-impact disk consumers across modern Linux desktop and developer environment
 - **In-Place Refresh (`r` / `R`)**: Refresh directory contents or the entire tree without restarting.
 
 ### 📱 Responsive & Ultra-Lightweight
-- **1.9 MB standalone native binary** (stripped, LTO enabled, zero runtime overhead).
-- Real-time animated scan progress. Measured: full 109 GiB home scan in ~21 s (NVMe btrfs, single-threaded stat traversal, sys-time-bound; 2026-10-25).
+- **2.1 MB standalone native binary** (stripped, LTO enabled, zero runtime overhead).
+- Parallel directory traversal (2–8 workers) with ancestry path reconstruction and real-time animated scan progress. Measured: 56.33 GiB / 874.2k-item home summary scan in 0.54–0.57 s warm (1.48 s cold), 212.4 MiB peak RSS (NVMe btrfs; 2026-12-08).
 - Dynamically adapts from widescreen displays down to tiny 20x3 terminal windows.
 - Non-interactive summary mode for scripts (`ghostdu --summary` or piped output).
 
@@ -105,10 +105,11 @@ High-impact disk consumers across modern Linux desktop and developer environment
 | **Navigation** | |
 | `j` / `Down` | Move cursor down |
 | `k` / `Up` | Move cursor up |
+| `PgDn` / `PgUp` | Page down / up |
 | `Enter` / `l` / `Right` | Enter directory / drill down |
 | `Backspace` / `h` / `Left` | Go up to parent directory |
-| `Home` / `g` | Jump to top |
-| `End` / `G` (with shift) | Jump to bottom |
+| `Home` / `End` | Jump to top / bottom |
+| `\` / `~` | Jump to `/` / home directory |
 | **Selection & Deletion** | |
 | `Space` | Toggle selection on current item |
 | `a` | Select all / unselect all visible items |
@@ -117,18 +118,24 @@ High-impact disk consumers across modern Linux desktop and developer environment
 | **Safety & Category Filters** | |
 | `c` | **Toggle Safe-to-Clean ONLY filter** (`[🟢 SAFE ONLY]`) |
 | `G` | **Cycle Ghost filter** (`All` → `Hide Ghost` → `Ghost ONLY`) |
-| **Inspector & Metadata** | |
-| `Tab` | Switch between Explorer & Ghost/Docker Inspector |
-| `i` | Open detailed item info modal (ncdu style) |
+| `m` | **Toggle Stale-only filter** (🧊 items untouched ≥ 180 days) |
+| **Inspector, Tools & Metadata** | |
+| `Tab` / `g` | Switch between Explorer & Ghost/Docker Inspector |
+| `i` | Open detailed item info modal (`r` refreshes CoW/stats) |
+| `T` | Open Top 50 largest files leaderboard |
+| `J` | Open Granular One-Touch Janitor modal |
+| `!` | Spawn `$SHELL` in current directory, rescan on exit |
+| `o` | Open highlighted path with desktop handler (`xdg-open`) |
+| `y` | Copy highlighted path to clipboard |
 | `1` / `2` | Switch tabs in Ghost Inspector (Docker vs Deleted Files) |
 | `p` | Prune Docker dangling resources (in Ghost Inspector) |
+| `K` | Terminate process holding deleted-open file (Ghost Inspector Tab 2) |
 | **Search, Sort & Refresh** | |
 | `/` | Interactive live search / filter (type to match, `Esc` to clear) |
 | `s` | Cycle sort order (*Size desc*, *Size asc*, *Name*, *Item count*, *Age oldest*, *Age newest*) |
-| `m` | Toggle Stale-only filter (🧊 items untouched ≥ 180 days) |
 | `A` | Toggle Apparent size vs Actual block disk usage |
 | `r` | Refresh current directory |
-| `R` | Rescan entire tree from root |
+| `R` / `F5` | Rescan entire tree from root |
 | `?` | Toggle keybindings cheat sheet overlay |
 | `q` / `Ctrl+C` | Quit `ghostdu` |
 
@@ -193,7 +200,7 @@ Run the comprehensive unit and integration test suite:
 cargo test
 ```
 
-All 294 unit and integration tests verify:
+All 325 unit and integration tests (plus 2 environment-gated ignored tests) verify:
 - Automatic virtual filesystem exclusion (`/proc`, `/sys`, `/dev`, `/run`)
 - Inode deduplication on hard links
 - Safety tier classification and system deletion guardrails

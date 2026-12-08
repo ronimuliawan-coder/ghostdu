@@ -1,4 +1,4 @@
-use crate::fs::entry::{DeleteSafety, FileEntry, GhostKind};
+use crate::fs::entry::{DeleteSafety, FileEntry, GhostKind, PathCursor};
 use crate::fs::mount_info::{get_detailed_item_info, query_fs_info, DetailedItemInfo, FsMountInfo};
 use crate::fs::scanner::ScannerOptions;
 /// Live-daemon prune; gated with its definition (excluded from coverage).
@@ -11,9 +11,15 @@ use crate::ghost::{
 use crate::ops::delete::permanently_delete_confirmed;
 use crate::ops::trash::move_to_trash_confirmed;
 use crate::ops::{TargetIdentities, TargetIdentity};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveView {
@@ -167,8 +173,63 @@ pub enum ConfirmAction {
     },
 }
 
+mod tracked_root {
+    use std::ops::Deref;
+
+    use crate::fs::FileEntry;
+
+    /// Read-only wrapper around the root `FileEntry` that forces mutations
+    /// through `&mut App` accessors so derived UI caches stay coherent.
+    #[derive(Debug, Clone)]
+    pub struct TrackedRoot(FileEntry);
+
+    impl TrackedRoot {
+        pub(super) fn new(entry: FileEntry) -> Self {
+            Self(entry)
+        }
+
+        pub(super) fn as_mut(&mut self, tree_epoch: &mut u64) -> &mut FileEntry {
+            *tree_epoch = tree_epoch.wrapping_add(1);
+            &mut self.0
+        }
+    }
+
+    impl Deref for TrackedRoot {
+        type Target = FileEntry;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+}
+
+pub(crate) struct ActiveClipboardAttempt {
+    pub(crate) child: Option<std::process::Child>,
+    pub(crate) stop_writer: Arc<AtomicBool>,
+    pub(crate) write_ok: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct ClipboardGateState {
+    pub(crate) seq: u64,
+    pub(crate) active: Option<ActiveClipboardAttempt>,
+}
+
+pub(crate) type ClipboardGate = Arc<std::sync::Mutex<ClipboardGateState>>;
+
+pub(crate) struct ClipboardJobHandle {
+    pub(crate) seq: u64,
+    pub(crate) tx: crossbeam_channel::Sender<(u64, String)>,
+    pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) gate: ClipboardGate,
+}
+
+pub use tracked_root::TrackedRoot;
+
 pub struct App {
-    pub root_entry: FileEntry,
+    pub root_path: PathBuf,
+    canonical_root_path: PathBuf,
+    pub root_entry: TrackedRoot,
     /// Scan flags in effect; refreshes reuse them so CLI options persist.
     pub scan_options: ScannerOptions,
     pub path_stack: Vec<usize>, // Index stack navigating into child directories
@@ -185,6 +246,7 @@ pub struct App {
     pub search_query: String,
     pub is_searching: bool,
     pub status_message: Option<(String, std::time::Instant)>,
+    status_seq: u64,
     pub pending_action: Option<ConfirmAction>,
     pub action_targets: Vec<PathBuf>,
     pub action_total_size: u64,
@@ -237,21 +299,115 @@ pub struct App {
     /// live filesystem (remote dev/ino can never verify locally, and a
     /// remote PID table must never signal local processes).
     pub imported: bool,
+
+    clipboard_tx: crossbeam_channel::Sender<(u64, String)>,
+    clipboard_rx: crossbeam_channel::Receiver<(u64, String)>,
+    clipboard_seq: u64,
+    clipboard_status_seq: u64,
+    clipboard_cancel: Option<Arc<AtomicBool>>,
+    clipboard_gate: ClipboardGate,
+    tree_epoch: u64,
+    visible_cache: RefCell<Option<VisibleChildrenCache>>,
+    selection_cache: RefCell<Option<SelectionSummaryCache>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VisibleCacheKey {
+    dir_ptr: usize,
+    children_ptr: usize,
+    children_len: usize,
+    dir_disk_usage: u64,
+    dir_size: u64,
+    dir_items_count: usize,
+    dir_mtime_secs: i64,
+    tree_epoch: u64,
+    ghost_filter: GhostFilterMode,
+    sort_mode: SortMode,
+    apparent_size: bool,
+    safe_only_filter: bool,
+    stale_only_filter: bool,
+    search_query: String,
+}
+
+#[derive(Debug, Clone)]
+struct VisibleChildrenCache {
+    key: VisibleCacheKey,
+    stale_floor: Option<i64>,
+    stale_ceil: Option<i64>,
+    indices: Vec<usize>,
+    #[cfg(test)]
+    rebuilds: usize,
+}
+
+fn stale_validity_window(children: &[FileEntry], now_secs: i64) -> (Option<i64>, Option<i64>) {
+    let mut floor: Option<i64> = None;
+    let mut ceil: Option<i64> = None;
+    for entry in children {
+        if entry.mtime_secs <= 0 {
+            continue;
+        }
+        if let Some(cutoff) = entry.mtime_secs.checked_add(180 * 86400) {
+            if cutoff <= now_secs {
+                floor = Some(floor.map_or(cutoff, |f| f.max(cutoff)));
+            } else {
+                ceil = Some(ceil.map_or(cutoff, |c| c.min(cutoff)));
+            }
+        }
+    }
+    (floor, ceil)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SelectionCacheKey {
+    tree_epoch: u64,
+    root_items_count: usize,
+    root_disk_usage: u64,
+    root_size: u64,
+    apparent_size: bool,
+    selected_len: usize,
+    selected_fingerprint: u64,
+}
+
+#[derive(Debug, Clone)]
+struct SelectionSummaryCache {
+    key: SelectionCacheKey,
+    total_size: u64,
+    #[cfg(test)]
+    rebuilds: usize,
+}
+
+fn hash_paths_fingerprint(paths: &HashSet<PathBuf>) -> u64 {
+    let mut acc = 0u64;
+    for path in paths {
+        let mut h = DefaultHasher::new();
+        path.hash(&mut h);
+        acc = acc.wrapping_add(h.finish());
+    }
+    acc
 }
 
 impl App {
-    pub fn new(root_entry: FileEntry) -> Self {
+    pub fn new(root_path: impl Into<PathBuf>, root_entry: FileEntry) -> Self {
+        let root_path = root_path.into();
+        // Capture the canonical opening root once so later symlink replacement
+        // on disk cannot redefine the subtree mount-boundary anchor.
+        let canonical_root_path = root_path
+            .canonicalize()
+            .unwrap_or_else(|_| root_path.clone());
         // Startup deliberately does NOT query Docker or /proc: those are only
         // needed by the Ghost Inspector, and a wedged Docker daemon would
         // otherwise stall the first frame by up to its 4s read timeout (or
         // 14s wall clock). `ensure_ghost_loaded` fetches them on first open.
-        let fs_info = query_fs_info(&root_entry.path);
+        let fs_info = query_fs_info(&root_path);
         let btrfs_subvols = std::fs::read("/proc/self/mountinfo")
             .map(|topology| crate::fs::scanner::parse_btrfs_subvolumes(&topology))
             .unwrap_or_default();
+        let (clipboard_tx, clipboard_rx) = crossbeam_channel::unbounded();
 
         Self {
-            root_entry,
+            root_path,
+            canonical_root_path,
+            root_entry: TrackedRoot::new(root_entry),
             scan_options: ScannerOptions::default(),
             path_stack: Vec::new(),
             selected_paths: HashSet::new(),
@@ -267,6 +423,7 @@ impl App {
             search_query: String::new(),
             is_searching: false,
             status_message: None,
+            status_seq: 0,
             pending_action: None,
             action_targets: Vec::new(),
             action_total_size: 0,
@@ -297,7 +454,67 @@ impl App {
             cow: false,
             imported: false,
             item_info: None,
+            clipboard_tx,
+            clipboard_rx,
+            clipboard_seq: 0,
+            clipboard_status_seq: 0,
+            clipboard_cancel: None,
+            clipboard_gate: Arc::new(std::sync::Mutex::new(ClipboardGateState::default())),
+            tree_epoch: 0,
+            visible_cache: RefCell::new(None),
+            selection_cache: RefCell::new(None),
         }
+    }
+
+    /// Cancels any active background clipboard worker, terminates any in-flight
+    /// clipboard child process under the gate, and issues a fresh
+    /// job handle for the latest `y` press.
+    pub(crate) fn begin_clipboard_job(&mut self) -> ClipboardJobHandle {
+        if let Some(prev) = self.clipboard_cancel.take() {
+            prev.store(true, Ordering::Release);
+        }
+        self.clipboard_seq = self.clipboard_seq.wrapping_add(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.clipboard_cancel = Some(Arc::clone(&cancel));
+        let stale = {
+            let mut gate = self.clipboard_gate.lock().expect("clipboard gate poisoned");
+            gate.seq = self.clipboard_seq;
+            gate.active.take()
+        };
+        if let Some(attempt) = stale {
+            attempt.stop_writer.store(true, Ordering::Release);
+            if let Some(mut child) = attempt.child {
+                let _ = child.kill();
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+        }
+        ClipboardJobHandle {
+            seq: self.clipboard_seq,
+            tx: self.clipboard_tx.clone(),
+            cancel,
+            gate: Arc::clone(&self.clipboard_gate),
+        }
+    }
+
+    pub(crate) fn apply_clipboard_start(&mut self, status: String) {
+        self.set_status(status);
+        self.clipboard_status_seq = self.status_seq;
+    }
+
+    /// Applies completed background clipboard status updates only when neither a
+    /// newer copy job nor any other UI status message has superseded it.
+    /// Returns `true` if a status message changed so the render loop can redraw.
+    pub fn poll_clipboard(&mut self) -> bool {
+        let mut updated = false;
+        while let Ok((seq, message)) = self.clipboard_rx.try_recv() {
+            if seq == self.clipboard_seq && self.status_seq == self.clipboard_status_seq {
+                self.set_status(message);
+                updated = true;
+            }
+        }
+        updated
     }
 
     /// True when a snapshot-like btrfs subvolume is mounted anywhere:
@@ -326,6 +543,7 @@ impl App {
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
+        self.status_seq = self.status_seq.wrapping_add(1);
         self.status_message = Some((msg.into(), std::time::Instant::now()));
     }
 
@@ -340,7 +558,7 @@ impl App {
 
     /// Retrieve the current directory node by traversing path_stack
     pub fn current_dir_entry(&self) -> &FileEntry {
-        let mut curr = &self.root_entry;
+        let mut curr: &FileEntry = &self.root_entry;
         for &idx in &self.path_stack {
             if idx < curr.children.len() {
                 curr = &curr.children[idx];
@@ -351,10 +569,31 @@ impl App {
         curr
     }
 
-    /// Mutable traversal to current directory
+    /// Reconstruct the current directory path from `root_path` and `path_stack`
+    pub fn current_path(&self) -> PathBuf {
+        let mut cursor = PathCursor::new(&self.root_path);
+        let mut curr: &FileEntry = &self.root_entry;
+        for &idx in &self.path_stack {
+            if let Some(child) = curr.children.get(idx) {
+                cursor.push_entry_name(&child.name);
+                curr = child;
+            } else {
+                break;
+            }
+        }
+        cursor.as_path().to_path_buf()
+    }
+
+    /// Mutable access to the root tree; bumps `tree_epoch` so UI caches
+    /// never serve stale orderings or selected-byte totals after an edit.
+    pub fn root_entry_mut(&mut self) -> &mut FileEntry {
+        self.root_entry.as_mut(&mut self.tree_epoch)
+    }
+
+    /// Mutable traversal to current directory; bumps `tree_epoch` for cache coherence.
     #[allow(dead_code)]
     pub fn current_dir_entry_mut(&mut self) -> &mut FileEntry {
-        let mut curr = &mut self.root_entry;
+        let mut curr = self.root_entry.as_mut(&mut self.tree_epoch);
         for &idx in &self.path_stack {
             if idx < curr.children.len() {
                 curr = &mut curr.children[idx];
@@ -365,108 +604,174 @@ impl App {
         curr
     }
 
-    /// Filtered and sorted child list for display
-    pub fn visible_children(&self) -> Vec<&FileEntry> {
-        let current = self.current_dir_entry();
-        let query_lower = if self.search_query.is_empty() {
-            None
-        } else {
-            Some(self.search_query.to_lowercase())
-        };
-
-        // Clock read once per call so every entry shares the same age
-        // reference (and the syscall runs once per frame, not per row).
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-
-        let mut list: Vec<&FileEntry> = current
+    /// Earliest Unix timestamp strictly after `now_secs` when any child in
+    /// the active explorer directory crosses a 7d/30d/180d age boundary.
+    pub fn next_age_transition_secs(&self, now_secs: i64) -> Option<i64> {
+        if self.active_view != ActiveView::Filesystem {
+            return None;
+        }
+        self.current_dir_entry()
             .children
             .iter()
-            .filter(|entry| {
-                // 1. Ghost filter
-                match self.ghost_filter {
+            .filter_map(|e| crate::fs::next_age_tier_transition(e.mtime_secs, now_secs))
+            .min()
+    }
+
+    /// Filtered and sorted child list for display (cached across cursor moves
+    /// and redraws until directory, tree, filter, or sort inputs change).
+    pub fn visible_children(&self) -> Vec<&FileEntry> {
+        let now_secs = if self.stale_only_filter {
+            crate::fs::unix_now_secs()
+        } else {
+            0
+        };
+        self.visible_children_at(now_secs)
+    }
+
+    pub(crate) fn visible_children_at(&self, now_secs: i64) -> Vec<&FileEntry> {
+        let current = self.current_dir_entry();
+
+        let key = VisibleCacheKey {
+            dir_ptr: current as *const FileEntry as usize,
+            children_ptr: current.children.as_ptr() as usize,
+            children_len: current.children.len(),
+            dir_disk_usage: current.disk_usage,
+            dir_size: current.size,
+            dir_items_count: current.items_count,
+            dir_mtime_secs: current.mtime_secs,
+            tree_epoch: self.tree_epoch,
+            ghost_filter: self.ghost_filter,
+            sort_mode: self.sort_mode,
+            apparent_size: self.apparent_size,
+            safe_only_filter: self.safe_only_filter,
+            stale_only_filter: self.stale_only_filter,
+            search_query: self.search_query.clone(),
+        };
+
+        let mut cache = self.visible_cache.borrow_mut();
+        let cache_hit = cache.as_ref().is_some_and(|c| {
+            c.key == key
+                && (!self.stale_only_filter
+                    || (c.stale_floor.is_none_or(|floor| now_secs >= floor)
+                        && c.stale_ceil.is_none_or(|ceil| now_secs < ceil)))
+        });
+        if !cache_hit {
+            let query_lower = if self.search_query.is_empty() {
+                None
+            } else {
+                Some(self.search_query.to_lowercase())
+            };
+
+            let mut indices: Vec<usize> = current
+                .children
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| match self.ghost_filter {
                     GhostFilterMode::ShowAll => true,
                     GhostFilterMode::HideGhost => !entry.ghost_kind.is_ghost(),
                     GhostFilterMode::GhostOnly => entry.ghost_kind.is_ghost(),
-                }
-            })
-            .filter(|entry| {
-                // 2. Search filter
-                match &query_lower {
+                })
+                .filter(|(_, entry)| match &query_lower {
                     None => true,
                     Some(q) => entry.name.to_lowercase().contains(q),
-                }
-            })
-            .filter(|entry| {
-                // 3. Safe-to-clean filter (c key)
-                if self.safe_only_filter {
-                    entry.delete_safety.is_safe()
-                } else {
-                    true
-                }
-            })
-            .filter(|entry| {
-                // 4. Stale-only filter (m key): proven-stale entries with a
-                // known mtime at least 180 days old. Unknown mtimes never
-                // match, so the filter only shows what it can prove.
-                if self.stale_only_filter {
-                    entry.mtime_secs > 0 && now_secs.saturating_sub(entry.mtime_secs) >= 180 * 86400
-                } else {
-                    true
-                }
-            })
-            .collect();
+                })
+                .filter(|(_, entry)| !self.safe_only_filter || entry.delete_safety.is_safe())
+                .filter(|(_, entry)| {
+                    !self.stale_only_filter
+                        || (entry.mtime_secs > 0
+                            && now_secs.saturating_sub(entry.mtime_secs) >= 180 * 86400)
+                })
+                .map(|(idx, _)| idx)
+                .collect();
 
-        // Sort items
-        match self.sort_mode {
-            SortMode::BySizeDesc => {
-                list.sort_by(|a, b| {
-                    let s_b = b.display_size(self.apparent_size);
-                    let s_a = a.display_size(self.apparent_size);
-                    s_b.cmp(&s_a).then_with(|| a.name.cmp(&b.name))
-                });
+            match self.sort_mode {
+                SortMode::BySizeDesc => {
+                    // The scanner already outputs children in descending disk_usage +
+                    // ascending name order; skip re-sorting when that invariant holds.
+                    let cmp = |&ia: &usize, &ib: &usize| {
+                        let a = &current.children[ia];
+                        let b = &current.children[ib];
+                        b.display_size(self.apparent_size)
+                            .cmp(&a.display_size(self.apparent_size))
+                            .then_with(|| a.name.cmp(&b.name))
+                    };
+                    if !indices
+                        .windows(2)
+                        .all(|w| cmp(&w[0], &w[1]) != std::cmp::Ordering::Greater)
+                    {
+                        indices.sort_by(cmp);
+                    }
+                }
+                SortMode::BySizeAsc => {
+                    indices.sort_by(|&ia, &ib| {
+                        let a = &current.children[ia];
+                        let b = &current.children[ib];
+                        a.display_size(self.apparent_size)
+                            .cmp(&b.display_size(self.apparent_size))
+                            .then_with(|| a.name.cmp(&b.name))
+                    });
+                }
+                SortMode::ByName => {
+                    indices.sort_by_cached_key(|&idx| current.children[idx].name.to_lowercase());
+                }
+                SortMode::ByItems => {
+                    indices.sort_by(|&ia, &ib| {
+                        let a = &current.children[ia];
+                        let b = &current.children[ib];
+                        b.items_count
+                            .cmp(&a.items_count)
+                            .then_with(|| a.name.cmp(&b.name))
+                    });
+                }
+                SortMode::ByAgeDesc => {
+                    indices.sort_by(|&ia, &ib| {
+                        let a = &current.children[ia];
+                        let b = &current.children[ib];
+                        // Unknown mtimes (0) sort after every known one: they
+                        // carry no age information, so ranking them oldest would
+                        // lie. Same rule as the stale-only filter.
+                        (a.mtime_secs <= 0)
+                            .cmp(&(b.mtime_secs <= 0))
+                            .then_with(|| a.mtime_secs.cmp(&b.mtime_secs))
+                            .then_with(|| a.name.cmp(&b.name))
+                    });
+                }
+                SortMode::ByAgeAsc => {
+                    indices.sort_by(|&ia, &ib| {
+                        let a = &current.children[ia];
+                        let b = &current.children[ib];
+                        (a.mtime_secs <= 0)
+                            .cmp(&(b.mtime_secs <= 0))
+                            .then_with(|| b.mtime_secs.cmp(&a.mtime_secs))
+                            .then_with(|| a.name.cmp(&b.name))
+                    });
+                }
             }
-            SortMode::BySizeAsc => {
-                list.sort_by(|a, b| {
-                    let s_a = a.display_size(self.apparent_size);
-                    let s_b = b.display_size(self.apparent_size);
-                    s_a.cmp(&s_b).then_with(|| a.name.cmp(&b.name))
-                });
-            }
-            SortMode::ByName => {
-                list.sort_by_key(|a| a.name.to_lowercase());
-            }
-            SortMode::ByItems => {
-                list.sort_by(|a, b| {
-                    b.items_count
-                        .cmp(&a.items_count)
-                        .then_with(|| a.name.cmp(&b.name))
-                });
-            }
-            SortMode::ByAgeDesc => {
-                list.sort_by(|a, b| {
-                    // Unknown mtimes (0) sort after every known one: they
-                    // carry no age information, so ranking them oldest would
-                    // lie. Same rule as the stale-only filter.
-                    (a.mtime_secs <= 0)
-                        .cmp(&(b.mtime_secs <= 0))
-                        .then_with(|| a.mtime_secs.cmp(&b.mtime_secs))
-                        .then_with(|| a.name.cmp(&b.name))
-                });
-            }
-            SortMode::ByAgeAsc => {
-                list.sort_by(|a, b| {
-                    (a.mtime_secs <= 0)
-                        .cmp(&(b.mtime_secs <= 0))
-                        .then_with(|| b.mtime_secs.cmp(&a.mtime_secs))
-                        .then_with(|| a.name.cmp(&b.name))
-                });
-            }
+
+            let (stale_floor, stale_ceil) = if self.stale_only_filter {
+                stale_validity_window(&current.children, now_secs)
+            } else {
+                (None, None)
+            };
+            #[cfg(test)]
+            let rebuilds = cache.as_ref().map_or(0, |c| c.rebuilds) + 1;
+            *cache = Some(VisibleChildrenCache {
+                key,
+                stale_floor,
+                stale_ceil,
+                indices,
+                #[cfg(test)]
+                rebuilds,
+            });
         }
 
-        list
+        cache
+            .as_ref()
+            .unwrap()
+            .indices
+            .iter()
+            .map(|&idx| &current.children[idx])
+            .collect()
     }
 
     /// Move cursor down
@@ -567,10 +872,13 @@ impl App {
         let visible = self.visible_children();
         if let Some(target) = visible.get(self.cursor_index) {
             if target.is_dir {
-                let target_path = target.path.clone();
+                let target_ptr = *target as *const FileEntry;
                 // Locate original child index in parent
                 let current = self.current_dir_entry();
-                if let Some(orig_idx) = current.children.iter().position(|c| c.path == target_path)
+                if let Some(orig_idx) = current
+                    .children
+                    .iter()
+                    .position(|c| std::ptr::eq(c, target_ptr))
                 {
                     self.path_stack.push(orig_idx);
                     self.cursor_index = 0;
@@ -593,8 +901,8 @@ impl App {
             None
         } else {
             // At root of current scan: if parent exists, return it to allow ascending
-            if let Some(parent) = self.root_entry.path.parent() {
-                if parent != self.root_entry.path && parent.exists() {
+            if let Some(parent) = self.root_path.parent() {
+                if parent != self.root_path && parent.exists() {
                     return Some(parent.to_path_buf());
                 }
             }
@@ -602,16 +910,38 @@ impl App {
         }
     }
 
+    fn load_selected_item_info(&mut self) -> bool {
+        let Some((name, items_count, disk_usage, is_complete)) = self
+            .visible_children()
+            .get(self.cursor_index)
+            .map(|target| {
+                (
+                    target.name.clone(),
+                    target.items_count,
+                    target.disk_usage,
+                    target.is_complete,
+                )
+            })
+        else {
+            return false;
+        };
+        let path = self.current_path().join(name.as_os_str());
+        self.item_info = get_detailed_item_info(
+            &path,
+            items_count,
+            Some(disk_usage),
+            self.cow && !self.imported,
+        )
+        .map(|mut info| {
+            info.is_complete = is_complete;
+            info
+        });
+        true
+    }
+
     /// Open detailed Item & Filesystem info modal (ncdu 'i' key)
     pub fn open_item_info(&mut self) {
-        let visible = self.visible_children();
-        if let Some(target) = visible.get(self.cursor_index) {
-            self.item_info = get_detailed_item_info(
-                &target.path,
-                target.items_count,
-                Some(target.disk_usage),
-                self.cow && !self.imported,
-            );
+        if self.load_selected_item_info() {
             self.previous_view = self.active_view;
             self.active_view = ActiveView::ItemInfoModal;
         }
@@ -619,7 +949,7 @@ impl App {
 
     /// Refresh filesystem stats for current directory
     pub fn refresh_fs_info(&mut self) {
-        let current_path = self.current_dir_entry().path.clone();
+        let current_path = self.current_path();
         self.fs_info = query_fs_info(&current_path);
     }
 
@@ -627,7 +957,8 @@ impl App {
     pub fn toggle_selection(&mut self) {
         let visible = self.visible_children();
         if let Some(target) = visible.get(self.cursor_index) {
-            let p = target.path.clone();
+            let name = target.name.clone();
+            let p = self.current_path().join(name.as_os_str());
             if self.selected_paths.contains(&p) {
                 self.selected_paths.remove(&p);
                 self.selected_identities.remove(&p);
@@ -639,12 +970,21 @@ impl App {
 
     /// Invert / select all in current visible directory
     pub fn select_all_visible(&mut self) {
+        let current_dir = self.current_path();
         // Snapshot scanned identities once so the batch avoids a per-item
         // `find_entry` tree walk (O(n²) for large directories).
         let entries: Vec<(PathBuf, u64, u64, bool, bool)> = self
             .visible_children()
             .into_iter()
-            .map(|e| (e.path.clone(), e.dev, e.ino, e.is_dir, e.is_symlink))
+            .map(|e| {
+                (
+                    current_dir.join(e.name.as_os_str()),
+                    e.dev,
+                    e.ino,
+                    e.is_dir,
+                    e.is_symlink,
+                )
+            })
             .collect();
         let all_selected = entries
             .iter()
@@ -849,36 +1189,68 @@ impl App {
             .retain(|path, _| self.selected_paths.contains(path));
     }
 
-    /// Selected items count and total size
+    /// Selected items count and total size (cached until selections, tree, or
+    /// apparent-size display mode change so frames skip full-tree walks).
     pub fn selection_summary(&self) -> (usize, u64) {
         let count = self.selected_paths.len();
         if count == 0 {
             return (0, 0);
         }
+
+        let key = SelectionCacheKey {
+            tree_epoch: self.tree_epoch,
+            root_items_count: self.root_entry.items_count,
+            root_disk_usage: self.root_entry.disk_usage,
+            root_size: self.root_entry.size,
+            apparent_size: self.apparent_size,
+            selected_len: count,
+            selected_fingerprint: hash_paths_fingerprint(&self.selected_paths),
+        };
+
+        let mut cache = self.selection_cache.borrow_mut();
+        if let Some(ref c) = *cache {
+            if c.key == key {
+                return (count, c.total_size);
+            }
+        }
+
         let mut total_size = 0u64;
 
         // Traverse tree to calculate sizes
         fn sum_selected(
             entry: &FileEntry,
+            cursor: &mut PathCursor,
             selected: &HashSet<PathBuf>,
             apparent: bool,
             sum: &mut u64,
         ) {
-            if selected.contains(&entry.path) {
+            if selected.contains(cursor.as_path()) {
                 *sum = sum.saturating_add(entry.display_size(apparent));
             } else if entry.is_dir {
                 for child in &entry.children {
-                    sum_selected(child, selected, apparent, sum);
+                    let saved = cursor.push_entry_name(&child.name);
+                    sum_selected(child, cursor, selected, apparent, sum);
+                    cursor.pop_to(saved);
                 }
             }
         }
 
+        let mut cursor = PathCursor::new(&self.root_path);
         sum_selected(
             &self.root_entry,
+            &mut cursor,
             &self.selected_paths,
             self.apparent_size,
             &mut total_size,
         );
+        #[cfg(test)]
+        let rebuilds = cache.as_ref().map_or(0, |c| c.rebuilds) + 1;
+        *cache = Some(SelectionSummaryCache {
+            key,
+            total_size,
+            #[cfg(test)]
+            rebuilds,
+        });
         (count, total_size)
     }
 
@@ -920,10 +1292,13 @@ impl App {
             let (_, sz) = self.selection_summary();
             total_size = sz;
         } else {
-            let visible = self.visible_children();
-            if let Some(entry) = visible.get(self.cursor_index) {
-                targets.push(entry.path.clone());
-                total_size = entry.display_size(self.apparent_size);
+            let selected = self
+                .visible_children()
+                .get(self.cursor_index)
+                .map(|entry| (entry.name.clone(), entry.display_size(self.apparent_size)));
+            if let Some((name, size)) = selected {
+                targets.push(self.current_path().join(name.as_os_str()));
+                total_size = size;
             }
         }
 
@@ -948,10 +1323,13 @@ impl App {
             let (_, sz) = self.selection_summary();
             total_size = sz;
         } else {
-            let visible = self.visible_children();
-            if let Some(entry) = visible.get(self.cursor_index) {
-                targets.push(entry.path.clone());
-                total_size = entry.display_size(self.apparent_size);
+            let selected = self
+                .visible_children()
+                .get(self.cursor_index)
+                .map(|entry| (entry.name.clone(), entry.display_size(self.apparent_size)));
+            if let Some((name, size)) = selected {
+                targets.push(self.current_path().join(name.as_os_str()));
+                total_size = size;
             }
         }
 
@@ -1021,21 +1399,25 @@ impl App {
         let wanted: HashSet<&Path> = targets.iter().map(PathBuf::as_path).collect();
         fn walk(
             entry: &FileEntry,
+            cursor: &mut PathCursor,
             wanted: &HashSet<&Path>,
             map: &mut HashMap<PathBuf, (u64, u64, bool, bool)>,
         ) {
-            if wanted.contains(entry.path.as_path()) {
+            if wanted.contains(cursor.as_path()) {
                 map.insert(
-                    entry.path.clone(),
+                    cursor.as_path().to_path_buf(),
                     (entry.dev, entry.ino, entry.is_dir, entry.is_symlink),
                 );
             }
             for child in &entry.children {
-                walk(child, wanted, map);
+                let saved = cursor.push_entry_name(&child.name);
+                walk(child, cursor, wanted, map);
+                cursor.pop_to(saved);
             }
         }
         let mut map = HashMap::new();
-        walk(&self.root_entry, &wanted, &mut map);
+        let mut cursor = PathCursor::new(&self.root_path);
+        walk(&self.root_entry, &mut cursor, &wanted, &mut map);
         map
     }
 
@@ -1080,51 +1462,70 @@ impl App {
 
     /// Rank the largest files across the scanned tree (files only, no symlinks).
     /// Bounded heap keeps O(50) entries: keys only in pass one, full rows for
-    /// winners in pass two. No per-file allocation beyond the traversal itself.
-    fn rank_top_files(root: &FileEntry) -> Vec<TopFile> {
-        fn collect_keys<'a>(
-            entry: &'a FileEntry,
-            heap: &mut BinaryHeap<std::cmp::Reverse<(u64, u64, u64, &'a Path)>>,
+    /// winners in pass two. Allocates a `PathBuf` only for candidate winners.
+    fn rank_top_files(root_path: &Path, root: &FileEntry) -> Vec<TopFile> {
+        fn collect_keys(
+            entry: &FileEntry,
+            cursor: &mut PathCursor,
+            heap: &mut BinaryHeap<std::cmp::Reverse<(u64, u64, u64, PathBuf)>>,
         ) {
             if !entry.is_dir && !entry.is_symlink {
-                heap.push(std::cmp::Reverse((
-                    entry.disk_usage,
-                    entry.dev,
-                    entry.ino,
-                    entry.path.as_path(),
-                )));
-                if heap.len() > TOP_FILES_LIMIT {
-                    heap.pop();
+                let qualifies = heap.len() < TOP_FILES_LIMIT
+                    || heap
+                        .peek()
+                        .is_some_and(|std::cmp::Reverse((disk, dev, ino, _))| {
+                            (entry.disk_usage, entry.dev, entry.ino) >= (*disk, *dev, *ino)
+                        });
+                if qualifies {
+                    heap.push(std::cmp::Reverse((
+                        entry.disk_usage,
+                        entry.dev,
+                        entry.ino,
+                        cursor.as_path().to_path_buf(),
+                    )));
+                    if heap.len() > TOP_FILES_LIMIT {
+                        heap.pop();
+                    }
                 }
             }
             for child in &entry.children {
-                collect_keys(child, heap);
+                let saved = cursor.push_entry_name(&child.name);
+                collect_keys(child, cursor, heap);
+                cursor.pop_to(saved);
             }
         }
-        fn collect_winners(entry: &FileEntry, winners: &HashSet<&Path>, out: &mut Vec<TopFile>) {
-            if !entry.is_dir && !entry.is_symlink && winners.contains(entry.path.as_path()) {
+        fn collect_winners(
+            entry: &FileEntry,
+            cursor: &mut PathCursor,
+            winners: &HashSet<PathBuf>,
+            out: &mut Vec<TopFile>,
+        ) {
+            if !entry.is_dir && !entry.is_symlink && winners.contains(cursor.as_path()) {
                 out.push(TopFile {
-                    path: entry.path.clone(),
-                    name: entry.name.clone(),
+                    path: cursor.as_path().to_path_buf(),
+                    name: entry.name.to_string(),
                     size: entry.size,
                     disk_usage: entry.disk_usage,
                     safety: entry.delete_safety,
                 });
             }
             for child in &entry.children {
-                collect_winners(child, winners, out);
+                let saved = cursor.push_entry_name(&child.name);
+                collect_winners(child, cursor, winners, out);
+                cursor.pop_to(saved);
             }
         }
         let mut heap = BinaryHeap::new();
-        collect_keys(root, &mut heap);
+        let mut cursor = PathCursor::new(root_path);
+        collect_keys(root, &mut cursor, &mut heap);
         // Winners keyed by path: one inode with many hard links cannot
         // multiply into more rows than the limit.
-        let winners: HashSet<&Path> = heap
+        let winners: HashSet<PathBuf> = heap
             .into_iter()
             .map(|std::cmp::Reverse((_, _, _, path))| path)
             .collect();
         let mut files = Vec::with_capacity(winners.len().min(TOP_FILES_LIMIT));
-        collect_winners(root, &winners, &mut files);
+        collect_winners(root, &mut cursor, &winners, &mut files);
         // Total order: deterministic across runs and filesystems even on ties.
         files.sort_by(|a, b| {
             b.disk_usage
@@ -1148,18 +1549,18 @@ impl App {
         self.active_view = ActiveView::Janitor;
     }
 
-    fn janitor_scope_root(&self) -> &FileEntry {
+    fn janitor_scope_root(&self) -> (PathBuf, &FileEntry) {
         match self.janitor_scope {
-            JanitorScope::Global => &self.root_entry,
-            JanitorScope::Current => self.current_dir_entry(),
+            JanitorScope::Global => (self.root_path.clone(), &self.root_entry),
+            JanitorScope::Current => (self.current_path(), self.current_dir_entry()),
         }
     }
 
     fn rebuild_janitor(&mut self) {
         // Borrow the scope for collection; store the owned rows after it ends.
         let cats = {
-            let scope = self.janitor_scope_root();
-            Self::collect_janitor(scope)
+            let (scope_path, scope) = self.janitor_scope_root();
+            Self::collect_janitor(&scope_path, scope)
         };
         self.janitor_cats = cats;
         self.janitor_cursor = self.janitor_cursor.min(self.janitor_row_count().max(1) - 1);
@@ -1343,7 +1744,7 @@ impl App {
 
     /// Open the Top-50 leaderboard, ranked on demand from the live tree.
     pub fn open_top_files(&mut self) {
-        let files = Self::rank_top_files(&self.root_entry);
+        let files = Self::rank_top_files(&self.root_path, &self.root_entry);
         if files.is_empty() {
             self.set_status("No files in the scanned tree");
             return;
@@ -1363,13 +1764,17 @@ impl App {
         let parent = target
             .parent()
             .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| self.root_entry.path.clone());
+            .unwrap_or_else(|| self.root_path.clone());
         if !self.navigate_to_path(&parent) {
             return false;
         }
         self.active_view = ActiveView::Filesystem;
+        let current_dir = self.current_path();
         let visible = self.visible_children();
-        if let Some(index) = visible.iter().position(|e| e.path == target) {
+        if let Some(index) = visible
+            .iter()
+            .position(|e| current_dir.join(e.name.as_os_str()) == target)
+        {
             self.cursor_index = index;
         }
         true
@@ -1414,7 +1819,7 @@ impl App {
     /// Collect toggleable janitor rows under `scope`: cleanable Safe units become
     /// single rows covering their subtree; loose cleanable files group by parent
     /// so only the listed files are ever targeted.
-    fn collect_janitor(scope: &FileEntry) -> Vec<JanitorCategory> {
+    fn collect_janitor(scope_path: &Path, scope: &FileEntry) -> Vec<JanitorCategory> {
         const TITLES: [&str; 4] = [
             "🌐 Browser Caches",
             "📦 Package & Build Caches",
@@ -1426,25 +1831,23 @@ impl App {
         let mut loose: HashMap<(PathBuf, usize), (Vec<PathBuf>, u64, bool)> = HashMap::new();
         fn walk(
             node: &FileEntry,
-            scope_root: &Path,
+            cursor: &mut PathCursor,
+            is_scope_root: bool,
             groups: &mut [Vec<JanitorItem>; 4],
             loose: &mut HashMap<(PathBuf, usize), (Vec<PathBuf>, u64, bool)>,
         ) {
-            if node.path != scope_root && node.delete_safety == DeleteSafety::Safe {
+            if !is_scope_root && node.delete_safety == DeleteSafety::Safe {
                 if let Some((_, slot)) = App::janitor_group(node.ghost_kind) {
                     let trash_only = node.ghost_kind == GhostKind::Trash;
                     // Generic containers group distinct apps (per-app rows under
                     // ~/.cache, files/ + info/ under Trash); everything else is
                     // one unit covering its subtree.
-                    let is_container = node
-                        .path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n == ".cache" || n == "Trash");
+                    let is_container = node.name == ".cache" || node.name == "Trash";
                     if node.is_dir && !node.is_symlink && !is_container {
+                        let node_path = cursor.as_path().to_path_buf();
                         groups[slot].push(JanitorItem {
-                            display: node.path.to_string_lossy().into_owned(),
-                            targets: vec![node.path.clone()],
+                            display: node_path.to_string_lossy().into_owned(),
+                            targets: vec![node_path],
                             size: node.disk_usage,
                             trash_only_delete: trash_only,
                             selected: false,
@@ -1452,15 +1855,15 @@ impl App {
                         return; // Unit covers its subtree; do not descend.
                     }
                     if !node.is_dir {
-                        let parent = node
-                            .path
+                        let node_path = cursor.as_path();
+                        let parent = node_path
                             .parent()
                             .map(|p| p.to_path_buf())
-                            .unwrap_or_else(|| node.path.clone());
+                            .unwrap_or_else(|| node_path.to_path_buf());
                         let entry = loose
                             .entry((parent, slot))
                             .or_insert((Vec::new(), 0, false));
-                        entry.0.push(node.path.clone());
+                        entry.0.push(node_path.to_path_buf());
                         entry.1 += node.disk_usage;
                         entry.2 |= trash_only;
                         return;
@@ -1468,10 +1871,13 @@ impl App {
                 }
             }
             for child in &node.children {
-                walk(child, scope_root, groups, loose);
+                let saved = cursor.push_entry_name(&child.name);
+                walk(child, cursor, false, groups, loose);
+                cursor.pop_to(saved);
             }
         }
-        walk(scope, &scope.path.clone(), &mut groups, &mut loose);
+        let mut cursor = PathCursor::new(scope_path);
+        walk(scope, &mut cursor, true, &mut groups, &mut loose);
         for ((parent, slot), (mut files, bytes, trash_only)) in loose {
             files.sort();
             groups[slot].push(JanitorItem {
@@ -1505,10 +1911,7 @@ impl App {
             self.set_status("Docker prune is disabled for imported snapshots");
             return;
         }
-        let total_reclaimable = self.docker_info.images_reclaimable_size
-            + self.docker_info.containers_reclaimable_size
-            + self.docker_info.volumes_reclaimable_size
-            + self.docker_info.build_cache_reclaimable_size;
+        let total_reclaimable = self.docker_info.total_reclaimable_size();
 
         self.action_targets.clear();
         self.action_identities.clear();
@@ -1679,7 +2082,7 @@ impl App {
             }
         };
 
-        let current_path = self.current_dir_entry().path.clone();
+        let current_path = self.current_path();
         match action {
             ConfirmAction::MoveToTrash => {
                 let targets = std::mem::take(&mut self.action_targets);
@@ -1785,7 +2188,7 @@ impl App {
         self.active_view = self.previous_view;
         // The leaderboard snapshot predates the mutation; rebuild it in place.
         if self.active_view == ActiveView::TopFiles {
-            self.top_files = Self::rank_top_files(&self.root_entry);
+            self.top_files = Self::rank_top_files(&self.root_path, &self.root_entry);
             self.top_cursor = self.top_cursor.min(self.top_files.len().saturating_sub(1));
         }
         if self.active_view == ActiveView::Janitor {
@@ -1798,11 +2201,8 @@ impl App {
     pub fn refresh_path(&mut self, path: &Path) -> bool {
         let roots: HashSet<PathBuf> = HashSet::from([path.to_path_buf()]);
         let mut seen = HashSet::new();
-        Self::seed_retained_inodes(&self.root_entry, &roots, &mut seen);
-        let base_depth = path
-            .strip_prefix(&self.root_entry.path)
-            .map(|p| p.components().count())
-            .unwrap_or(0);
+        Self::seed_retained_inodes(&self.root_path, &self.root_entry, &roots, &mut seen);
+        let base_depth = Self::relative_depth(&self.root_path, path);
         match crate::fs::scanner::rescan_entry(
             path,
             self.root_entry.dev,
@@ -1811,13 +2211,9 @@ impl App {
             base_depth,
         ) {
             Ok(entry) => {
-                if path == self.root_entry.path {
-                    let current = self.current_dir_entry().path.clone();
-                    self.root_entry = entry;
-                    self.navigate_to_path(&current);
-                } else {
-                    self.replace_subtree(path, entry);
-                }
+                let current = self.current_path();
+                self.replace_subtree(path, entry);
+                self.navigate_to_path(&current);
                 self.discard_changed_selections();
                 true
             }
@@ -1825,23 +2221,42 @@ impl App {
         }
     }
 
+    fn relative_depth(root_path: &Path, target: &Path) -> usize {
+        target
+            .strip_prefix(root_path)
+            .map(|p| p.components().count())
+            .unwrap_or(0)
+    }
+
     /// Seed hard-link accounting from the retained tree, stopping at rescan roots
     /// so their descendants are not double-counted.
     fn seed_retained_inodes(
+        root_path: &Path,
         entry: &FileEntry,
         roots: &HashSet<PathBuf>,
         seen: &mut HashSet<(u64, u64)>,
     ) {
-        // Stop at each rescan root, so descendants need no prefix comparisons.
-        if roots.contains(&entry.path) {
-            return;
+        fn walk(
+            entry: &FileEntry,
+            cursor: &mut PathCursor,
+            roots: &HashSet<PathBuf>,
+            seen: &mut HashSet<(u64, u64)>,
+        ) {
+            // Stop at each rescan root, so descendants need no prefix comparisons.
+            if roots.contains(cursor.as_path()) {
+                return;
+            }
+            if entry.is_dir || entry.size > 0 || entry.disk_usage > 0 || entry.safe_items > 0 {
+                seen.insert((entry.dev, entry.ino));
+            }
+            for child in &entry.children {
+                let saved = cursor.push_entry_name(&child.name);
+                walk(child, cursor, roots, seen);
+                cursor.pop_to(saved);
+            }
         }
-        if entry.is_dir || entry.size > 0 || entry.disk_usage > 0 || entry.safe_items > 0 {
-            seen.insert((entry.dev, entry.ino));
-        }
-        for child in &entry.children {
-            Self::seed_retained_inodes(child, roots, seen);
-        }
+        let mut cursor = PathCursor::new(root_path);
+        walk(entry, &mut cursor, roots, seen);
     }
 
     fn reconcile_after_delete_failure(
@@ -1864,19 +2279,18 @@ impl App {
         }
         let mut seen = HashSet::new();
         Self::seed_retained_inodes(
+            &self.root_path,
             &self.root_entry,
             &roots.iter().cloned().collect(),
             &mut seen,
         );
         let mut reconciled = true;
+        let mut unverified_orphan = false;
         let mut updates = HashMap::new();
         for path in roots {
             // Depth relative to the scan root keeps the original budget;
             // unknown layouts fall back to full depth (previous behavior).
-            let base_depth = path
-                .strip_prefix(&self.root_entry.path)
-                .map(|p| p.components().count())
-                .unwrap_or(0);
+            let base_depth = Self::relative_depth(&self.root_path, &path);
             match crate::fs::scanner::rescan_entry(
                 &path,
                 self.root_entry.dev,
@@ -1893,12 +2307,33 @@ impl App {
                 }
                 Err(_) => {
                     reconciled = false;
+                    // The rescan failed, so the cached subtree stays on
+                    // screen but its totals are no longer verified. Mark it
+                    // partial; a later successful refresh replaces it and
+                    // clears the ancestors through recalc.
+                    match self.find_entry(&path) {
+                        Some(cached) => {
+                            let mut stale = cached.clone();
+                            stale.is_complete = false;
+                            // Keep this cached node marked as directly unverified so
+                            // subsequent descendant edits cannot recompute it back to complete.
+                            stale.own_incomplete = true;
+                            updates.insert(path, Some(stale));
+                        }
+                        None => unverified_orphan = true,
+                    }
                 }
             }
         }
         self.apply_tree_updates(updates);
         if !reconciled {
-            self.root_entry.has_err = true;
+            self.root_entry_mut().has_err = true;
+        }
+        if unverified_orphan {
+            // No cached entry could carry the marker, so downgrade the root.
+            let root_mut = self.root_entry_mut();
+            root_mut.is_complete = false;
+            root_mut.own_incomplete = true;
         }
         self.navigate_to_path(current_path);
         self.discard_changed_selections();
@@ -1943,6 +2378,11 @@ impl App {
             entry.disk_usage = total_disk;
             entry.reclaimable = total_reclaimable;
             entry.items_count = total_items + 1;
+            // Recompute rather than merge: replacing a failed child with a
+            // complete rescan must clear the ancestor's partial marker. A
+            // directory whose own listing failed stays partial regardless.
+            entry.is_complete =
+                !entry.own_incomplete && entry.children.iter().all(|child| child.is_complete);
             // Same newest-content rule as the full scan, reseeded from the
             // directory's own mtime: incremental updates must refresh
             // ancestor staleness in both directions, or a replaced-older
@@ -1964,13 +2404,11 @@ impl App {
 
         fn apply(
             entry: &mut FileEntry,
+            cursor: &mut PathCursor,
             updates: &mut HashMap<PathBuf, Option<FileEntry>>,
             ancestors: &HashSet<PathBuf>,
             visited: &mut usize,
         ) -> bool {
-            if updates.is_empty() {
-                return false;
-            }
             *visited += 1;
             // Capture the directory's own inode allocation before children are
             // replaced or removed; it is not derivable from the new children.
@@ -1985,32 +2423,59 @@ impl App {
                 if updates.is_empty() {
                     return true;
                 }
-                if let Some(replacement) = updates.remove(&child.path) {
+                let saved = cursor.push_entry_name(&child.name);
+                let keep = if let Some(replacement) = updates.remove(cursor.as_path()) {
                     *visited += 1;
                     changed = true;
                     if let Some(replacement) = replacement {
                         *child = replacement;
+                        true
                     } else {
-                        return false;
+                        false
                     }
-                } else if child.is_dir && ancestors.contains(&child.path) {
-                    changed |= apply(child, updates, ancestors, visited);
-                }
-                true
+                } else {
+                    if child.is_dir && ancestors.contains(cursor.as_path()) {
+                        changed |= apply(child, cursor, updates, ancestors, visited);
+                    }
+                    true
+                };
+                cursor.pop_to(saved);
+                keep
             });
             if changed {
                 recalc(entry, own_disk_usage);
             }
             changed
         }
-        let ancestors = updates
-            .keys()
-            .flat_map(|path| path.ancestors().skip(1).map(Path::to_path_buf))
-            .collect();
         let mut visited = 0;
-        apply(&mut self.root_entry, &mut updates, &ancestors, &mut visited);
+        let root_mut = self.root_entry.as_mut(&mut self.tree_epoch);
+        if let Some(root_update) = updates.remove(&self.root_path) {
+            visited += 1;
+            match root_update {
+                Some(replacement) => *root_mut = replacement,
+                None => {
+                    root_mut.is_complete = false;
+                    root_mut.own_incomplete = true;
+                    root_mut.has_err = true;
+                }
+            }
+        }
+        if !updates.is_empty() {
+            let ancestors = updates
+                .keys()
+                .flat_map(|path| path.ancestors().skip(1).map(Path::to_path_buf))
+                .collect();
+            let mut cursor = PathCursor::new(&self.root_path);
+            apply(
+                root_mut,
+                &mut cursor,
+                &mut updates,
+                &ancestors,
+                &mut visited,
+            );
+        }
         // Navigation is restored from its saved path by action callers.
-        let mut curr = &self.root_entry;
+        let mut curr: &FileEntry = &self.root_entry;
         let mut valid_depth = 0;
         for &idx in &self.path_stack {
             if let Some(child) = curr.children.get(idx) {
@@ -2034,16 +2499,13 @@ impl App {
     /// budget shrinks by that directory's level below the scan root; a zero
     /// remainder rescans that directory alone (see `ScannerOptions`).
     pub fn refresh_plan(&self) -> (PathBuf, ScannerOptions) {
-        let current_path = self.current_dir_entry().path.clone();
         if self.path_stack.is_empty() {
-            return (self.root_entry.path.clone(), self.scan_options.clone());
+            return (self.root_path.clone(), self.scan_options.clone());
         }
+        let current_path = self.current_path();
         let mut options = self.scan_options.clone();
         if let Some(max) = options.max_depth {
-            let depth = current_path
-                .strip_prefix(&self.root_entry.path)
-                .map(|p| p.components().count())
-                .unwrap_or(0);
+            let depth = Self::relative_depth(&self.root_path, &current_path);
             options.max_depth = Some(max.saturating_sub(depth));
         }
         (current_path, options)
@@ -2054,11 +2516,11 @@ impl App {
     /// a worker thread while `refresh_all` keeps the synchronous path.
     pub fn apply_refresh(&mut self, target: &Path, scanned: FileEntry) {
         self.discard_changed_selections();
-        if target == self.root_entry.path {
-            self.root_entry = scanned;
-        } else {
-            self.replace_subtree(target, scanned);
-        }
+        let current = self.current_path();
+        let saved_cursor = self.cursor_index;
+        self.replace_subtree(target, scanned);
+        self.navigate_to_path(&current);
+        self.cursor_index = saved_cursor;
         self.refresh_after_scan();
     }
 
@@ -2075,21 +2537,19 @@ impl App {
             self.refresh_ghost_info();
         }
         if self.active_view == ActiveView::ItemInfoModal {
-            let visible = self.visible_children();
-            if let Some(target) = visible.get(self.cursor_index) {
-                self.item_info = crate::fs::mount_info::get_detailed_item_info(
-                    &target.path,
-                    target.items_count,
-                    Some(target.disk_usage),
-                    self.cow && !self.imported,
-                );
-            }
+            self.load_selected_item_info();
         }
         let total = self.visible_children().len();
         if self.cursor_index >= total && total > 0 {
             self.cursor_index = total - 1;
         }
         self.set_status("⚡ Refreshed disk usage, free space & ghost details");
+    }
+
+    /// Parent scan root and device for an in-place subtree refresh so mount
+    /// boundaries stay enforced relative to the original canonical scan root.
+    pub fn refresh_parent_root(&self, target: &Path) -> Option<(PathBuf, u64)> {
+        (self.root_path != target).then(|| (self.canonical_root_path.clone(), self.root_entry.dev))
     }
 
     /// Synchronous full refresh. The event loop uses `refresh_plan` plus
@@ -2103,11 +2563,18 @@ impl App {
             return;
         }
         let (target, options) = self.refresh_plan();
+        let parent_root = self.refresh_parent_root(&target);
         let stop_signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        if let Ok(scanned) =
-            crate::fs::scanner::scan_directory_with_options(&target, None, stop_signal, options)
-        {
-            self.apply_refresh(&target, scanned);
+        if let Ok(scanned) = crate::fs::scanner::scan_subtree_with_options(
+            &target,
+            parent_root
+                .as_ref()
+                .map(|(root, dev)| (root.as_path(), *dev)),
+            None,
+            stop_signal,
+            options,
+        ) {
+            self.apply_refresh(&target, scanned.root);
         }
     }
 
@@ -2117,28 +2584,26 @@ impl App {
         self.cursor_index = 0;
         self.scroll_offset.set(0);
 
-        if target == self.root_entry.path {
+        if target == self.root_path {
             self.refresh_fs_info();
             return true;
         }
 
-        let mut curr = &self.root_entry;
-        loop {
-            let mut matched = false;
-            for (idx, child) in curr.children.iter().enumerate() {
-                if child.path == target {
-                    self.path_stack.push(idx);
-                    self.refresh_fs_info();
-                    return true;
+        if let Ok(rel) = target.strip_prefix(&self.root_path) {
+            let mut curr: &FileEntry = &self.root_entry;
+            let mut components = rel.components().peekable();
+            while let Some(comp) = components.next() {
+                if let std::path::Component::Normal(seg) = comp {
+                    let seg_bytes = seg.as_encoded_bytes();
+                    let is_last = components.peek().is_none();
+                    if let Some(idx) = curr.children.iter().position(|child| {
+                        child.name.as_os_bytes() == seg_bytes && (is_last || child.is_dir)
+                    }) {
+                        self.path_stack.push(idx);
+                        curr = &curr.children[idx];
+                        continue;
+                    }
                 }
-                if child.is_dir && target.starts_with(&child.path) {
-                    self.path_stack.push(idx);
-                    curr = child;
-                    matched = true;
-                    break;
-                }
-            }
-            if !matched {
                 break;
             }
         }
@@ -2149,29 +2614,23 @@ impl App {
 
     /// Look up the scanned FileEntry for a given target path if present in root_entry
     pub fn find_entry(&self, target: &Path) -> Option<&FileEntry> {
-        if !target.starts_with(&self.root_entry.path) {
+        let Ok(rel) = target.strip_prefix(&self.root_path) else {
             return None;
-        }
-        if target == self.root_entry.path {
-            return Some(&self.root_entry);
-        }
-        let mut curr = &self.root_entry;
-        loop {
-            let mut matched = false;
-            for child in &curr.children {
-                if child.path == target {
-                    return Some(child);
-                }
-                if child.is_dir && target.starts_with(&child.path) {
-                    curr = child;
-                    matched = true;
-                    break;
-                }
-            }
-            if !matched {
+        };
+        let mut curr: &FileEntry = &self.root_entry;
+        let mut components = rel.components().peekable();
+        while let Some(comp) = components.next() {
+            let std::path::Component::Normal(seg) = comp else {
                 return None;
-            }
+            };
+            let seg_bytes = seg.as_encoded_bytes();
+            let is_last = components.peek().is_none();
+            curr = curr
+                .children
+                .iter()
+                .find(|child| child.name.as_os_bytes() == seg_bytes && (is_last || child.is_dir))?;
         }
+        Some(curr)
     }
 }
 
@@ -2246,13 +2705,13 @@ mod reconciliation_tests {
         fs::write(fixture.path().join("old.log.1"), vec![0u8; 1000]).unwrap();
         // Non-cleanable file must never appear.
         fs::write(fixture.path().join("notes.txt"), "x").unwrap();
-        let root = crate::fs::scanner::scan_directory(
+        let scanned = crate::fs::scanner::scan_directory(
             fixture.path(),
             None,
             Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
-        let mut app = App::new(root);
+        let mut app = App::new(scanned.root_path, scanned.root);
         app.open_janitor();
         assert_eq!(app.active_view, ActiveView::Janitor);
         // At scan root the default scope is global.
@@ -2318,13 +2777,13 @@ mod reconciliation_tests {
         fs::write(chrome.join("data"), vec![0u8; 10000]).unwrap();
         fs::write(fixture.path().join("a.log"), vec![0u8; 1000]).unwrap();
         fs::write(fixture.path().join("b.log"), vec![0u8; 1000]).unwrap();
-        let root = crate::fs::scanner::scan_directory(
+        let scanned = crate::fs::scanner::scan_directory(
             fixture.path(),
             None,
             Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
-        let mut app = App::new(root);
+        let mut app = App::new(scanned.root_path, scanned.root);
         app.open_janitor();
         app.toggle_janitor_all();
         app.janitor_action(true);
@@ -2355,13 +2814,13 @@ mod reconciliation_tests {
         let sub = fixture.path().join("sub");
         fs::create_dir(&sub).unwrap();
         fs::write(sub.join("mid.txt"), vec![0u8; 1000]).unwrap();
-        let root = crate::fs::scanner::scan_directory(
+        let scanned = crate::fs::scanner::scan_directory(
             fixture.path(),
             None,
             Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
-        let mut app = App::new(root);
+        let mut app = App::new(scanned.root_path, scanned.root);
         app.open_top_files();
         assert_eq!(app.active_view, ActiveView::TopFiles);
         assert_eq!(app.top_files.len(), 3);
@@ -2390,10 +2849,10 @@ mod reconciliation_tests {
         for i in 0..60 {
             std::fs::write(dir.path().join(format!("f{i:03}")), vec![0u8; 100]).unwrap();
         }
-        let root =
+        let scanned =
             crate::fs::scanner::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)))
                 .unwrap();
-        let mut app = App::new(root);
+        let mut app = App::new(scanned.root_path, scanned.root);
         app.open_top_files();
         // Bounded heap: never more rows than the limit.
         assert_eq!(app.top_files.len(), 50);
@@ -2410,13 +2869,13 @@ mod reconciliation_tests {
     fn jump_to_missing_parent_reports_status() {
         let fixture = tempfile::tempdir().unwrap();
         std::fs::write(fixture.path().join("stay.txt"), "x").unwrap();
-        let root = crate::fs::scanner::scan_directory(
+        let scanned = crate::fs::scanner::scan_directory(
             fixture.path(),
             None,
             Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
-        let mut app = App::new(root);
+        let mut app = App::new(scanned.root_path, scanned.root);
         app.open_top_files();
         // A row no live tree path can resolve: jump fails, view stays usable.
         app.top_files.push(TopFile {
@@ -2434,13 +2893,13 @@ mod reconciliation_tests {
     #[test]
     fn kill_flow_confirms_stale_table_then_refuses_recycled_pid() {
         let fixture = tempfile::tempdir().unwrap();
-        let root = crate::fs::scanner::scan_directory(
+        let scanned = crate::fs::scanner::scan_directory(
             fixture.path(),
             None,
             Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
-        let mut app = App::new(root);
+        let mut app = App::new(scanned.root_path, scanned.root);
         // Hermetic table: sibling tests may hold deleted files under this
         // same process pid, and App::new scans them in. Without the clear,
         // `find` below can return a scanned live row instead of the pushed
@@ -2520,13 +2979,13 @@ mod reconciliation_tests {
     fn kill_through_pidfd_terminates_only_the_pinned_child() {
         use std::process::Command;
         let fixture = tempfile::tempdir().unwrap();
-        let root = crate::fs::scanner::scan_directory(
+        let scanned = crate::fs::scanner::scan_directory(
             fixture.path(),
             None,
             Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
-        let mut app = App::new(root);
+        let mut app = App::new(scanned.root_path, scanned.root);
         let mut child = Command::new("sleep")
             .arg("30")
             .spawn()
@@ -2559,10 +3018,10 @@ mod reconciliation_tests {
     #[test]
     fn kill_sigkill_and_exited_process_paths() {
         let dir = tempfile::tempdir().unwrap();
-        let root =
+        let scanned =
             crate::fs::scanner::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)))
                 .unwrap();
-        let mut app = App::new(root);
+        let mut app = App::new(scanned.root_path, scanned.root);
         // SIGKILL branch on a pinned child.
         let mut child = std::process::Command::new("sleep")
             .arg("30")
@@ -2627,14 +3086,18 @@ mod reconciliation_tests {
         }
         let target = affected.join("target");
         fs::write(&target, "x").unwrap();
-        let root = crate::fs::scanner::scan_directory(
+        let scanned = crate::fs::scanner::scan_directory(
             fixture.path(),
             None,
             Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
-        let mut app = App::new(root);
-        assert_eq!(app.root_entry.children[0].path, unrelated);
+        let mut app = App::new(scanned.root_path, scanned.root);
+        assert_eq!(
+            app.root_path
+                .join(app.root_entry.children[0].name.as_os_str()),
+            unrelated
+        );
         let visited = app.apply_tree_updates(HashMap::from([(target, None)]));
         assert_eq!(visited, 3); // root, affected directory, direct target
         let visited = app.apply_tree_updates(HashMap::from([(affected.join("missing"), None)]));
@@ -2668,13 +3131,13 @@ mod reconciliation_tests {
             for index in 0..300 {
                 fs::write(fixture.path().join(format!("file-{index}")), "x").unwrap();
             }
-            let root = crate::fs::scanner::scan_directory(
+            let scanned = crate::fs::scanner::scan_directory(
                 fixture.path(),
                 None,
                 Arc::new(AtomicBool::new(false)),
             )
             .unwrap();
-            let mut app = App::new(root);
+            let mut app = App::new(scanned.root_path, scanned.root);
             let mut limit = libc::rlimit {
                 rlim_cur: 0,
                 rlim_max: 0,
@@ -2706,10 +3169,11 @@ mod reconciliation_tests {
             let selected = app.selected_paths.iter().next().unwrap().clone();
             app.search_query = selected.file_name().unwrap().to_string_lossy().into_owned();
             // Find the exact selected row even if the search also matches a longer name.
+            let selected_name = selected.file_name().unwrap().to_string_lossy();
             app.cursor_index = app
                 .visible_children()
                 .iter()
-                .position(|entry| entry.path == selected)
+                .position(|entry| entry.name.as_str() == selected_name.as_ref())
                 .unwrap();
             app.toggle_selection();
             assert_eq!(app.selected_paths.len(), expected - 1);
@@ -2736,13 +3200,14 @@ mod reconciliation_tests {
         for index in 0..512 {
             fs::write(fixture.path().join(format!("file-{index}")), "x").unwrap();
         }
-        let root = crate::fs::scanner::scan_directory(
+        let scanned = crate::fs::scanner::scan_directory(
             fixture.path(),
             None,
             Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
-        let mut app = App::new(root);
+        let mut app = App::new(scanned.root_path, scanned.root);
+        let root_path = app.root_path.clone();
         let updates = app
             .root_entry
             .children
@@ -2756,7 +3221,7 @@ mod reconciliation_tests {
                     updated.size = 2;
                     Some(updated)
                 };
-                (entry.path.clone(), replacement)
+                (root_path.join(entry.name.as_os_str()), replacement)
             })
             .collect();
         let visited = app.apply_tree_updates(updates);
@@ -2784,8 +3249,7 @@ mod reconciliation_tests {
         // Directory inode blocks are 0 on btrfs, so inject synthetic
         // allocations to prove the accounting on every host.
         let mut child = FileEntry::new_dir(
-            "child".into(),
-            child_path.clone(),
+            "child",
             child_meta.dev(),
             child_meta.ino(),
             GhostKind::None,
@@ -2794,8 +3258,7 @@ mod reconciliation_tests {
         child.disk_usage = child_own + 8192;
         child.own_mtime_secs = 1;
         let mut root = FileEntry::new_dir(
-            "root".into(),
-            root_path.clone(),
+            "root",
             root_meta.dev(),
             root_meta.ino(),
             GhostKind::None,
@@ -2804,7 +3267,7 @@ mod reconciliation_tests {
         root.disk_usage = ROOT_OWN + child.disk_usage;
         root.children = vec![child];
 
-        let mut app = App::new(root);
+        let mut app = App::new(&root_path, root);
         let mut replacement = app.root_entry.children[0].clone();
         replacement.disk_usage = child_own + 1024;
         app.replace_subtree(Path::new(&child_path), replacement);
@@ -2830,13 +3293,13 @@ mod reconciliation_tests {
         let remaining = affected.join("remaining");
         fs::write(&removed, "gone").unwrap();
         fs::write(&remaining, "keep").unwrap();
-        let root = crate::fs::scanner::scan_directory(
+        let scanned = crate::fs::scanner::scan_directory(
             fixture.path(),
             None,
             Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
-        let mut app = App::new(root);
+        let mut app = App::new(scanned.root_path, scanned.root);
         assert!(app.navigate_to_path(&affected));
         app.select_all_visible();
         fs::remove_file(&removed).unwrap();
@@ -2847,7 +3310,7 @@ mod reconciliation_tests {
                 (remaining.clone(), "nested failure".into()),
             ]
         ));
-        assert_eq!(app.current_dir_entry().path, affected);
+        assert_eq!(app.current_path(), affected);
         assert_eq!(app.current_dir_entry().children.len(), 1);
         assert_eq!(app.root_entry.size, 4);
         assert_eq!(app.root_entry.items_count, 3);
@@ -2861,23 +3324,100 @@ mod reconciliation_tests {
         fs::create_dir(&parent).unwrap();
         let target = parent.join("target");
         fs::write(&target, "keep").unwrap();
-        let root = crate::fs::scanner::scan_directory(
+        let scanned = crate::fs::scanner::scan_directory(
             fixture.path(),
             None,
             Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
-        let mut app = App::new(root);
+        let mut app = App::new(scanned.root_path, scanned.root);
         fs::rename(&parent, fixture.path().join("original")).unwrap();
         // A symlink loop reliably fails metadata resolution even when running as root.
         std::os::unix::fs::symlink("parent", &parent).unwrap();
         assert!(!app.reconcile_after_delete_failure(fixture.path(), &[(target, "failed".into())]));
         assert!(app.root_entry.has_err);
+        assert!(
+            !app.root_entry.is_complete,
+            "an unverified rescan cannot keep exact totals"
+        );
         assert_eq!(app.root_entry.children[0].children.len(), 1);
         assert_eq!(
             fs::read_to_string(fixture.path().join("original/target")).unwrap(),
             "keep"
         );
+
+        // Once the target is readable again, refreshing it clears the
+        // partial marker even though the root's error hint stays.
+        fs::remove_file(&parent).unwrap();
+        fs::rename(fixture.path().join("original"), &parent).unwrap();
+        assert!(app.refresh_path(&parent));
+        assert!(app.root_entry.is_complete);
+    }
+
+    #[test]
+    fn failed_rescan_keeps_partial_across_descendant_mutations_until_parent_refresh() {
+        let fixture = tempfile::tempdir().unwrap();
+        let outer = fixture.path().join("outer");
+        let parent = outer.join("parent");
+        let child = parent.join("child");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(child.join("file.txt"), "keep").unwrap();
+        let scanned = crate::fs::scanner::scan_directory(
+            fixture.path(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let mut app = App::new(scanned.root_path, scanned.root);
+
+        // Fail rescan on `parent` itself (cached with `child` still present)
+        // via an ELOOP symlink at its parent `outer`.
+        fs::rename(&outer, fixture.path().join("backup")).unwrap();
+        std::os::unix::fs::symlink("outer", &outer).unwrap();
+        assert!(!app
+            .reconcile_after_delete_failure(fixture.path(), &[(parent.clone(), "failed".into())]));
+        assert!(!app.find_entry(&parent).unwrap().is_complete);
+        assert!(!app.root_entry.is_complete);
+
+        // Removing or replacing a child below `parent` must NOT restore completeness
+        // on `parent` or the root while `parent` itself remained unverified.
+        app.apply_tree_updates(HashMap::from([(child.clone(), None)]));
+        assert!(!app.find_entry(&parent).unwrap().is_complete);
+        assert!(!app.root_entry.is_complete);
+
+        fs::remove_file(&outer).unwrap();
+        fs::rename(fixture.path().join("backup"), &outer).unwrap();
+        assert!(app.refresh_path(&outer));
+        assert!(app.root_entry.is_complete);
+    }
+
+    #[test]
+    fn failed_rescan_outside_the_tree_marks_the_root_partial() {
+        let fixture = tempfile::tempdir().unwrap();
+        fs::write(fixture.path().join("keep.txt"), "x").unwrap();
+        let sibling = fixture.path().join("sibling.txt");
+        fs::write(&sibling, "y").unwrap();
+        let scanned = crate::fs::scanner::scan_directory(
+            fixture.path(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let mut app = App::new(scanned.root_path, scanned.root);
+        let loop_path = fixture.path().join("bogus");
+        std::os::unix::fs::symlink("bogus", &loop_path).unwrap();
+        // The path is absent from the tree, so no cached entry can carry the
+        // partial marker; the root must absorb it.
+        assert!(!app.reconcile_after_delete_failure(
+            fixture.path(),
+            &[(loop_path.join("inside"), "failed".into())]
+        ));
+        assert!(app.root_entry.has_err);
+        assert!(!app.root_entry.is_complete);
+        // Deleting a sibling afterwards must keep the root marked partial.
+        app.apply_tree_updates(HashMap::from([(sibling, None)]));
+        assert!(!app.root_entry.is_complete);
+        fs::remove_file(&loop_path).unwrap();
     }
 }
 
@@ -2891,24 +3431,28 @@ mod selection_limit_tests {
         for i in 0..count {
             std::fs::write(dir.path().join(format!("f{i:04}")), "x").unwrap();
         }
-        let root =
+        let scanned =
             crate::fs::scanner::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)))
                 .unwrap();
-        let app = App::new(root);
+        let app = App::new(scanned.root_path, scanned.root);
         (dir, app)
     }
 
     #[test]
     fn selection_gates_and_capture_failures() {
         let (_dir, mut app) = app_with_files(3);
-        let target = app.root_entry.children[0].path.clone();
+        let target = app
+            .root_path
+            .join(app.root_entry.children[0].name.as_os_str());
         // Re-selecting is a no-op success.
         let limit = app.selection_limit();
         assert!(app.select_path_with_limit(target.clone(), Ok(&limit)));
         assert!(app.select_path_with_limit(target.clone(), Ok(&limit)));
         // Zero budget refuses with guidance (on a not-yet-selected path).
         // All failure arms below reuse it: failures never insert selections.
-        let fresh = app.root_entry.children[1].path.clone();
+        let fresh = app
+            .root_path
+            .join(app.root_entry.children[1].name.as_os_str());
         let zero = 0usize;
         assert!(!app.select_path_with_limit(fresh.clone(), Ok(&zero)));
         // Limit errors fail closed in both entry points.
@@ -2997,10 +3541,10 @@ mod prompt_branch_tests {
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(dir.path().join("a.txt"), "aaaaaaaaaa").unwrap();
         std::fs::write(sub.join("b.txt"), "b").unwrap();
-        let root =
+        let scanned =
             crate::fs::scanner::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)))
                 .unwrap();
-        let app = App::new(root);
+        let app = App::new(scanned.root_path, scanned.root);
         (dir, app)
     }
 
@@ -3032,9 +3576,19 @@ mod prompt_branch_tests {
         assert_eq!(GhostFilterMode::GhostOnly.label(), "Ghost Files ONLY");
         let (_dir, mut app) = app_with_files();
         // Mutable descent below the root.
-        app.navigate_to_path(&app.root_entry.children[0].path.clone());
+        let child_path = app
+            .root_path
+            .join(app.root_entry.children[0].name.as_os_str());
+        app.navigate_to_path(&child_path);
         app.current_dir_entry_mut().size = 7;
         assert_eq!(app.current_dir_entry().size, 7);
+        // Non-normal components and out-of-range stack indices degrade safely.
+        assert!(app.find_entry(&app.root_path.join("../other")).is_none());
+        let saved_stack = app.path_stack.clone();
+        app.path_stack = vec![999];
+        assert_eq!(app.current_path(), app.root_path);
+        app.path_stack = saved_stack;
+        assert!(!app.navigate_to_path(&app.root_path.join("../other")));
         // Docker-tab cursor movement with fabricated rows.
         app.docker_info = docker_items();
         app.ghost_tab_index = 0;
@@ -3049,7 +3603,7 @@ mod prompt_branch_tests {
         app.cursor_to_start();
         app.cursor_to_end();
         // Scan root without a parent has nowhere to ascend.
-        app.root_entry.path = PathBuf::from("/");
+        app.root_path = PathBuf::from("/");
         app.path_stack.clear();
         assert!(app.go_up().is_none());
     }
@@ -3089,7 +3643,7 @@ mod janitor_edge_tests {
     use super::*;
     use std::sync::{atomic::AtomicBool, Arc};
 
-    fn scan(path: &Path) -> FileEntry {
+    fn scan(path: &Path) -> crate::fs::ScannedTree {
         crate::fs::scanner::scan_directory(path, None, Arc::new(AtomicBool::new(false))).unwrap()
     }
 
@@ -3109,8 +3663,8 @@ mod janitor_edge_tests {
     #[test]
     fn janitor_row_lookup_and_scope() {
         let dir = tempfile::tempdir().unwrap();
-        let root = scan(dir.path());
-        let mut app = App::new(root);
+        let tree = scan(dir.path());
+        let mut app = App::new(tree.root_path, tree.root);
         // Empty categories: any cursor resolves to None.
         assert!(app.janitor_row_at(9999).is_none());
         // Scope toggle rebuilds and resets the cursor.
@@ -3129,7 +3683,8 @@ mod janitor_edge_tests {
         std::fs::create_dir_all(&trash_files).unwrap();
         std::fs::write(trash_files.join("old.txt"), vec![0u8; 1000]).unwrap();
         std::fs::write(dir.path().join("app.log"), vec![0u8; 1000]).unwrap();
-        let mut app = App::new(scan(dir.path()));
+        let tree = scan(dir.path());
+        let mut app = App::new(tree.root_path, tree.root);
         app.open_janitor();
         // Header toggle flips its whole category both ways.
         let trash_header = (0..app.janitor_row_count())
@@ -3182,7 +3737,8 @@ mod janitor_edge_tests {
         for i in 0..300 {
             std::fs::write(dir.path().join(format!("rotated-{i}.log")), "x").unwrap();
         }
-        let mut app = App::new(scan(dir.path()));
+        let tree = scan(dir.path());
+        let mut app = App::new(tree.root_path, tree.root);
         app.open_janitor();
         app.toggle_janitor_all();
         app.janitor_action(true);
@@ -3195,7 +3751,8 @@ mod janitor_edge_tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.log"), "x").unwrap();
         std::fs::write(dir.path().join("b.log"), "x").unwrap();
-        let mut app = App::new(scan(dir.path()));
+        let tree = scan(dir.path());
+        let mut app = App::new(tree.root_path, tree.root);
         app.open_janitor();
         app.toggle_janitor_all();
         // Remove a target out from under the snapshot: fail closed.
@@ -3211,13 +3768,15 @@ mod janitor_edge_tests {
     #[test]
     fn top_files_empty_and_apparent() {
         let dir = tempfile::tempdir().unwrap();
-        let mut app = App::new(scan(dir.path()));
+        let tree = scan(dir.path());
+        let mut app = App::new(tree.root_path, tree.root);
         app.open_top_files();
         assert_ne!(app.active_view, ActiveView::TopFiles);
         assert!(app.current_status().unwrap_or("").contains("No files"));
         // Apparent-size display path for direct actions.
         std::fs::write(dir.path().join("f.txt"), vec![0u8; 100]).unwrap();
-        let mut app = App::new(scan(dir.path()));
+        let tree = scan(dir.path());
+        let mut app = App::new(tree.root_path, tree.root);
         app.apparent_size = true;
         app.open_top_files();
         app.top_file_action(false);
@@ -3231,7 +3790,7 @@ mod execution_tests {
     use super::*;
     use std::sync::{atomic::AtomicBool, Arc};
 
-    fn scanned(dir: &std::path::Path) -> FileEntry {
+    fn scanned(dir: &std::path::Path) -> crate::fs::ScannedTree {
         crate::fs::scanner::scan_directory(dir, None, Arc::new(AtomicBool::new(false))).unwrap()
     }
 
@@ -3242,7 +3801,8 @@ mod execution_tests {
         std::fs::write(dir.path().join("delete-me.txt"), "x").unwrap();
         // Scope trash into the fixture so nothing touches the real wastebin.
         let _xdg = crate::XdgGuard::set(&dir.path().join("xdg"));
-        let mut app = App::new(scanned(dir.path()));
+        let tree = scanned(dir.path());
+        let mut app = App::new(tree.root_path, tree.root);
         // Trash flow succeeds end to end.
         app.cursor_index = app
             .visible_children()
@@ -3271,7 +3831,8 @@ mod execution_tests {
     #[test]
     fn docker_prune_prompt_opens_without_daemon() {
         let dir = tempfile::tempdir().unwrap();
-        let mut app = App::new(scanned(dir.path()));
+        let tree = scanned(dir.path());
+        let mut app = App::new(tree.root_path, tree.root);
         app.prompt_docker_prune();
         assert_eq!(app.active_view, ActiveView::ConfirmModal);
         assert!(matches!(
@@ -3284,7 +3845,8 @@ mod execution_tests {
     #[test]
     fn kill_sigkill_path_and_ghost_cursor_moves() {
         let dir = tempfile::tempdir().unwrap();
-        let mut app = App::new(scanned(dir.path()));
+        let tree = scanned(dir.path());
+        let mut app = App::new(tree.root_path, tree.root);
         // Ghost cursor movement across fabricated rows.
         app.docker_info = DockerDiskInfo {
             is_available: true,
@@ -3325,7 +3887,7 @@ mod refresh_lookup_tests {
     use super::*;
     use std::sync::{atomic::AtomicBool, Arc};
 
-    fn scanned(dir: &std::path::Path) -> FileEntry {
+    fn scanned(dir: &std::path::Path) -> crate::fs::ScannedTree {
         crate::fs::scanner::scan_directory(dir, None, Arc::new(AtomicBool::new(false))).unwrap()
     }
 
@@ -3335,7 +3897,8 @@ mod refresh_lookup_tests {
         let sub = dir.path().join("sub");
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(sub.join("b.txt"), "b").unwrap();
-        let mut app = App::new(scanned(dir.path()));
+        let tree = scanned(dir.path());
+        let mut app = App::new(tree.root_path, tree.root);
         // Root refresh rescans everything.
         app.refresh_all();
         // Subtree refresh with a depth budget.
@@ -3354,14 +3917,70 @@ mod refresh_lookup_tests {
     }
 
     #[test]
+    fn completeness_propagates_through_updates_and_item_info() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("f.txt"), "x").unwrap();
+        let tree = scanned(dir.path());
+        let mut app = App::new(tree.root_path, tree.root);
+
+        let mut partial = scanned(&sub).root;
+        partial.is_complete = false;
+        app.replace_subtree(&sub, partial);
+        assert!(!app.find_entry(&sub).unwrap().is_complete);
+        assert!(
+            !app.root_entry.is_complete,
+            "partial child marks the ancestor"
+        );
+
+        app.cursor_index = app
+            .visible_children()
+            .iter()
+            .position(|e| e.name == "sub")
+            .unwrap();
+        app.open_item_info();
+        assert!(!app.item_info.as_ref().unwrap().is_complete);
+        app.cancel_modal();
+
+        app.replace_subtree(&sub, scanned(&sub).root);
+        assert!(app.find_entry(&sub).unwrap().is_complete);
+        assert!(
+            app.root_entry.is_complete,
+            "repair clears the ancestor marker"
+        );
+    }
+
+    #[test]
+    fn recalc_keeps_own_listing_failures_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        let child = sub.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join("f.txt"), "x").unwrap();
+        let tree = scanned(dir.path());
+        let mut app = App::new(tree.root_path, tree.root);
+
+        let mut partial = scanned(&sub).root;
+        partial.own_incomplete = true;
+        partial.is_complete = false;
+        app.replace_subtree(&sub, partial);
+        // A complete refresh below the truncated listing must not launder it.
+        app.replace_subtree(&child, scanned(&child).root);
+        assert!(!app.find_entry(&sub).unwrap().is_complete);
+        assert!(!app.root_entry.is_complete);
+    }
+
+    #[test]
     fn find_entry_resolves_all_shapes() {
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("sub");
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(sub.join("b.txt"), "b").unwrap();
-        let app = App::new(scanned(dir.path()));
+        let tree = scanned(dir.path());
+        let app = App::new(tree.root_path, tree.root);
         assert!(app.find_entry(Path::new("/definitely/not/here")).is_none());
-        assert!(app.find_entry(&app.root_entry.path).is_some());
+        assert!(app.find_entry(&app.root_path).is_some());
         assert!(app.find_entry(&sub.join("b.txt")).is_some());
         assert!(app.find_entry(&sub.join("missing.txt")).is_none());
     }
@@ -3372,9 +3991,11 @@ mod refresh_lookup_tests {
         let sub = dir.path().join("sub");
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(sub.join("b.txt"), "b").unwrap();
-        let mut app = App::new(scanned(dir.path()));
+        let tree = scanned(dir.path());
+        let mut app = App::new(tree.root_path, tree.root);
         assert!(app.refresh_path(&sub));
-        assert!(app.refresh_path(&app.root_entry.path.clone()));
+        let root_path = app.root_path.clone();
+        assert!(app.refresh_path(&root_path));
         assert!(!app.refresh_path(Path::new("/definitely/not/here-12345")));
     }
 
@@ -3384,12 +4005,13 @@ mod refresh_lookup_tests {
         let sub = dir.path().join("sub");
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(sub.join("b.txt"), "b").unwrap();
-        let mut app = App::new(scanned(dir.path()));
+        let tree = scanned(dir.path());
+        let mut app = App::new(tree.root_path, tree.root);
 
         // At the scan root the plan is the root itself, options untouched.
         app.scan_options.max_depth = Some(5);
         let (target, options) = app.refresh_plan();
-        assert_eq!(target, app.root_entry.path);
+        assert_eq!(target, app.root_path);
         assert_eq!(options.max_depth, Some(5));
 
         // Inside a subdirectory the budget shrinks by that level, so the
@@ -3412,10 +4034,12 @@ mod refresh_lookup_tests {
         let sub = dir.path().join("sub");
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(sub.join("b.txt"), "b").unwrap();
-        let mut app = App::new(scanned(dir.path()));
+        let tree = scanned(dir.path());
+        let mut app = App::new(tree.root_path, tree.root);
         app.cursor_index = 9999;
-        let scanned_root = scanned(dir.path());
-        app.apply_refresh(&app.root_entry.path.clone(), scanned_root);
+        let scanned_root = scanned(dir.path()).root;
+        let root_path = app.root_path.clone();
+        app.apply_refresh(&root_path, scanned_root);
         assert!(app.cursor_index < 9999, "cursor clamps after a swap");
         assert!(app
             .current_status()
@@ -3424,7 +4048,7 @@ mod refresh_lookup_tests {
 
         // A subtree swap keeps the surrounding tree intact.
         app.navigate_to_path(&sub);
-        let scanned_sub = scanned(&sub);
+        let scanned_sub = scanned(&sub).root;
         app.apply_refresh(&sub, scanned_sub);
         assert!(app.find_entry(&sub.join("b.txt")).is_some());
         assert!(app.find_entry(&dir.path().join("sub")).is_some());
@@ -3436,7 +4060,8 @@ mod refresh_lookup_tests {
         let sub = dir.path().join("sub");
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(sub.join("victim.txt"), "x").unwrap();
-        let mut app = App::new(scanned(dir.path()));
+        let tree = scanned(dir.path());
+        let mut app = App::new(tree.root_path, tree.root);
         // Fail the delete (no captured identity), then break rescans by
         // locking the whole tree: rescan reports the stale tree.
         let target = sub.join("victim.txt");
@@ -3473,7 +4098,8 @@ mod refresh_lookup_tests {
     #[test]
     fn kill_confirm_cancels_without_signalling() {
         let dir = tempfile::tempdir().unwrap();
-        let mut app = App::new(scanned(dir.path()));
+        let tree = scanned(dir.path());
+        let mut app = App::new(tree.root_path, tree.root);
         // y on a kill confirmation is a no-op by design (1/2 answer).
         app.pending_action = Some(ConfirmAction::KillProcess {
             pid: 424242,
@@ -3498,10 +4124,10 @@ mod coverage_gap_tests {
         for i in 0..count {
             std::fs::write(dir.path().join(format!("f{i:04}")), "x").unwrap();
         }
-        let root =
+        let scanned =
             crate::fs::scanner::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)))
                 .unwrap();
-        (dir, App::new(root))
+        (dir, App::new(scanned.root_path, scanned.root))
     }
 
     /// Audit M16: startup must not touch Docker or /proc, because a wedged
@@ -3543,10 +4169,10 @@ mod coverage_gap_tests {
         std::fs::create_dir_all(&trash_files).unwrap();
         std::fs::write(trash_files.join("old.txt"), vec![0u8; 1000]).unwrap();
         std::fs::write(dir.path().join("app.log"), vec![0u8; 1000]).unwrap();
-        let root =
+        let scanned =
             crate::fs::scanner::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)))
                 .unwrap();
-        let mut app = App::new(root);
+        let mut app = App::new(scanned.root_path, scanned.root);
         app.open_janitor();
         assert!(app.janitor_row_count() > 0);
         assert_eq!(app.janitor_row_at(app.janitor_row_count() + 50), None);
@@ -3605,10 +4231,10 @@ mod coverage_gap_tests {
         std::fs::write(dir.path().join("trash-me.txt"), "x").unwrap();
         std::fs::write(dir.path().join("app.log"), vec![0u8; 1000]).unwrap();
         let _xdg = crate::XdgGuard::set(&dir.path().join("xdg"));
-        let mut app = App::new(
+        let scanned =
             crate::fs::scanner::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)))
-                .unwrap(),
-        );
+                .unwrap();
+        let mut app = App::new(scanned.root_path, scanned.root);
         app.open_janitor();
         assert_eq!(app.active_view, ActiveView::Janitor);
         app.cursor_index = app
@@ -3697,16 +4323,15 @@ mod age_heatmap_tests {
         for i in 0..count {
             std::fs::write(dir.path().join(format!("f{i:04}")), "x").unwrap();
         }
-        let root =
+        let scanned =
             crate::fs::scanner::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)))
                 .unwrap();
-        (dir, App::new(root))
+        (dir, App::new(scanned.root_path, scanned.root))
     }
 
     fn aged_row(name: &str, days_old: i64) -> FileEntry {
         let mut row = FileEntry::new_file(
             name.to_string(),
-            std::path::PathBuf::from(format!("/synth/{name}")),
             100,
             100,
             false,
@@ -3728,10 +4353,10 @@ mod age_heatmap_tests {
         assert!(app.stale_only_filter);
         assert!(app.visible_children().is_empty());
         // A 200-day-old row passes; unknown mtime never does.
-        app.root_entry.children.push(aged_row("old.txt", 200));
+        app.root_entry_mut().children.push(aged_row("old.txt", 200));
         let mut unknown = aged_row("mystery.txt", 1);
         unknown.mtime_secs = 0;
-        app.root_entry.children.push(unknown);
+        app.root_entry_mut().children.push(unknown);
         let visible = app.visible_children();
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].name, "old.txt");
@@ -3750,25 +4375,25 @@ mod age_heatmap_tests {
     #[test]
     fn age_sort_orders_by_mtime() {
         let (_dir, mut app) = app_with_files(0);
-        app.root_entry.children.push(aged_row("new.txt", 1));
-        app.root_entry.children.push(aged_row("old.txt", 300));
-        app.root_entry.children.push(aged_row("mid.txt", 30));
+        app.root_entry_mut().children.push(aged_row("new.txt", 1));
+        app.root_entry_mut().children.push(aged_row("old.txt", 300));
+        app.root_entry_mut().children.push(aged_row("mid.txt", 30));
         // Unknown mtimes carry no age info: last in both directions.
         let mut unknown = aged_row("mystery.txt", 1);
         unknown.mtime_secs = 0;
-        app.root_entry.children.push(unknown);
+        app.root_entry_mut().children.push(unknown);
         app.sort_mode = SortMode::ByAgeDesc;
         let names: Vec<_> = app
             .visible_children()
             .iter()
-            .map(|e| e.name.clone())
+            .map(|e| e.name.to_string())
             .collect();
         assert_eq!(names, vec!["old.txt", "mid.txt", "new.txt", "mystery.txt"]);
         app.sort_mode = SortMode::ByAgeAsc;
         let names: Vec<_> = app
             .visible_children()
             .iter()
-            .map(|e| e.name.clone())
+            .map(|e| e.name.to_string())
             .collect();
         assert_eq!(names, vec!["new.txt", "mid.txt", "old.txt", "mystery.txt"]);
     }
@@ -3776,10 +4401,12 @@ mod age_heatmap_tests {
     #[test]
     fn subtree_refresh_updates_ancestor_mtime() {
         let (_dir, mut app) = app_with_files(1);
-        let target = app.root_entry.children[0].path.clone();
+        let target = app
+            .root_path
+            .join(app.root_entry.children[0].name.as_os_str());
         // Backdate the ancestor, then refresh the child with a newer mtime:
         // incremental updates must surface it just like a full scan.
-        app.root_entry.mtime_secs = 1;
+        app.root_entry_mut().mtime_secs = 1;
         let mut fresh = app.root_entry.children[0].clone();
         let now = now_secs();
         fresh.mtime_secs = now;
@@ -3790,12 +4417,14 @@ mod age_heatmap_tests {
     #[test]
     fn subtree_refresh_can_make_ancestor_older() {
         let (_dir, mut app) = app_with_files(1);
-        let target = app.root_entry.children[0].path.clone();
+        let target = app
+            .root_path
+            .join(app.root_entry.children[0].name.as_os_str());
         // The ancestor previously aggregated as recent; replacing its child
         // with an older one must move the aggregate down, reseeded from the
         // directory's own mtime rather than the stored maximum.
-        app.root_entry.own_mtime_secs = 1;
-        app.root_entry.mtime_secs = now_secs();
+        app.root_entry_mut().own_mtime_secs = 1;
+        app.root_entry_mut().mtime_secs = now_secs();
         let mut older = app.root_entry.children[0].clone();
         older.mtime_secs = 2;
         app.replace_subtree(&target, older);
@@ -3811,10 +4440,10 @@ mod imported_snapshot_tests {
     fn imported_app() -> (tempfile::TempDir, App) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("f.txt"), "x").unwrap();
-        let root =
+        let scanned =
             crate::fs::scanner::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)))
                 .unwrap();
-        let mut app = App::new(root);
+        let mut app = App::new(scanned.root_path, scanned.root);
         app.imported = true;
         (dir, app)
     }
@@ -3934,5 +4563,202 @@ mod imported_snapshot_tests {
             .unwrap_or("")
             .contains("disabled for imported snapshots"));
         assert!(app.pending_action.is_none());
+    }
+
+    #[test]
+    fn visible_children_and_selection_caches_reuse_and_invalidate() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.bin"), vec![1u8; 4096]).unwrap();
+        std::fs::write(dir.path().join("b.bin"), vec![2u8; 8192]).unwrap();
+        let scanned =
+            crate::fs::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+        let mut app = App::new(scanned.root_path, scanned.root);
+
+        assert_eq!(app.visible_children().len(), 2);
+        assert_eq!(app.visible_cache.borrow().as_ref().unwrap().rebuilds, 1);
+        app.cursor_down();
+        assert_eq!(app.visible_children().len(), 2);
+        assert_eq!(app.visible_cache.borrow().as_ref().unwrap().rebuilds, 1);
+
+        app.sort_mode = SortMode::ByName;
+        let names: Vec<&str> = app
+            .visible_children()
+            .into_iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(names, ["a.bin", "b.bin"]);
+        assert_eq!(app.visible_cache.borrow().as_ref().unwrap().rebuilds, 2);
+
+        app.toggle_selection();
+        let first = app.selection_summary();
+        assert_eq!(first.0, 1);
+        assert_eq!(app.selection_cache.borrow().as_ref().unwrap().rebuilds, 1);
+        assert_eq!(app.selection_summary(), first);
+        assert_eq!(app.selection_cache.borrow().as_ref().unwrap().rebuilds, 1);
+
+        app.apparent_size = true;
+        let apparent = app.selection_summary();
+        assert_eq!(apparent.0, 1);
+        assert_eq!(app.selection_cache.borrow().as_ref().unwrap().rebuilds, 2);
+        assert_eq!(app.visible_children().len(), 2);
+        assert_eq!(app.visible_cache.borrow().as_ref().unwrap().rebuilds, 3);
+
+        // Clipboard polling reports whether status changed for idle redraw control.
+        assert!(!app.poll_clipboard());
+        let job = app.begin_clipboard_job();
+        app.apply_clipboard_start("Copying...".to_string());
+        job.tx.send((job.seq, "Copied".to_string())).unwrap();
+        assert!(app.poll_clipboard());
+        assert_eq!(app.current_status(), Some("Copied"));
+
+        // In-place child edits through root_entry_mut advance tree_epoch so
+        // both visible_children and selection_summary invalidate immediately.
+        app.sort_mode = SortMode::BySizeDesc;
+        app.apparent_size = true;
+        assert_eq!(
+            app.visible_children()
+                .into_iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            ["b.bin", "a.bin"]
+        );
+        let idx_a = app
+            .root_entry
+            .children
+            .iter()
+            .position(|c| c.name == "a.bin")
+            .unwrap();
+        app.root_entry_mut().children[idx_a].size = 16384;
+        let updated_names: Vec<&str> = app
+            .visible_children()
+            .into_iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(updated_names, ["a.bin", "b.bin"]);
+        assert_eq!(app.visible_cache.borrow().as_ref().unwrap().rebuilds, 5);
+
+        app.selected_paths.insert(
+            app.root_path
+                .join(app.root_entry.children[idx_a].name.as_os_str()),
+        );
+        let before_edit = app.selection_summary();
+        app.root_entry_mut().children[idx_a].size = 20000;
+        let after_edit = app.selection_summary();
+        assert!(after_edit.1 > before_edit.1);
+
+        // Stale-only cache reuses across non-boundary seconds and invalidates
+        // cleanly when a child crosses the 180-day threshold.
+        const DAY: i64 = 86400;
+        let base_t = 1_000_000_000i64;
+        app.root_entry_mut().children[0].mtime_secs = 0;
+        app.root_entry_mut().children[1].mtime_secs = base_t;
+        let mut already_old = app.root_entry.children[0].clone();
+        already_old.name = "old.bin".into();
+        already_old.mtime_secs = base_t - 200 * DAY;
+        app.root_entry_mut().children.push(already_old);
+        let mut warmer = app.root_entry.children[0].clone();
+        warmer.name = "mid.bin".into();
+        warmer.mtime_secs = base_t - 5 * DAY;
+        app.root_entry_mut().children.push(warmer);
+
+        app.stale_only_filter = true;
+        assert_eq!(app.visible_children_at(base_t + 100 * DAY).len(), 1);
+        let stale_rebuilds = app.visible_cache.borrow().as_ref().unwrap().rebuilds;
+        assert_eq!(app.visible_children_at(base_t + 174 * DAY).len(), 1);
+        assert_eq!(
+            app.visible_cache.borrow().as_ref().unwrap().rebuilds,
+            stale_rebuilds
+        );
+        // Earliest transition across children covers 7d (mid: +2d) and 180d (+175d).
+        assert_eq!(app.next_age_transition_secs(base_t), Some(base_t + 2 * DAY));
+        assert_eq!(
+            app.next_age_transition_secs(base_t + 174 * DAY),
+            Some(base_t + 175 * DAY)
+        );
+        assert_eq!(app.visible_children_at(base_t + 175 * DAY).len(), 2);
+        assert_eq!(
+            app.visible_cache.borrow().as_ref().unwrap().rebuilds,
+            stale_rebuilds + 1
+        );
+
+        app.active_view = ActiveView::HelpModal;
+        assert_eq!(app.next_age_transition_secs(base_t), None);
+    }
+
+    #[test]
+    fn root_updates_non_utf8_paths_and_resorted_refresh_stay_consistent() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bad_dir = dir.path().join(OsStr::from_bytes(b"dir\xff"));
+        let sibling_fe = dir.path().join(OsStr::from_bytes(b"dir\xfe"));
+        let literal_fffd = dir.path().join("dir\u{FFFD}");
+        std::fs::create_dir(&bad_dir).unwrap();
+        std::fs::create_dir(&sibling_fe).unwrap();
+        std::fs::create_dir(&literal_fffd).unwrap();
+        let nested_file = bad_dir.join(OsStr::from_bytes(b"leaf\xfe.log"));
+        std::fs::write(&nested_file, vec![b'a'; 8192]).unwrap();
+
+        let scanned = crate::fs::scanner::scan_directory(
+            dir.path(),
+            None,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap();
+        let mut app = App::new(scanned.root_path, scanned.root);
+
+        // Distinct non-UTF-8 and literal U+FFFD siblings remain individually addressable.
+        assert!(app.find_entry(&bad_dir).is_some());
+        assert!(app.find_entry(&sibling_fe).is_some());
+        assert!(app.find_entry(&literal_fffd).is_some());
+        assert!(app.find_entry(&nested_file).is_some());
+
+        assert!(app.navigate_to_path(&bad_dir));
+        assert_eq!(app.current_path(), bad_dir);
+        app.open_item_info();
+        assert!(app.item_info.is_some());
+        app.active_view = ActiveView::Filesystem;
+        app.select_all_visible();
+        assert!(app.selected_paths.contains(&nested_file));
+
+        // Opening item info in an empty directory is a safe no-op.
+        let sibling_saved = app.current_path();
+        assert!(app.navigate_to_path(&sibling_fe));
+        app.open_item_info();
+        assert_eq!(app.active_view, ActiveView::Filesystem);
+        assert!(app.navigate_to_path(&sibling_saved));
+
+        // Reordered root refresh keeps path_stack synced by path rather than index.
+        let mut updated_root = scanned_tree_with_reordered_children(dir.path(), &bad_dir);
+        let root_path = app.root_path.clone();
+        app.apply_refresh(&root_path, updated_root.clone());
+        assert_eq!(app.current_path(), bad_dir);
+
+        // Root-targeted replace_subtree and missing root update both update root_entry.
+        updated_root.size = 42;
+        app.replace_subtree(&root_path, updated_root);
+        assert_eq!(app.root_entry.size, 42);
+        app.apply_tree_updates(HashMap::from([(root_path, None)]));
+        assert!(!app.root_entry.is_complete);
+        assert!(app.root_entry.has_err);
+    }
+
+    fn scanned_tree_with_reordered_children(root: &Path, keep: &Path) -> FileEntry {
+        let mut fresh = crate::fs::scanner::scan_directory(
+            root,
+            None,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap()
+        .root;
+        let idx = fresh
+            .children
+            .iter()
+            .position(|c| root.join(c.name.as_os_str()) == keep)
+            .unwrap();
+        let entry = fresh.children.remove(idx);
+        fresh.children.push(entry);
+        fresh
     }
 }

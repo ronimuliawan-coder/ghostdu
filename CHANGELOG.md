@@ -6,25 +6,70 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Entries describe the effect on the user, not the shape of the diff. Each links the pull request
-that carried it. Verification steps for anything in this file live in [`docs/QA.md`](docs/QA.md).
+that carried it.
 
 **Adding an entry:** put it under `## [Unreleased]` in the matching category, in the same pull
-request as the change. See `docs/QA.md` §6.
+request as the change (and keep the local developer QA checklist in sync).
 
 ---
 
 ## [Unreleased]
 
-Merged to `main` after the `v0.1.1` release and not yet tagged. The next tag will be the first to
-exercise the release workflow's `verify` job and `download-artifact@v8` through the publish path.
+Nothing yet.
+
+---
+
+## [0.2.0] — 2026-12-08
+
+Parallel scanning, ancestry path reconstruction, streaming diff, partial-scan reporting, bounded
+deletion traversal, and keyless build provenance.
 
 ### Added
 
-- A manual verification guide at `docs/QA.md`, and this changelog. (`docs/` is excluded from git in
-  this repository, so the guide is a local document; this changelog is tracked.)
+- Keyless SLSA build provenance attestations (`actions/attest` in `.github/workflows/release.yml`) for
+  tagged release archives, plus `sha256sum -c` and `gh attestation verify` instructions in
+  `SECURITY.md`. (#33)
+- This changelog (tracked) alongside a local developer QA checklist (untracked in `docs/`, which is
+  git-excluded in this repository). (#28)
 
 ### Fixed
 
+- Terminal setup now restores raw mode and the alternate screen per surface if interactive startup
+  fails partway through, Docker responses reject malformed or `<100` HTTP status lines instead of
+  falling back to `HTTP 0`, and Docker and deleted-open size totals use saturating addition to avoid
+  wrapping or panic. (#37)
+- Streaming `diff` preserves last-wins duplicate-path semantics and enforces strict schema,
+  field-type, and duplicate-key validation matching full deserialization; `--import` verifies
+  descendant `"path"` ancestry even when JSON object keys appear out of order, and targeted `r`
+  rescans handle `"/"` and `--cross-mounts` boundaries consistently. (#38, #41)
+- Parallel directory scans resolve bind-mount alias collisions deterministically by canonical name
+  order, unwind worker panics cleanly without stalling sibling workers, and validate `statfs` results
+  via `MaybeUninit` for Btrfs checks. (#40)
+
+- Snapshot export and import now share a streaming 128 MiB cap (`LimitedReader` / `LimitedWriter`),
+  write compact JSON via randomized staging filenames that clean up without touching existing
+  destinations on size overflow, and reject conflicting `--export`, `--import`, and `diff`
+  combinations at CLI validation. (#34)
+- `/proc/mounts` parsing now reads raw bytes and decodes octal escapes byte-wise so non-UTF-8 lines
+  and multi-byte UTF-8 mount escapes decode safely. (#34)
+- `TargetIdentity::capture` now enables `ResolveFlags::NO_SYMLINKS` so intermediate symlink
+  ancestors fail closed while trailing symlink entries remain capturable under `O_NOFOLLOW`. (#34)
+- `y` clipboard copies no longer stall the UI thread on slow or broken-pipe helpers: retries share a
+  150 ms cumulative UI budget, broken pipes reap off-thread, timed-out helpers fall back on a
+  bounded 1500 ms worker, and sequence-guarded polling avoids overwriting newer action errors. (#34)
+- Temp and editor backup patterns (`.tmp`, `.temp`, `.bak`, `.swp`, `~`, `.#`) now classify as
+  `RECHECK` rather than `SAFE`, `SystemSnapshot` badges read `🔒 SNAPSHOT` (`🔒 SNAP` in narrow
+  columns) distinct from `📦 SNAP`, `cli_tests::import_headless_prints_loaded_tree` runs
+  deterministically under a PTY, and AUR `PKGBUILD` maintainer metadata is updated. (#34)
+
+- Directory totals from a truncated scan no longer look complete. A scan stopped by `--depth`, a
+  mount boundary, a bind-mount alias, an unreadable subtree, or a failed delete reconciliation now
+  marks every affected directory and its ancestors as partial; the item panel and `--summary` say
+  so, and a later successful refresh clears the marker. Exported snapshots carry the flag under
+  format version 2, so **format-1 snapshots cannot be upgraded in place**: rescan the live path
+  with `--export` to produce a new v2 baseline (if the directory changed or disappeared, historical
+  v1 state cannot be converted); `--import` and `diff` fail on format-1 files with the existing
+  clear version error instead of presenting partial totals as complete. (#31)
 - Deleting a deeply nested directory no longer aborts the process. The destructive walk was
   recursive, holding a stack frame per level, and a deep enough tree overflowed the stack — with
   `panic = "abort"` in release that is a fatal signal mid-deletion, so no result was returned and
@@ -43,7 +88,30 @@ exercise the release workflow's `verify` job and `download-artifact@v8` through 
 
 ### Changed
 
-- Commit-message law allows exactly one attribution trailer: Dependabot's machine sign-off
+- **Breaking snapshot format (`EXPORT_FORMAT_VERSION` 1 → 2):** snapshots now record per-node
+  completeness (`is_complete`); format-1 files cannot be converted in place because `--import` and
+  `diff` reject v1 snapshots with a clear version error, so users must rescan the live path with
+  `--export` to create a fresh v2 baseline. (#31)
+- **Parallel directory scanning and stack-backed classification:** directory traversal now runs
+  across 2–8 scoped worker threads using `fstatat` metadata reads and single-pass stack-segment path
+  classification without per-entry path vector allocations. (#40)
+- **Ancestry path reconstruction (`FileEntry` 160 → 128 B):** removed per-node stored paths in favor
+  of compact 16-byte `EntryName` values (preserving raw non-UTF-8 bytes when needed) and
+  root-anchored `PathCursor` reconstruction, cutting peak RSS on large scans (~36–47% measured on
+  `/usr` and `/home`) while keeping v2 JSON snapshot `"path"` output and `diff` compatible. (#41)
+- **Single-pass streaming `diff`:** `ghostdu diff` now streams snapshot JSON in a single pass against
+  one compact path-to-size map instead of loading two entry trees into memory, and computes
+  `Delta::change` in `i128` to avoid `u64` wrapping above `2^63` bytes. (#38)
+- **Cached UI summaries and binary-search truncation:** `App` caches visible/selection summaries
+  across cursor moves and redraws with age-tier boundary tracking, idle 100 ms polling avoids
+  redundant redraws, and width truncation uses binary search over grapheme byte boundaries. (#39)
+- **Dependencies and CI/release automation:** upgraded `ratatui` `0.30` and `crossterm` `0.29`
+  together (#24), updated `clap` `4.6.9` → `4.6.10` (#32) plus routine Cargo and GitHub Actions
+  dependency waves (#17–#21, #25), added `workflow_dispatch` dry-run and strict archive `verify`
+  checks to `.github/workflows/release.yml` (#24), ran CI across pull requests targeting any base
+  branch (#30), and pinned `cargo-tarpaulin` `0.37.6` (`--locked`) plus `rust-toolchain.toml`
+  channel selection in CI (#42).
+- **Commit-message law:** allows exactly one attribution trailer: Dependabot's machine sign-off
   `Signed-off-by: dependabot[bot] <support@github.com>`. GitHub credits only the commit author and
   `Co-authored-by:` trailers, so that line cannot alter the contributor list. Every other trailer
   remains rejected, and `Co-authored-by:` remains forbidden for all identities. (#26)
@@ -66,9 +134,6 @@ Deletion-guardrail integrity, a safe Docker prune, and a non-blocking refresh.
 - Dependabot configuration: weekly Cargo and GitHub Actions updates, minor and patch grouped so a
   routine wave is one pull request, with the toolchain deliberately left out because the Cargo
   ecosystem cannot see `rust-toolchain.toml`. (#16)
-- Manual dispatch for the release workflow, with `publish` gated to tag pushes only, plus a
-  `verify` job that checksums, lists and extracts both archives and runs `--version` before
-  anything is published. (#24)
 
 ### Changed
 
@@ -143,31 +208,10 @@ First release: Btrfs CoW sharing and AUR packaging on top of the feature roadmap
 
 ---
 
-## Not yet released, on `main`
-
-Commits merged after `v0.1.1` that are not part of a tag:
-
-| Change | PR |
-| --- | --- |
-| Dependabot maintenance wave (Cargo and GitHub Actions) | #17–#21, #25 |
-| ratatui 0.30 and crossterm 0.29 upgraded together, since the two cannot land separately | #24 |
-| Release workflow: manual dry run, `--repo` fix, and two review-found gaps closed | #24 |
-| History rewrite removing attribution trailers, with the source-tarball checksum rebound | — |
-| Deletion-path safety: bounded traversal, durable trash, visible fallback cause | #27 |
-| Commit-message law: Dependabot machine sign-off allowed | #26 |
-
-The next tag will be the first to exercise the release workflow's `verify` job and
-`download-artifact@v8` through the publish path.
-
----
-
 ## Recorded limitations
 
-Known and tracked, not bugs to re-report. Detail in `docs/QA.md` §7.
+Known and tracked, not bugs to re-report.
 
-- Directory totals can be incomplete at a `--depth` cap, a skipped mount, or a cycle, and are not
-  yet qualified in the UI.
-- Snapshot import has no size cap, and `diff` holds two trees in memory.
-- The scanner is single-threaded; parallelization is benchmark-gated.
+- Snapshot export, import, and streaming `diff` are each capped at 128 MiB per input (`diff` retains
+  only a compact path-to-size map for the `before` snapshot while streaming `after`).
 - `--exclude` matches substrings only, with no glob or negation support.
-- `y` waits for the clipboard tool to exit, briefly occupying the UI thread.
