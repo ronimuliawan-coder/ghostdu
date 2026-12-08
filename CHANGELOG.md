@@ -29,6 +29,18 @@ alongside `download-artifact@v8` through the publish path.
 
 ### Fixed
 
+- Terminal setup now restores raw mode and the alternate screen per surface if interactive startup
+  fails partway through, Docker responses reject malformed or `<100` HTTP status lines instead of
+  falling back to `HTTP 0`, and Docker and deleted-open size totals use saturating addition to avoid
+  wrapping or panic. (#37)
+- Streaming `diff` preserves last-wins duplicate-path semantics and enforces strict schema,
+  field-type, and duplicate-key validation matching full deserialization; `--import` verifies
+  descendant `"path"` ancestry even when JSON object keys appear out of order, and targeted `r`
+  rescans handle `"/"` and `--cross-mounts` boundaries consistently. (#38, #41)
+- Parallel directory scans resolve bind-mount alias collisions deterministically by canonical name
+  order, unwind worker panics cleanly without stalling sibling workers, and validate `statfs` results
+  via `MaybeUninit` for Btrfs checks. (#40)
+
 - Snapshot export and import now share a streaming 128 MiB cap (`LimitedReader` / `LimitedWriter`),
   write compact JSON via randomized staging filenames that clean up without touching existing
   destinations on size overflow, and reject conflicting `--export`, `--import`, and `diff`
@@ -68,6 +80,20 @@ alongside `download-artifact@v8` through the publish path.
   reason, instead of hiding it whenever any item failed. (#27)
 
 ### Changed
+
+- **Parallel directory scanning and stack-backed classification:** directory traversal now runs
+  across 2–8 scoped worker threads using `fstatat` metadata reads and single-pass stack-segment path
+  classification without per-entry path vector allocations. (#40)
+- **Ancestry path reconstruction (`FileEntry` 160 → 128 B):** removed per-node stored paths in favor
+  of compact 16-byte `EntryName` values (preserving raw non-UTF-8 bytes when needed) and
+  root-anchored `PathCursor` reconstruction, cutting peak RSS on large scans (~36–47% measured on
+  `/usr` and `/home`) while keeping v2 JSON snapshot `"path"` output and `diff` compatible. (#41)
+- **Single-pass streaming `diff`:** `ghostdu diff` now streams snapshot JSON in a single pass against
+  one compact path-to-size map instead of loading two entry trees into memory, and computes
+  `Delta::change` in `i128` to avoid `u64` wrapping above `2^63` bytes. (#38)
+- **Cached UI summaries and binary-search truncation:** `App` caches visible/selection summaries
+  across cursor moves and redraws with age-tier boundary tracking, idle 100 ms polling avoids
+  redundant redraws, and width truncation uses binary search over grapheme byte boundaries. (#39)
 
 - Dependency patch bump: `clap` 4.6.9 → 4.6.10 (`clap_builder` 4.6.7 → 4.6.10). (#32)
 - Commit-message law allows exactly one attribution trailer: Dependabot's machine sign-off
@@ -193,6 +219,6 @@ The next tag will be the first to exercise the release workflow's `verify` job a
 
 Known and tracked, not bugs to re-report.
 
-- Snapshot export and import are capped at 128 MiB; `diff` still holds two trees in memory.
-- The scanner is single-threaded; parallelization is benchmark-gated.
+- Snapshot export, import, and streaming `diff` are each capped at 128 MiB per input (`diff` retains
+  only a compact path-to-size map for the `before` snapshot while streaming `after`).
 - `--exclude` matches substrings only, with no glob or negation support.
