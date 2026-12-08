@@ -66,8 +66,10 @@ deletion traversal, and keyless build provenance.
   mount boundary, a bind-mount alias, an unreadable subtree, or a failed delete reconciliation now
   marks every affected directory and its ancestors as partial; the item panel and `--summary` say
   so, and a later successful refresh clears the marker. Exported snapshots carry the flag under
-  format version 2, so **format-1 exports must be re-exported**: importing one fails with the
-  existing clear version error instead of presenting partial totals as complete. (#31)
+  format version 2, so **format-1 snapshots cannot be upgraded in place**: rescan the live path
+  with `--export` to produce a new v2 baseline (if the directory changed or disappeared, historical
+  v1 state cannot be converted); `--import` and `diff` fail on format-1 files with the existing
+  clear version error instead of presenting partial totals as complete. (#31)
 - Deleting a deeply nested directory no longer aborts the process. The destructive walk was
   recursive, holding a stack frame per level, and a deep enough tree overflowed the stack — with
   `panic = "abort"` in release that is a fatal signal mid-deletion, so no result was returned and
@@ -87,9 +89,9 @@ deletion traversal, and keyless build provenance.
 ### Changed
 
 - **Breaking snapshot format (`EXPORT_FORMAT_VERSION` 1 → 2):** snapshots now record per-node
-  completeness (`is_complete`); format-1 exports must be re-exported because `--import` and `diff`
-  reject v1 snapshots with a clear version error instead of treating partial totals as complete.
-  (#31)
+  completeness (`is_complete`); format-1 files cannot be converted in place because `--import` and
+  `diff` reject v1 snapshots with a clear version error, so users must rescan the live path with
+  `--export` to create a fresh v2 baseline. (#31)
 - **Parallel directory scanning and stack-backed classification:** directory traversal now runs
   across 2–8 scoped worker threads using `fstatat` metadata reads and single-pass stack-segment path
   classification without per-entry path vector allocations. (#40)
@@ -132,9 +134,6 @@ Deletion-guardrail integrity, a safe Docker prune, and a non-blocking refresh.
 - Dependabot configuration: weekly Cargo and GitHub Actions updates, minor and patch grouped so a
   routine wave is one pull request, with the toolchain deliberately left out because the Cargo
   ecosystem cannot see `rust-toolchain.toml`. (#16)
-- Manual dispatch for the release workflow, with `publish` gated to tag pushes only, plus a
-  `verify` job that checksums, lists and extracts both archives and runs `--version` before
-  anything is published. (#24)
 
 ### Changed
 
