@@ -1,6 +1,12 @@
-use crate::ui::app::{ActiveView, App, ClipboardGateState, ClipboardJobHandle, ConfirmAction};
+use crate::ui::app::{
+    ActiveClipboardAttempt, ActiveView, App, ClipboardGateState, ClipboardJobHandle, ConfirmAction,
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClipboardOutcome {
@@ -8,6 +14,7 @@ enum ClipboardOutcome {
     Pending,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChildWait {
     Exited(bool),
     TimedOut,
@@ -19,15 +26,20 @@ enum SpawnOutcome {
     Cancelled,
 }
 
+fn stop_attempt(attempt: ActiveClipboardAttempt, blocking: bool) {
+    attempt.stop_writer.store(true, Ordering::Release);
+    if let Some(child) = attempt.child {
+        terminate_and_reap(child, blocking);
+    }
+}
+
 fn reap_slot_child(gate: &std::sync::Mutex<ClipboardGateState>, seq: u64, blocking: bool) {
     let stale = {
         let mut guard = gate.lock().expect("clipboard gate poisoned");
-        (guard.seq == seq)
-            .then(|| guard.active_child.take())
-            .flatten()
+        (guard.seq == seq).then(|| guard.active.take()).flatten()
     };
-    if let Some(child) = stale {
-        terminate_and_reap(child, blocking);
+    if let Some(attempt) = stale {
+        stop_attempt(attempt, blocking);
     }
 }
 
@@ -36,7 +48,7 @@ fn poll_child_slot(
     seq: u64,
     write_rx: &crossbeam_channel::Receiver<bool>,
     timeout: std::time::Duration,
-    cancel: &std::sync::atomic::AtomicBool,
+    cancel: &AtomicBool,
     blocking_reap: bool,
 ) -> ChildWait {
     let deadline = std::time::Instant::now() + timeout;
@@ -53,21 +65,33 @@ fn poll_child_slot(
         }
         {
             let mut guard = gate.lock().expect("clipboard gate poisoned");
-            if cancel.load(std::sync::atomic::Ordering::Acquire) || guard.seq != seq {
-                let stale = (guard.seq == seq)
-                    .then(|| guard.active_child.take())
-                    .flatten();
+            if cancel.load(Ordering::Acquire) || guard.seq != seq {
+                let stale = (guard.seq == seq).then(|| guard.active.take()).flatten();
                 drop(guard);
-                if let Some(child) = stale {
-                    terminate_and_reap(child, blocking_reap);
+                if let Some(attempt) = stale {
+                    stop_attempt(attempt, blocking_reap);
                 }
                 return ChildWait::TimedOut;
             }
-            if let Some(ref mut child) = guard.active_child {
-                if let Ok(Some(status)) = child.try_wait() {
-                    guard.active_child = None;
-                    return ChildWait::Exited(status.success());
+            let mut finished_ok = false;
+            if let Some(ref mut attempt) = guard.active {
+                attempt.write_ok |= write_ok;
+                if let Some(ref mut child) = attempt.child {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        attempt.child = None;
+                        if !status.success() {
+                            let failed = guard.active.take().unwrap();
+                            drop(guard);
+                            stop_attempt(failed, blocking_reap);
+                            return ChildWait::Exited(false);
+                        }
+                    }
                 }
+                finished_ok = attempt.child.is_none() && attempt.write_ok;
+            }
+            if finished_ok {
+                guard.active = None;
+                return ChildWait::Exited(true);
             }
         }
         if std::time::Instant::now() >= deadline {
@@ -93,7 +117,7 @@ fn await_or_reap_slot(
     seq: u64,
     write_rx: &crossbeam_channel::Receiver<bool>,
     timeout: std::time::Duration,
-    cancel: &std::sync::atomic::AtomicBool,
+    cancel: &AtomicBool,
 ) -> bool {
     match poll_child_slot(gate, seq, write_rx, timeout, cancel, true) {
         ChildWait::Exited(ok) => ok,
@@ -105,21 +129,23 @@ fn await_or_reap_slot(
 }
 
 /// Atomically verifies that `seq` is still the active job and spawns `tool`
-/// under `gate`, pushing `stdin` on a dedicated writer thread so payloads
-/// exceeding the OS pipe buffer never block the UI thread.
+/// under `gate`, driving `stdin` via non-blocking writes bounded by
+/// `stop_writer` so neither full pipes nor descendant readers wedge the UI or
+/// worker thread.
 fn spawn_with_gate(
     gate: &std::sync::Mutex<ClipboardGateState>,
     seq: u64,
-    cancel: &std::sync::atomic::AtomicBool,
+    cancel: &AtomicBool,
     tool: &str,
     args: &[&str],
-    payload: &std::sync::Arc<[u8]>,
+    payload: &Arc<[u8]>,
 ) -> SpawnOutcome {
     use std::io::Write;
+    use std::os::fd::AsRawFd;
     use std::process::{Command, Stdio};
 
     let mut guard = gate.lock().expect("clipboard gate poisoned");
-    if cancel.load(std::sync::atomic::Ordering::Acquire) || guard.seq != seq {
+    if cancel.load(Ordering::Acquire) || guard.seq != seq {
         return SpawnOutcome::Cancelled;
     }
     let Ok(mut child) = Command::new(tool)
@@ -133,13 +159,37 @@ fn spawn_with_gate(
     };
     let (write_tx, write_rx) = crossbeam_channel::bounded(1);
     let mut stdin = child.stdin.take().expect("piped stdin present");
-    let bytes = std::sync::Arc::clone(payload);
+    let bytes = Arc::clone(payload);
+    let stop_writer = Arc::new(AtomicBool::new(false));
+    let writer_stop = Arc::clone(&stop_writer);
     std::thread::spawn(move || {
-        let ok = stdin.write_all(&bytes).is_ok();
+        let fd = stdin.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, flags.max(0) | libc::O_NONBLOCK) };
+        let mut written = 0usize;
+        while written < bytes.len() && !writer_stop.load(Ordering::Acquire) {
+            match stdin.write(&bytes[written..]) {
+                Ok(n) => written += n,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let _ = unsafe { libc::poll(&mut pfd, 1, 20) };
+                }
+                Err(_) => break,
+            }
+        }
+        let ok = written == bytes.len();
         drop(stdin);
         let _ = write_tx.send(ok);
     });
-    guard.active_child = Some(child);
+    guard.active = Some(ActiveClipboardAttempt {
+        child: Some(child),
+        stop_writer,
+        write_ok: false,
+    });
     SpawnOutcome::Running(write_rx)
 }
 
@@ -1637,7 +1687,61 @@ mod key_jump_tests {
         );
         assert!(start.elapsed() < Duration::from_millis(500));
 
-        // 2b. Oversized (> pipe buffer) payload against a child that leaves
+        // 2b. Oversized (> pipe buffer) payload against a child that closes stdin
+        // and exits 0 does not report Copied prematurely; the fallback gets the full payload.
+        let early_dir = tempfile::tempdir().unwrap();
+        let early_marker = early_dir.path().join("early-exit.txt");
+        let early_cmd = format!("cat > \"{}\"", early_marker.display());
+        let early_handle = fx.app.begin_clipboard_job();
+        let early_outcome = copy_to_clipboard_with(
+            &target,
+            &large_payload,
+            &[
+                ("sh", &["-c", "exec 0<&-; exit 0"]),
+                ("sh", &["-c", &early_cmd]),
+            ],
+            Duration::from_millis(250),
+            Duration::from_millis(250),
+            early_handle,
+        )
+        .unwrap();
+        assert_eq!(early_outcome, ClipboardOutcome::Copied);
+        assert_eq!(
+            std::fs::read_to_string(&early_marker).unwrap().len(),
+            large_payload.len()
+        );
+
+        // 2c. Descendant retaining stdin after direct child exits stops the
+        // non-blocking writer promptly on supersession or timeout instead of wedging.
+        let desc_handle = fx.app.begin_clipboard_job();
+        let desc_payload: Arc<[u8]> = Arc::from(large_payload.as_bytes());
+        let desc_rx = match spawn_with_gate(
+            &desc_handle.gate,
+            desc_handle.seq,
+            &desc_handle.cancel,
+            "sh",
+            &["-c", "sleep 2 <&0 >/dev/null 2>&1 & exit 0"],
+            &desc_payload,
+        ) {
+            SpawnOutcome::Running(rx) => rx,
+            _ => panic!("expected Running for descendant pipe test"),
+        };
+        assert_eq!(
+            poll_child_slot(
+                &desc_handle.gate,
+                desc_handle.seq,
+                &desc_rx,
+                Duration::from_millis(30),
+                &desc_handle.cancel,
+                false,
+            ),
+            ChildWait::TimedOut
+        );
+        // Superseding stops the stuck writer immediately even while descendant keeps pipe open.
+        let _next_job = fx.app.begin_clipboard_job();
+        assert_eq!(desc_rx.recv_timeout(Duration::from_millis(250)), Ok(false));
+
+        // 2d. Oversized (> pipe buffer) payload against a child that leaves
         // stdin open without reading returns Pending without freezing the UI
         // thread, kills the stalled child on background timeout, and recovers.
         let stall_dir = tempfile::tempdir().unwrap();
@@ -1802,7 +1906,11 @@ mod key_jump_tests {
             .unwrap();
         let fallback_gate = Arc::new(Mutex::new(ClipboardGateState {
             seq: 1,
-            active_child: Some(stale_child),
+            active: Some(ActiveClipboardAttempt {
+                child: Some(stale_child),
+                stop_writer: Arc::new(AtomicBool::new(false)),
+                write_ok: false,
+            }),
         }));
         {
             fallback_gate.lock().unwrap().seq = 2;
@@ -1879,7 +1987,11 @@ mod key_jump_tests {
             .unwrap();
         let cancel_gate = Arc::new(Mutex::new(ClipboardGateState {
             seq: cancel_job.seq,
-            active_child: Some(child),
+            active: Some(ActiveClipboardAttempt {
+                child: Some(child),
+                stop_writer: Arc::new(AtomicBool::new(false)),
+                write_ok: false,
+            }),
         }));
         let (_wtx1, wrx1) = crossbeam_channel::bounded(1);
         finish_clipboard_in_background(
@@ -1908,7 +2020,11 @@ mod key_jump_tests {
             .unwrap();
         let gate2 = Arc::new(Mutex::new(ClipboardGateState {
             seq: 1,
-            active_child: Some(child2),
+            active: Some(ActiveClipboardAttempt {
+                child: Some(child2),
+                stop_writer: Arc::new(AtomicBool::new(false)),
+                write_ok: false,
+            }),
         }));
         let (_wtx2, wrx2) = crossbeam_channel::bounded(1);
         let trigger_file = dir2.path().join("cancel-now");

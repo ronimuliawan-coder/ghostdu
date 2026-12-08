@@ -203,10 +203,16 @@ mod tracked_root {
     }
 }
 
+pub(crate) struct ActiveClipboardAttempt {
+    pub(crate) child: Option<std::process::Child>,
+    pub(crate) stop_writer: Arc<AtomicBool>,
+    pub(crate) write_ok: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct ClipboardGateState {
     pub(crate) seq: u64,
-    pub(crate) active_child: Option<std::process::Child>,
+    pub(crate) active: Option<ActiveClipboardAttempt>,
 }
 
 pub(crate) type ClipboardGate = Arc<std::sync::Mutex<ClipboardGateState>>;
@@ -222,6 +228,7 @@ pub use tracked_root::TrackedRoot;
 
 pub struct App {
     pub root_path: PathBuf,
+    canonical_root_path: PathBuf,
     pub root_entry: TrackedRoot,
     /// Scan flags in effect; refreshes reuse them so CLI options persist.
     pub scan_options: ScannerOptions,
@@ -382,6 +389,11 @@ fn hash_paths_fingerprint(paths: &HashSet<PathBuf>) -> u64 {
 impl App {
     pub fn new(root_path: impl Into<PathBuf>, root_entry: FileEntry) -> Self {
         let root_path = root_path.into();
+        // Capture the canonical opening root once so later symlink replacement
+        // on disk cannot redefine the subtree mount-boundary anchor.
+        let canonical_root_path = root_path
+            .canonicalize()
+            .unwrap_or_else(|_| root_path.clone());
         // Startup deliberately does NOT query Docker or /proc: those are only
         // needed by the Ghost Inspector, and a wedged Docker daemon would
         // otherwise stall the first frame by up to its 4s read timeout (or
@@ -394,6 +406,7 @@ impl App {
 
         Self {
             root_path,
+            canonical_root_path,
             root_entry: TrackedRoot::new(root_entry),
             scan_options: ScannerOptions::default(),
             path_stack: Vec::new(),
@@ -463,16 +476,19 @@ impl App {
         self.clipboard_seq = self.clipboard_seq.wrapping_add(1);
         let cancel = Arc::new(AtomicBool::new(false));
         self.clipboard_cancel = Some(Arc::clone(&cancel));
-        let stale_child = {
+        let stale = {
             let mut gate = self.clipboard_gate.lock().expect("clipboard gate poisoned");
             gate.seq = self.clipboard_seq;
-            gate.active_child.take()
+            gate.active.take()
         };
-        if let Some(mut child) = stale_child {
-            let _ = child.kill();
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
+        if let Some(attempt) = stale {
+            attempt.stop_writer.store(true, Ordering::Release);
+            if let Some(mut child) = attempt.child {
+                let _ = child.kill();
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
         }
         ClipboardJobHandle {
             seq: self.clipboard_seq,
@@ -2531,9 +2547,9 @@ impl App {
     }
 
     /// Parent scan root and device for an in-place subtree refresh so mount
-    /// boundaries stay enforced relative to the original scan root.
+    /// boundaries stay enforced relative to the original canonical scan root.
     pub fn refresh_parent_root(&self, target: &Path) -> Option<(PathBuf, u64)> {
-        (self.root_path != target).then(|| (self.root_path.clone(), self.root_entry.dev))
+        (self.root_path != target).then(|| (self.canonical_root_path.clone(), self.root_entry.dev))
     }
 
     /// Synchronous full refresh. The event loop uses `refresh_plan` plus

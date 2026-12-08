@@ -11,13 +11,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 #[allow(dead_code)]
 pub struct ScanProgress {
     pub files_scanned: u64,
     pub bytes_scanned: u64,
     pub current_path: PathBuf,
     pub is_finished: bool,
+    /// True once an alias collision triggered the canonical single-threaded
+    /// retry pass and progress counters restarted for that pass.
+    pub is_retrying: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -159,6 +162,7 @@ fn emit_progress_if_due(
     total_files: u64,
     bytes_scanned: u64,
     current_path: &Path,
+    is_retrying: bool,
 ) {
     if total_files.is_multiple_of(200) {
         if let Some(ref tx) = progress_tx {
@@ -171,6 +175,7 @@ fn emit_progress_if_due(
                         bytes_scanned,
                         current_path: current_path.to_path_buf(),
                         is_finished: false,
+                        is_retrying,
                     });
                 }
             }
@@ -295,6 +300,7 @@ struct ParallelScanCtx<'a> {
     files_counter: &'a AtomicU64,
     bytes_counter: &'a AtomicU64,
     last_progress: &'a Mutex<Option<Instant>>,
+    retrying: AtomicBool,
 }
 
 impl<'a> ParallelScanCtx<'a> {
@@ -308,6 +314,7 @@ impl<'a> ParallelScanCtx<'a> {
             files_counter: self.files_counter,
             bytes_counter: self.bytes_counter,
             last_progress: self.last_progress,
+            is_retrying: self.retrying.load(Ordering::Relaxed),
         }
     }
 }
@@ -321,6 +328,7 @@ struct ScanDirCtx<'a> {
     files_counter: &'a AtomicU64,
     bytes_counter: &'a AtomicU64,
     last_progress: &'a Mutex<Option<Instant>>,
+    is_retrying: bool,
 }
 
 fn should_descend_dir(ctx: &ScanDirCtx<'_>, path: &Path, dev: u64, depth: usize) -> bool {
@@ -332,7 +340,14 @@ fn should_descend_dir(ctx: &ScanDirCtx<'_>, path: &Path, dev: u64, depth: usize)
 fn record_scanned_item(ctx: &ScanDirCtx<'_>, disk_usage: u64, path: &Path) {
     let files = ctx.files_counter.fetch_add(1, Ordering::Relaxed) + 1;
     let bytes = ctx.bytes_counter.fetch_add(disk_usage, Ordering::Relaxed) + disk_usage;
-    emit_progress_if_due(ctx.progress_tx, ctx.last_progress, files, bytes, path);
+    emit_progress_if_due(
+        ctx.progress_tx,
+        ctx.last_progress,
+        files,
+        bytes,
+        path,
+        ctx.is_retrying,
+    );
 }
 
 fn scan_one_dir(dir_path: &Path, depth: usize, ctx: &ScanDirCtx<'_>) -> ScannedEntries {
@@ -605,14 +620,11 @@ pub fn scan_directory(
 
 pub(crate) fn crossed_ancestor_mount(
     canonical_target: &Path,
-    session_root: &Path,
+    canonical_session_root: &Path,
     mount_points: &HashSet<PathBuf>,
 ) -> bool {
-    let canonical_root = session_root
-        .canonicalize()
-        .unwrap_or_else(|_| session_root.to_path_buf());
     for anc in canonical_target.ancestors() {
-        if anc == canonical_root {
+        if anc == canonical_session_root {
             return false;
         }
         if mount_points.contains(anc) {
@@ -631,10 +643,10 @@ pub fn scan_directory_with_options(
     scan_subtree_with_options(root_path, None, progress_tx, stop_signal, options)
 }
 
-/// Scans `root_path`, or a subtree beneath `parent_root = Some((session_root,
-/// session_dev))`. Subtree refreshes preserve the opening scan's mount
-/// boundary so refreshing inside a skipped mount placeholder cannot cross
-/// into that mount without `cross_mounts`.
+/// Scans `root_path`, or a subtree beneath a fixed canonical opening boundary
+/// `parent_root = Some((canonical_session_root, session_dev))`. Rejects
+/// restricted refreshes whose resolved path leaves `canonical_session_root`,
+/// preventing symlink-redirected roots from entering replacement mounts.
 pub fn scan_subtree_with_options(
     root_path: &Path,
     parent_root: Option<(&Path, u64)>,
@@ -665,6 +677,13 @@ pub fn scan_subtree_with_options(
 
     let (root_dev, target_crossed) = match parent_root {
         Some((session_root, session_dev)) if !options.cross_mounts => {
+            if !canonical.starts_with(session_root) {
+                return Err(format!(
+                    "Refresh target {} is outside scan root {}",
+                    canonical.display(),
+                    session_root.display()
+                ));
+            }
             let crossed = target_dev != session_dev
                 || crossed_ancestor_mount(&canonical, session_root, &mount_points);
             (session_dev, crossed)
@@ -675,6 +694,7 @@ pub fn scan_subtree_with_options(
     let files_counter = AtomicU64::new(0);
     let bytes_counter = AtomicU64::new(0);
     let last_progress = Mutex::new(None);
+    let mut is_retrying = false;
 
     // A crossed mount point or zero depth budget lists the directory alone.
     if !target_crossed && options.max_depth != Some(0) {
@@ -692,6 +712,7 @@ pub fn scan_subtree_with_options(
             files_counter: &files_counter,
             bytes_counter: &bytes_counter,
             last_progress: &last_progress,
+            retrying: AtomicBool::new(false),
         };
 
         let root_ancestors = Arc::new(AncestorNode {
@@ -735,6 +756,7 @@ pub fn scan_subtree_with_options(
             &mut all_nodes,
             &ctx,
         );
+        is_retrying = ctx.retrying.load(Ordering::Relaxed);
     } else {
         // The root's own totals cover none of its children.
         root_entry.is_complete = false;
@@ -746,6 +768,7 @@ pub fn scan_subtree_with_options(
             bytes_scanned: bytes_counter.load(Ordering::Relaxed),
             current_path: canonical.clone(),
             is_finished: true,
+            is_retrying,
         });
     }
 
@@ -769,12 +792,22 @@ fn finalize_parallel_tree(
     ctx: &ParallelScanCtx<'_>,
 ) {
     if ctx.alias_collision.load(Ordering::Acquire) {
-        // Clear partial counters from the aborted parallel pass so progress
-        // events and final totals reflect the single canonical recursive pass.
+        // Clear partial counters from the aborted parallel pass and emit an
+        // explicit retry transition so the UI never displays a silent backward jump.
         ctx.files_counter.store(0, Ordering::Relaxed);
         ctx.bytes_counter.store(0, Ordering::Relaxed);
+        ctx.retrying.store(true, Ordering::Relaxed);
         if let Ok(mut last) = ctx.last_progress.lock() {
             *last = None;
+        }
+        if let Some(ref tx) = ctx.progress_tx {
+            let _ = tx.send(ScanProgress {
+                files_scanned: 0,
+                bytes_scanned: 0,
+                current_path: canonical.to_path_buf(),
+                is_finished: false,
+                is_retrying: true,
+            });
         }
         let mut seen_inodes = HashSet::new();
         seen_inodes.insert((root_meta.dev(), root_meta.ino()));
@@ -887,6 +920,7 @@ pub(crate) fn rescan_entry(
             files_counter: &dummy_files,
             bytes_counter: &dummy_bytes,
             last_progress: &dummy_last,
+            is_retrying: false,
         };
         // Targeted refresh of an already-scanned path: the target itself
         // was scanned, so only its rediscoved descendants are filtered.
@@ -1391,6 +1425,7 @@ mod coverage_tests {
             files_counter: &files_counter,
             bytes_counter: &bytes_counter,
             last_progress: &last_progress,
+            is_retrying: false,
         };
 
         // Unlinking between read_dir and entry.metadata() exercises the real
@@ -1740,6 +1775,8 @@ mod race_tests {
         let bytes_counter = AtomicU64::new(0);
         let last_progress = Mutex::new(None);
         let stop = AtomicBool::new(false);
+        let (prog_tx, prog_rx) = unbounded();
+        let progress_opt = Some(prog_tx);
 
         let ctx = ParallelScanCtx {
             root_dev: root_meta.dev(),
@@ -1750,11 +1787,12 @@ mod race_tests {
             any_hardlink: AtomicBool::new(false),
             next_dir_id: AtomicUsize::new(1),
             pending: AtomicUsize::new(0),
-            progress_tx: &None,
+            progress_tx: &progress_opt,
             stop_signal: &stop,
             files_counter: &files_counter,
             bytes_counter: &bytes_counter,
             last_progress: &last_progress,
+            retrying: AtomicBool::new(false),
         };
 
         // Self-ancestor inode stops traversal as a cycle without marking alias collision.
@@ -1768,6 +1806,13 @@ mod race_tests {
             .dirs
             .iter()
             .any(|(id, d)| d.name == "a" && id.is_none() && !d.is_complete));
+
+        // Simulate a higher parallel progress event before fallback resets counters.
+        files_counter.store(200, Ordering::Relaxed);
+        emit_progress_if_due(&progress_opt, &last_progress, 200, 9999, dir.path(), false);
+        let initial_prog = prog_rx.try_recv().unwrap();
+        assert!(!initial_prog.is_retrying);
+        assert_eq!(initial_prog.files_scanned, 200);
 
         // Pre-populated sibling inode triggers canonical serial fallback via finalize_parallel_tree.
         ctx.seen_dirs.insert(sub_a_meta.dev(), sub_a_meta.ino());
@@ -1786,6 +1831,10 @@ mod race_tests {
         let mut root_entry = make_dir_node(EntryName::from("root"), dir.path(), &root_meta);
         let mut nodes = vec![Some(raw_alias)];
         finalize_parallel_tree(dir.path(), &root_meta, &mut root_entry, &mut nodes, &ctx);
+        let retry_prog = prog_rx.try_recv().unwrap();
+        assert!(retry_prog.is_retrying);
+        assert_eq!((retry_prog.files_scanned, retry_prog.bytes_scanned), (0, 0));
+        assert!(ctx.retrying.load(Ordering::Relaxed));
         assert_eq!(root_entry.size, 4096);
         assert_eq!(files_counter.load(Ordering::Relaxed), 4);
         assert_eq!(
@@ -1832,18 +1881,22 @@ mod race_tests {
     #[test]
     fn subtree_scan_enforces_parent_mount_boundaries() {
         let dir = tempfile::tempdir().unwrap();
-        let sub = dir.path().join("sub");
+        let scan_root = dir.path().join("scan").canonicalize().unwrap_or_else(|_| {
+            std::fs::create_dir_all(dir.path().join("scan")).unwrap();
+            dir.path().join("scan").canonicalize().unwrap()
+        });
+        let sub = scan_root.join("sub");
         let nested = sub.join("nested");
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(sub.join("inside.bin"), vec![1u8; 4096]).unwrap();
 
-        let root_meta = fs::symlink_metadata(dir.path()).unwrap();
+        let root_meta = fs::symlink_metadata(&scan_root).unwrap();
         let other_dev = root_meta.dev().wrapping_add(1);
 
         // Mismatched root device without cross_mounts stops at the placeholder.
         let blocked = scan_subtree_with_options(
             &sub,
-            Some((dir.path(), other_dev)),
+            Some((&scan_root, other_dev)),
             None,
             Arc::new(AtomicBool::new(false)),
             ScannerOptions::default(),
@@ -1855,7 +1908,7 @@ mod race_tests {
         // With cross_mounts enabled the same subtree scans its contents.
         let allowed = scan_subtree_with_options(
             &sub,
-            Some((dir.path(), other_dev)),
+            Some((&scan_root, other_dev)),
             None,
             Arc::new(AtomicBool::new(false)),
             ScannerOptions {
@@ -1867,16 +1920,41 @@ mod race_tests {
         assert_eq!(allowed.root.children.len(), 2);
         assert!(allowed.root.is_complete);
 
-        let canon_sub = sub.canonicalize().unwrap();
-        let canon_nested = nested.canonicalize().unwrap();
+        // Redirecting the saved opening root to another location fails closed.
+        let redirected = dir.path().join("external");
+        let redirected_sub = redirected.join("sub");
+        std::fs::create_dir_all(&redirected_sub).unwrap();
+        std::fs::write(redirected_sub.join("outside.bin"), "x").unwrap();
+        std::fs::remove_dir_all(&scan_root).unwrap();
+        std::os::unix::fs::symlink(&redirected, &scan_root).unwrap();
+        let err = scan_subtree_with_options(
+            &sub,
+            Some((&scan_root, root_meta.dev())),
+            None,
+            Arc::new(AtomicBool::new(false)),
+            ScannerOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("outside scan root"));
+
+        let canon_sub = redirected.canonicalize().unwrap().join("sub");
+        let canon_nested = canon_sub.join("nested");
         let mut mounts = HashSet::from([canon_sub.clone()]);
-        assert!(crossed_ancestor_mount(&canon_nested, dir.path(), &mounts));
+        assert!(crossed_ancestor_mount(
+            &canon_nested,
+            &redirected.canonicalize().unwrap(),
+            &mounts
+        ));
         assert!(!crossed_ancestor_mount(
             &canon_nested,
             Path::new("/unrelated-root-path"),
             &HashSet::new()
         ));
         mounts.clear();
-        assert!(!crossed_ancestor_mount(&canon_nested, dir.path(), &mounts));
+        assert!(!crossed_ancestor_mount(
+            &canon_nested,
+            &redirected.canonicalize().unwrap(),
+            &mounts
+        ));
     }
 }

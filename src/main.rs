@@ -361,6 +361,7 @@ where
         bytes_scanned: 0,
         current_path: target.to_path_buf(),
         is_finished: false,
+        is_retrying: false,
     };
 
     let scan_start = Instant::now();
