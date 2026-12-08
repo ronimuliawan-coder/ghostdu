@@ -52,9 +52,17 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Read toolchain channel
+        id: toolchain
+        run: |
+          channel="$(python3 -c "import tomllib; print(tomllib.load(open('rust-toolchain.toml', 'rb'))['toolchain']['channel'])")"
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
       - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
           components: rustfmt, clippy
 
       - name: Rust Cache
@@ -84,20 +92,33 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Read toolchain channel
+        id: toolchain
+        run: |
+          channel="$(python3 -c "import tomllib; print(tomllib.load(open('rust-toolchain.toml', 'rb'))['toolchain']['channel'])")"
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
       - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # Pin the exact cargo-tarpaulin version verified against the 100% gate:
+      # minor/patch releases can shift multi-line attribution and fail an
+      # otherwise unchanged revision, and unpinned installs bypass the cache
+      # whenever crates.io publishes a newer release.
       - name: Install cargo-tarpaulin
-        run: cargo install cargo-tarpaulin --locked
+        run: cargo install cargo-tarpaulin --version 0.37.6 --locked
 
       # The live-pty session hangs under ptrace instrumentation, so it is
       # skipped here; scripted driver tests cover the same arms, and the pty
       # test still runs under `cargo test` above. Line coverage is an
       # arch-independent metric, so the gate runs on x86_64 only.
       - name: Run coverage gate
-        run: cargo tarpaulin --all-targets --fail-under 100
+        run: cargo tarpaulin --all-targets --locked --fail-under 100
         env:
           GHOSTDU_SKIP_PTY: "1"
