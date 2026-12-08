@@ -117,7 +117,7 @@ fn bind_mount_boundaries_and_ancestor_cycles() {
         assert!(cycle.children.is_empty());
         assert!(!cycle.is_complete, "an inode alias is not descended");
     }
-    // Failure reconciliation must keep the original scan's mount exclusions.
+    // Failure reconciliation and in-place refresh must keep the original scan's mount exclusions.
     for target in [&bind, &ancestor, &other_device] {
         let tree = scan_directory_with_options(
             &root,
@@ -141,7 +141,78 @@ fn bind_mount_boundaries_and_ancestor_cycles() {
             .unwrap()
             .children
             .is_empty());
+
+        // Pressing `r` inside a skipped mount placeholder must stay blocked without --cross-mounts.
+        assert!(app.navigate_to_path(target));
+        app.refresh_all();
+        assert_eq!(app.root_entry.size, 7);
+        assert!(app.current_dir_entry().children.is_empty());
+        assert!(!app.current_dir_entry().is_complete);
     }
+
+    // With --cross-mounts enabled, in-place refresh inside mount subtrees scans normally.
+    for target in [&bind, &other_device] {
+        let opts = ScannerOptions {
+            cross_mounts: true,
+            ..Default::default()
+        };
+        let tree = scan_directory_with_options(
+            &root,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            opts.clone(),
+        )
+        .unwrap();
+        let mut app = ghostdu::ui::App::new(tree.root_path, tree.root);
+        app.scan_options = opts;
+        assert!(app.navigate_to_path(target));
+        app.refresh_all();
+        assert_eq!(app.root_entry.size, 21);
+        assert_eq!(app.current_dir_entry().children.len(), 1);
+        assert!(app.current_dir_entry().is_complete);
+    }
+
+    // Redirecting the opening root to a same-device bind mount after scan fails
+    // restricted subtree refreshes instead of entering the replacement mount.
+    let orig_root = fixture.path().join("orig-scan");
+    let orig_sub = orig_root.join("sub");
+    fs::create_dir_all(&orig_sub).unwrap();
+    fs::write(orig_sub.join("orig"), b"abc").unwrap();
+    let redirect_src = fixture.path().join("redirect-src");
+    fs::create_dir_all(redirect_src.join("sub")).unwrap();
+    fs::write(redirect_src.join("sub/replaced"), b"1234567890").unwrap();
+    let replacement = fixture.path().join("replacement-mnt");
+    fs::create_dir_all(&replacement).unwrap();
+    assert!(Command::new("mount")
+        .arg("--bind")
+        .arg(&redirect_src)
+        .arg(&replacement)
+        .status()
+        .unwrap()
+        .success());
+    let orig_tree = scan_directory_with_options(
+        &orig_root,
+        None,
+        Arc::new(AtomicBool::new(false)),
+        ScannerOptions::default(),
+    )
+    .unwrap();
+    let mut redirect_app = ghostdu::ui::App::new(orig_tree.root_path, orig_tree.root);
+    assert!(redirect_app.navigate_to_path(&orig_sub));
+    fs::remove_dir_all(&orig_root).unwrap();
+    std::os::unix::fs::symlink(&replacement, &orig_root).unwrap();
+    redirect_app.refresh_all();
+    assert_eq!(redirect_app.root_entry.size, 3);
+    assert!(redirect_app
+        .current_dir_entry()
+        .children
+        .iter()
+        .all(|entry| entry.name == "orig"));
+    assert!(Command::new("umount")
+        .arg(&replacement)
+        .status()
+        .unwrap()
+        .success());
     // Removal must reject both mount points and ancestors containing mounted data.
     for target in [&root, &bind, &ancestor, &other_device] {
         let trash_result = ghostdu::ops::move_to_trash(&[target]);

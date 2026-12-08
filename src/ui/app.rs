@@ -203,10 +203,32 @@ mod tracked_root {
     }
 }
 
+pub(crate) struct ActiveClipboardAttempt {
+    pub(crate) child: Option<std::process::Child>,
+    pub(crate) stop_writer: Arc<AtomicBool>,
+    pub(crate) write_ok: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct ClipboardGateState {
+    pub(crate) seq: u64,
+    pub(crate) active: Option<ActiveClipboardAttempt>,
+}
+
+pub(crate) type ClipboardGate = Arc<std::sync::Mutex<ClipboardGateState>>;
+
+pub(crate) struct ClipboardJobHandle {
+    pub(crate) seq: u64,
+    pub(crate) tx: crossbeam_channel::Sender<(u64, String)>,
+    pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) gate: ClipboardGate,
+}
+
 pub use tracked_root::TrackedRoot;
 
 pub struct App {
     pub root_path: PathBuf,
+    canonical_root_path: PathBuf,
     pub root_entry: TrackedRoot,
     /// Scan flags in effect; refreshes reuse them so CLI options persist.
     pub scan_options: ScannerOptions,
@@ -283,6 +305,7 @@ pub struct App {
     clipboard_seq: u64,
     clipboard_status_seq: u64,
     clipboard_cancel: Option<Arc<AtomicBool>>,
+    clipboard_gate: ClipboardGate,
     tree_epoch: u64,
     visible_cache: RefCell<Option<VisibleChildrenCache>>,
     selection_cache: RefCell<Option<SelectionSummaryCache>>,
@@ -366,6 +389,11 @@ fn hash_paths_fingerprint(paths: &HashSet<PathBuf>) -> u64 {
 impl App {
     pub fn new(root_path: impl Into<PathBuf>, root_entry: FileEntry) -> Self {
         let root_path = root_path.into();
+        // Capture the canonical opening root once so later symlink replacement
+        // on disk cannot redefine the subtree mount-boundary anchor.
+        let canonical_root_path = root_path
+            .canonicalize()
+            .unwrap_or_else(|_| root_path.clone());
         // Startup deliberately does NOT query Docker or /proc: those are only
         // needed by the Ghost Inspector, and a wedged Docker daemon would
         // otherwise stall the first frame by up to its 4s read timeout (or
@@ -378,6 +406,7 @@ impl App {
 
         Self {
             root_path,
+            canonical_root_path,
             root_entry: TrackedRoot::new(root_entry),
             scan_options: ScannerOptions::default(),
             path_stack: Vec::new(),
@@ -430,28 +459,43 @@ impl App {
             clipboard_seq: 0,
             clipboard_status_seq: 0,
             clipboard_cancel: None,
+            clipboard_gate: Arc::new(std::sync::Mutex::new(ClipboardGateState::default())),
             tree_epoch: 0,
             visible_cache: RefCell::new(None),
             selection_cache: RefCell::new(None),
         }
     }
 
-    /// Cancels any active background clipboard worker and issues a fresh
-    /// sequence token + channel handle for the latest `y` press.
-    pub(crate) fn begin_clipboard_job(
-        &mut self,
-    ) -> (
-        u64,
-        crossbeam_channel::Sender<(u64, String)>,
-        Arc<AtomicBool>,
-    ) {
+    /// Cancels any active background clipboard worker, terminates any in-flight
+    /// clipboard child process under the gate, and issues a fresh
+    /// job handle for the latest `y` press.
+    pub(crate) fn begin_clipboard_job(&mut self) -> ClipboardJobHandle {
         if let Some(prev) = self.clipboard_cancel.take() {
-            prev.store(true, Ordering::Relaxed);
+            prev.store(true, Ordering::Release);
         }
         self.clipboard_seq = self.clipboard_seq.wrapping_add(1);
         let cancel = Arc::new(AtomicBool::new(false));
         self.clipboard_cancel = Some(Arc::clone(&cancel));
-        (self.clipboard_seq, self.clipboard_tx.clone(), cancel)
+        let stale = {
+            let mut gate = self.clipboard_gate.lock().expect("clipboard gate poisoned");
+            gate.seq = self.clipboard_seq;
+            gate.active.take()
+        };
+        if let Some(attempt) = stale {
+            attempt.stop_writer.store(true, Ordering::Release);
+            if let Some(mut child) = attempt.child {
+                let _ = child.kill();
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+        }
+        ClipboardJobHandle {
+            seq: self.clipboard_seq,
+            tx: self.clipboard_tx.clone(),
+            cancel,
+            gate: Arc::clone(&self.clipboard_gate),
+        }
     }
 
     pub(crate) fn apply_clipboard_start(&mut self, status: String) {
@@ -2271,6 +2315,9 @@ impl App {
                         Some(cached) => {
                             let mut stale = cached.clone();
                             stale.is_complete = false;
+                            // Keep this cached node marked as directly unverified so
+                            // subsequent descendant edits cannot recompute it back to complete.
+                            stale.own_incomplete = true;
                             updates.insert(path, Some(stale));
                         }
                         None => unverified_orphan = true,
@@ -2284,7 +2331,9 @@ impl App {
         }
         if unverified_orphan {
             // No cached entry could carry the marker, so downgrade the root.
-            self.root_entry_mut().is_complete = false;
+            let root_mut = self.root_entry_mut();
+            root_mut.is_complete = false;
+            root_mut.own_incomplete = true;
         }
         self.navigate_to_path(current_path);
         self.discard_changed_selections();
@@ -2406,6 +2455,7 @@ impl App {
                 Some(replacement) => *root_mut = replacement,
                 None => {
                     root_mut.is_complete = false;
+                    root_mut.own_incomplete = true;
                     root_mut.has_err = true;
                 }
             }
@@ -2496,6 +2546,12 @@ impl App {
         self.set_status("⚡ Refreshed disk usage, free space & ghost details");
     }
 
+    /// Parent scan root and device for an in-place subtree refresh so mount
+    /// boundaries stay enforced relative to the original canonical scan root.
+    pub fn refresh_parent_root(&self, target: &Path) -> Option<(PathBuf, u64)> {
+        (self.root_path != target).then(|| (self.canonical_root_path.clone(), self.root_entry.dev))
+    }
+
     /// Synchronous full refresh. The event loop uses `refresh_plan` plus
     /// `apply_refresh` instead, so the scan runs off the UI thread; this stays
     /// the synchronous reference for the same behavior and is what the
@@ -2507,10 +2563,17 @@ impl App {
             return;
         }
         let (target, options) = self.refresh_plan();
+        let parent_root = self.refresh_parent_root(&target);
         let stop_signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        if let Ok(scanned) =
-            crate::fs::scanner::scan_directory_with_options(&target, None, stop_signal, options)
-        {
+        if let Ok(scanned) = crate::fs::scanner::scan_subtree_with_options(
+            &target,
+            parent_root
+                .as_ref()
+                .map(|(root, dev)| (root.as_path(), *dev)),
+            None,
+            stop_signal,
+            options,
+        ) {
             self.apply_refresh(&target, scanned.root);
         }
     }
@@ -3292,9 +3355,48 @@ mod reconciliation_tests {
     }
 
     #[test]
+    fn failed_rescan_keeps_partial_across_descendant_mutations_until_parent_refresh() {
+        let fixture = tempfile::tempdir().unwrap();
+        let outer = fixture.path().join("outer");
+        let parent = outer.join("parent");
+        let child = parent.join("child");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(child.join("file.txt"), "keep").unwrap();
+        let scanned = crate::fs::scanner::scan_directory(
+            fixture.path(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let mut app = App::new(scanned.root_path, scanned.root);
+
+        // Fail rescan on `parent` itself (cached with `child` still present)
+        // via an ELOOP symlink at its parent `outer`.
+        fs::rename(&outer, fixture.path().join("backup")).unwrap();
+        std::os::unix::fs::symlink("outer", &outer).unwrap();
+        assert!(!app
+            .reconcile_after_delete_failure(fixture.path(), &[(parent.clone(), "failed".into())]));
+        assert!(!app.find_entry(&parent).unwrap().is_complete);
+        assert!(!app.root_entry.is_complete);
+
+        // Removing or replacing a child below `parent` must NOT restore completeness
+        // on `parent` or the root while `parent` itself remained unverified.
+        app.apply_tree_updates(HashMap::from([(child.clone(), None)]));
+        assert!(!app.find_entry(&parent).unwrap().is_complete);
+        assert!(!app.root_entry.is_complete);
+
+        fs::remove_file(&outer).unwrap();
+        fs::rename(fixture.path().join("backup"), &outer).unwrap();
+        assert!(app.refresh_path(&outer));
+        assert!(app.root_entry.is_complete);
+    }
+
+    #[test]
     fn failed_rescan_outside_the_tree_marks_the_root_partial() {
         let fixture = tempfile::tempdir().unwrap();
         fs::write(fixture.path().join("keep.txt"), "x").unwrap();
+        let sibling = fixture.path().join("sibling.txt");
+        fs::write(&sibling, "y").unwrap();
         let scanned = crate::fs::scanner::scan_directory(
             fixture.path(),
             None,
@@ -3311,6 +3413,9 @@ mod reconciliation_tests {
             &[(loop_path.join("inside"), "failed".into())]
         ));
         assert!(app.root_entry.has_err);
+        assert!(!app.root_entry.is_complete);
+        // Deleting a sibling afterwards must keep the root marked partial.
+        app.apply_tree_updates(HashMap::from([(sibling, None)]));
         assert!(!app.root_entry.is_complete);
         fs::remove_file(&loop_path).unwrap();
     }
@@ -4500,9 +4605,9 @@ mod imported_snapshot_tests {
 
         // Clipboard polling reports whether status changed for idle redraw control.
         assert!(!app.poll_clipboard());
-        let (seq, tx, _cancel) = app.begin_clipboard_job();
+        let job = app.begin_clipboard_job();
         app.apply_clipboard_start("Copying...".to_string());
-        tx.send((seq, "Copied".to_string())).unwrap();
+        job.tx.send((job.seq, "Copied".to_string())).unwrap();
         assert!(app.poll_clipboard());
         assert_eq!(app.current_status(), Some("Copied"));
 

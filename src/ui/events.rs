@@ -1,6 +1,12 @@
-use crate::ui::app::{ActiveView, App, ConfirmAction};
+use crate::ui::app::{
+    ActiveClipboardAttempt, ActiveView, App, ClipboardGateState, ClipboardJobHandle, ConfirmAction,
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClipboardOutcome {
@@ -8,23 +14,85 @@ enum ClipboardOutcome {
     Pending,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChildWait {
     Exited(bool),
     TimedOut,
 }
 
-fn wait_child_bounded(
-    child: &mut std::process::Child,
+enum SpawnOutcome {
+    Running(crossbeam_channel::Receiver<bool>),
+    Missing,
+    Cancelled,
+}
+
+fn stop_attempt(attempt: ActiveClipboardAttempt, blocking: bool) {
+    attempt.stop_writer.store(true, Ordering::Release);
+    if let Some(child) = attempt.child {
+        terminate_and_reap(child, blocking);
+    }
+}
+
+fn reap_slot_child(gate: &std::sync::Mutex<ClipboardGateState>, seq: u64, blocking: bool) {
+    let stale = {
+        let mut guard = gate.lock().expect("clipboard gate poisoned");
+        (guard.seq == seq).then(|| guard.active.take()).flatten()
+    };
+    if let Some(attempt) = stale {
+        stop_attempt(attempt, blocking);
+    }
+}
+
+fn poll_child_slot(
+    gate: &std::sync::Mutex<ClipboardGateState>,
+    seq: u64,
+    write_rx: &crossbeam_channel::Receiver<bool>,
     timeout: std::time::Duration,
-    cancel: &std::sync::atomic::AtomicBool,
+    cancel: &AtomicBool,
+    blocking_reap: bool,
 ) -> ChildWait {
     let deadline = std::time::Instant::now() + timeout;
+    let mut write_ok = false;
     loop {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return ChildWait::TimedOut;
+        if !write_ok {
+            if let Ok(ok) = write_rx.try_recv() {
+                if !ok {
+                    reap_slot_child(gate, seq, blocking_reap);
+                    return ChildWait::Exited(false);
+                }
+                write_ok = true;
+            }
         }
-        if let Ok(Some(status)) = child.try_wait() {
-            return ChildWait::Exited(status.success());
+        {
+            let mut guard = gate.lock().expect("clipboard gate poisoned");
+            if cancel.load(Ordering::Acquire) || guard.seq != seq {
+                let stale = (guard.seq == seq).then(|| guard.active.take()).flatten();
+                drop(guard);
+                if let Some(attempt) = stale {
+                    stop_attempt(attempt, blocking_reap);
+                }
+                return ChildWait::TimedOut;
+            }
+            let mut finished_ok = false;
+            if let Some(ref mut attempt) = guard.active {
+                attempt.write_ok |= write_ok;
+                if let Some(ref mut child) = attempt.child {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        attempt.child = None;
+                        if !status.success() {
+                            let failed = guard.active.take().unwrap();
+                            drop(guard);
+                            stop_attempt(failed, blocking_reap);
+                            return ChildWait::Exited(false);
+                        }
+                    }
+                }
+                finished_ok = attempt.child.is_none() && attempt.write_ok;
+            }
+            if finished_ok {
+                guard.active = None;
+                return ChildWait::Exited(true);
+            }
         }
         if std::time::Instant::now() >= deadline {
             return ChildWait::TimedOut;
@@ -44,68 +112,128 @@ fn terminate_and_reap(mut child: std::process::Child, blocking: bool) {
     }
 }
 
-fn await_or_reap(
-    mut child: std::process::Child,
+fn await_or_reap_slot(
+    gate: &std::sync::Mutex<ClipboardGateState>,
+    seq: u64,
+    write_rx: &crossbeam_channel::Receiver<bool>,
     timeout: std::time::Duration,
-    cancel: &std::sync::atomic::AtomicBool,
+    cancel: &AtomicBool,
 ) -> bool {
-    match wait_child_bounded(&mut child, timeout, cancel) {
+    match poll_child_slot(gate, seq, write_rx, timeout, cancel, true) {
         ChildWait::Exited(ok) => ok,
         ChildWait::TimedOut => {
-            terminate_and_reap(child, true);
+            reap_slot_child(gate, seq, true);
             false
         }
     }
 }
 
-fn spawn_and_write_clipboard(
+/// Atomically verifies that `seq` is still the active job and spawns `tool`
+/// under `gate`, driving `stdin` via non-blocking writes bounded by
+/// `stop_writer` so neither full pipes nor descendant readers wedge the UI or
+/// worker thread.
+fn spawn_with_gate(
+    gate: &std::sync::Mutex<ClipboardGateState>,
+    seq: u64,
+    cancel: &AtomicBool,
     tool: &str,
     args: &[&str],
-    text: &str,
-    blocking_reap: bool,
-) -> Option<std::process::Child> {
+    payload: &Arc<[u8]>,
+) -> SpawnOutcome {
     use std::io::Write;
+    use std::os::fd::AsRawFd;
     use std::process::{Command, Stdio};
 
-    let mut child = Command::new(tool)
+    let mut guard = gate.lock().expect("clipboard gate poisoned");
+    if cancel.load(Ordering::Acquire) || guard.seq != seq {
+        return SpawnOutcome::Cancelled;
+    }
+    let Ok(mut child) = Command::new(tool)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
-    let wrote = child
-        .stdin
-        .take()
-        .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
-    if !wrote {
-        terminate_and_reap(child, blocking_reap);
-        return None;
-    }
-    Some(child)
+    else {
+        return SpawnOutcome::Missing;
+    };
+    let (write_tx, write_rx) = crossbeam_channel::bounded(1);
+    let mut stdin = child.stdin.take().expect("piped stdin present");
+    let bytes = Arc::clone(payload);
+    let stop_writer = Arc::new(AtomicBool::new(false));
+    let writer_stop = Arc::clone(&stop_writer);
+    std::thread::spawn(move || {
+        let fd = stdin.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, flags.max(0) | libc::O_NONBLOCK) };
+        let mut written = 0usize;
+        while written < bytes.len() && !writer_stop.load(Ordering::Acquire) {
+            match stdin.write(&bytes[written..]) {
+                Ok(n) => written += n,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let _ = unsafe { libc::poll(&mut pfd, 1, 20) };
+                }
+                Err(_) => break,
+            }
+        }
+        let ok = written == bytes.len();
+        drop(stdin);
+        let _ = write_tx.send(ok);
+    });
+    guard.active = Some(ActiveClipboardAttempt {
+        child: Some(child),
+        stop_writer,
+        write_ok: false,
+    });
+    SpawnOutcome::Running(write_rx)
 }
 
 struct PendingClipboardJob {
     target: PathBuf,
-    payload: String,
+    payload: std::sync::Arc<[u8]>,
     remaining: Vec<(String, Vec<String>)>,
     bg_timeout: std::time::Duration,
     seq: u64,
     tx: crossbeam_channel::Sender<(u64, String)>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    gate: std::sync::Arc<std::sync::Mutex<ClipboardGateState>>,
 }
 
-fn finish_clipboard_in_background(child: std::process::Child, job: PendingClipboardJob) {
-    let mut copied = await_or_reap(child, job.bg_timeout, &job.cancel);
-    if !copied && !job.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+fn finish_clipboard_in_background(
+    write_rx: crossbeam_channel::Receiver<bool>,
+    job: PendingClipboardJob,
+) {
+    let mut copied = await_or_reap_slot(&job.gate, job.seq, &write_rx, job.bg_timeout, &job.cancel);
+    if !copied && !job.cancel.load(std::sync::atomic::Ordering::Acquire) {
         for (tool, args) in &job.remaining {
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let Some(next) = spawn_and_write_clipboard(tool, &arg_refs, &job.payload, true) else {
-                continue;
-            };
-            copied = await_or_reap(next, job.bg_timeout, &job.cancel);
-            if copied || job.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
+            match spawn_with_gate(
+                &job.gate,
+                job.seq,
+                &job.cancel,
+                tool,
+                &arg_refs,
+                &job.payload,
+            ) {
+                SpawnOutcome::Missing => continue,
+                SpawnOutcome::Cancelled => break,
+                SpawnOutcome::Running(next_rx) => {
+                    copied = await_or_reap_slot(
+                        &job.gate,
+                        job.seq,
+                        &next_rx,
+                        job.bg_timeout,
+                        &job.cancel,
+                    );
+                    if copied || job.cancel.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -121,24 +249,30 @@ fn finish_clipboard_in_background(child: std::process::Child, job: PendingClipbo
 /// missing-compositor errors synchronously without blocking). If a helper exceeds
 /// `ui_timeout`, return `Pending` and finish with a bounded background wait +
 /// fallback chain that reports its final status back to `App`.
-#[allow(clippy::too_many_arguments)]
 fn copy_to_clipboard_with(
     target: &std::path::Path,
     text: &str,
     attempts: &[(&str, &[&str])],
     ui_timeout: std::time::Duration,
     bg_timeout: std::time::Duration,
-    seq: u64,
-    tx: crossbeam_channel::Sender<(u64, String)>,
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    job_handle: ClipboardJobHandle,
 ) -> std::io::Result<ClipboardOutcome> {
+    let ClipboardJobHandle {
+        seq,
+        tx,
+        cancel,
+        gate,
+    } = job_handle;
+    let payload: std::sync::Arc<[u8]> = std::sync::Arc::from(text.as_bytes());
     let ui_deadline = std::time::Instant::now() + ui_timeout;
     for (idx, &(tool, args)) in attempts.iter().enumerate() {
-        let Some(mut child) = spawn_and_write_clipboard(tool, args, text, false) else {
-            continue;
+        let write_rx = match spawn_with_gate(&gate, seq, &cancel, tool, args, &payload) {
+            SpawnOutcome::Missing => continue,
+            SpawnOutcome::Cancelled => return Ok(ClipboardOutcome::Pending),
+            SpawnOutcome::Running(rx) => rx,
         };
         let remaining_ui = ui_deadline.saturating_duration_since(std::time::Instant::now());
-        match wait_child_bounded(&mut child, remaining_ui, &cancel) {
+        match poll_child_slot(&gate, seq, &write_rx, remaining_ui, &cancel, false) {
             ChildWait::Exited(true) => return Ok(ClipboardOutcome::Copied),
             ChildWait::Exited(false) => continue,
             ChildWait::TimedOut => {
@@ -153,14 +287,15 @@ fn copy_to_clipboard_with(
                     .collect();
                 let job = PendingClipboardJob {
                     target: target.to_path_buf(),
-                    payload: text.to_owned(),
+                    payload,
                     remaining,
                     bg_timeout,
                     seq,
                     tx,
                     cancel,
+                    gate,
                 };
-                std::thread::spawn(move || finish_clipboard_in_background(child, job));
+                std::thread::spawn(move || finish_clipboard_in_background(write_rx, job));
                 return Ok(ClipboardOutcome::Pending);
             }
         }
@@ -184,16 +319,14 @@ fn copy_to_clipboard(app: &mut App, target: &std::path::Path) -> String {
         ("xsel", &["--clipboard", "--input"]),
     ];
     let text = target.to_string_lossy().into_owned();
-    let (seq, tx, cancel) = app.begin_clipboard_job();
+    let handle = app.begin_clipboard_job();
     let result = copy_to_clipboard_with(
         target,
         &text,
         ATTEMPTS,
         std::time::Duration::from_millis(150),
         std::time::Duration::from_millis(1500),
-        seq,
-        tx,
-        cancel,
+        handle,
     );
     clipboard_status(target, result)
 }
@@ -1508,14 +1641,14 @@ mod key_jump_tests {
 
     #[test]
     fn clipboard_copy_bounds_waits_runs_fallbacks_and_reports_outcomes() {
-        use std::sync::{atomic::AtomicBool, Arc};
+        use std::sync::{atomic::AtomicBool, Arc, Mutex};
         use std::time::{Duration, Instant};
 
         let mut fx = fixture();
         let target = std::path::PathBuf::from("/tmp/test-item");
 
         // 1. Fast success & immediate failure fallback.
-        let (seq, tx, cancel) = fx.app.begin_clipboard_job();
+        let handle = fx.app.begin_clipboard_job();
         assert_eq!(
             copy_to_clipboard_with(
                 &target,
@@ -1527,16 +1660,14 @@ mod key_jump_tests {
                 ],
                 Duration::from_millis(150),
                 Duration::from_millis(150),
-                seq,
-                tx,
-                cancel,
+                handle,
             )
             .unwrap(),
             ClipboardOutcome::Copied
         );
 
         // 2. Broken pipe against a non-exiting child does not block the UI thread.
-        let (seq, tx, cancel) = fx.app.begin_clipboard_job();
+        let handle = fx.app.begin_clipboard_job();
         let large_payload = "x".repeat(256 * 1024);
         let start = Instant::now();
         assert_eq!(
@@ -1549,21 +1680,107 @@ mod key_jump_tests {
                 ],
                 Duration::from_millis(150),
                 Duration::from_millis(150),
-                seq,
-                tx,
-                cancel,
+                handle,
             )
             .unwrap(),
             ClipboardOutcome::Copied
         );
         assert!(start.elapsed() < Duration::from_millis(500));
 
+        // 2b. Oversized (> pipe buffer) payload against a child that closes stdin
+        // and exits 0 does not report Copied prematurely; the fallback gets the full payload.
+        let early_dir = tempfile::tempdir().unwrap();
+        let early_marker = early_dir.path().join("early-exit.txt");
+        let early_cmd = format!("cat > \"{}\"", early_marker.display());
+        let early_handle = fx.app.begin_clipboard_job();
+        let early_outcome = copy_to_clipboard_with(
+            &target,
+            &large_payload,
+            &[
+                ("sh", &["-c", "exec 0<&-; exit 0"]),
+                ("sh", &["-c", &early_cmd]),
+            ],
+            Duration::from_millis(250),
+            Duration::from_millis(250),
+            early_handle,
+        )
+        .unwrap();
+        assert_eq!(early_outcome, ClipboardOutcome::Copied);
+        assert_eq!(
+            std::fs::read_to_string(&early_marker).unwrap().len(),
+            large_payload.len()
+        );
+
+        // 2c. Descendant retaining stdin after direct child exits stops the
+        // non-blocking writer promptly on supersession or timeout instead of wedging.
+        let desc_handle = fx.app.begin_clipboard_job();
+        let desc_payload: Arc<[u8]> = Arc::from(large_payload.as_bytes());
+        let desc_rx = match spawn_with_gate(
+            &desc_handle.gate,
+            desc_handle.seq,
+            &desc_handle.cancel,
+            "sh",
+            &["-c", "exec 3<&0; sleep 1 <&3 >/dev/null 2>&1 & exit 0"],
+            &desc_payload,
+        ) {
+            SpawnOutcome::Running(rx) => rx,
+            _ => panic!("expected Running for descendant pipe test"),
+        };
+        assert_eq!(
+            poll_child_slot(
+                &desc_handle.gate,
+                desc_handle.seq,
+                &desc_rx,
+                Duration::from_millis(30),
+                &desc_handle.cancel,
+                false,
+            ),
+            ChildWait::TimedOut
+        );
+        // Superseding stops the stuck writer immediately even while descendant keeps pipe open.
+        let _next_job = fx.app.begin_clipboard_job();
+        assert_eq!(desc_rx.recv_timeout(Duration::from_millis(250)), Ok(false));
+
+        // 2d. Oversized (> pipe buffer) payload against a child that leaves
+        // stdin open without reading returns Pending without freezing the UI
+        // thread, kills the stalled child on background timeout, and recovers.
+        let stall_dir = tempfile::tempdir().unwrap();
+        let stall_marker = stall_dir.path().join("large.txt");
+        let stall_cmd = format!("cat > \"{}\"", stall_marker.display());
+        let stall_handle = fx.app.begin_clipboard_job();
+        let stall_start = Instant::now();
+        let stall_outcome = copy_to_clipboard_with(
+            &target,
+            &large_payload,
+            &[("sh", &["-c", "sleep 30"]), ("sh", &["-c", &stall_cmd])],
+            Duration::from_millis(20),
+            Duration::from_millis(40),
+            stall_handle,
+        )
+        .unwrap();
+        assert_eq!(stall_outcome, ClipboardOutcome::Pending);
+        assert!(stall_start.elapsed() < Duration::from_millis(100));
+        fx.app
+            .apply_clipboard_start(format!("Copying {}...", target.display()));
+        let stall_deadline = Instant::now() + Duration::from_secs(3);
+        while !fx.app.current_status().unwrap_or("").starts_with("Copied:")
+            && Instant::now() < stall_deadline
+        {
+            fx.app.poll_clipboard();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(fx.app.current_status().unwrap_or("").starts_with("Copied:"));
+        assert_eq!(
+            std::fs::read_to_string(&stall_marker).unwrap().len(),
+            large_payload.len()
+        );
+
         // 3. Hung first helper times out on UI and background, is killed/reaped,
         // falls back, and reports Copied back through App::poll_clipboard.
         let dir = tempfile::tempdir().unwrap();
         let fallback_marker = dir.path().join("fallback.txt");
         let fallback_cmd = format!("cat > \"{}\"", fallback_marker.display());
-        let (seq, tx, cancel) = fx.app.begin_clipboard_job();
+        let handle = fx.app.begin_clipboard_job();
         let start = Instant::now();
         let outcome = copy_to_clipboard_with(
             &target,
@@ -1576,9 +1793,7 @@ mod key_jump_tests {
             ],
             Duration::from_millis(15),
             Duration::from_millis(40),
-            seq,
-            tx,
-            cancel,
+            handle,
         )
         .unwrap();
         assert_eq!(outcome, ClipboardOutcome::Pending);
@@ -1600,7 +1815,7 @@ mod key_jump_tests {
         );
 
         // 4. Slow + fallback all failing updates App with failure status.
-        let (seq, tx, cancel) = fx.app.begin_clipboard_job();
+        let handle = fx.app.begin_clipboard_job();
         assert_eq!(
             copy_to_clipboard_with(
                 &target,
@@ -1611,9 +1826,7 @@ mod key_jump_tests {
                 ],
                 Duration::from_millis(15),
                 Duration::from_millis(80),
-                seq,
-                tx,
-                cancel,
+                handle,
             )
             .unwrap(),
             ClipboardOutcome::Pending
@@ -1637,13 +1850,86 @@ mod key_jump_tests {
             .unwrap_or("")
             .contains("Clipboard copy failed:"));
 
-        // 5. Stale job sequences and intervening status messages (such as
-        // deletion errors) are never overwritten by delayed clipboard results.
-        let (stale_seq, stale_tx, stale_cancel) = fx.app.begin_clipboard_job();
-        let (live_seq, live_tx, _live_cancel) = fx.app.begin_clipboard_job();
+        // 5. Stale job sequences, superseded begin_clipboard_job child kills, and
+        // intervening status messages cannot overwrite newer clipboard state.
+        let stale = fx.app.begin_clipboard_job();
+        let stale_seq = stale.seq;
+        let stale_tx = stale.tx.clone();
+        let stale_cancel = Arc::clone(&stale.cancel);
+        let stale_gate = Arc::clone(&stale.gate);
+        assert_eq!(
+            copy_to_clipboard_with(
+                &target,
+                "stale",
+                &[("sh", &["-c", "sleep 30"])],
+                Duration::from_millis(15),
+                Duration::from_millis(500),
+                stale,
+            )
+            .unwrap(),
+            ClipboardOutcome::Pending
+        );
+        let live = fx.app.begin_clipboard_job();
         fx.app
             .apply_clipboard_start(format!("Copying {}...", target.display()));
         assert!(stale_cancel.load(std::sync::atomic::Ordering::Relaxed));
+
+        // Stale worker racing after begin_clipboard_job refuses to spawn fallbacks.
+        let race_dir = tempfile::tempdir().unwrap();
+        let race_marker = race_dir.path().join("clipboard-marker");
+        let stale_race_cmd = format!("cat > \"{}\"", race_marker.display());
+        assert_eq!(
+            copy_to_clipboard_with(
+                &target,
+                "stale-race",
+                &[("sh", &["-c", &stale_race_cmd])],
+                Duration::from_millis(15),
+                Duration::from_millis(50),
+                ClipboardJobHandle {
+                    seq: stale_seq,
+                    tx: stale_tx.clone(),
+                    cancel: Arc::clone(&stale_cancel),
+                    gate: Arc::clone(&stale_gate),
+                },
+            )
+            .unwrap(),
+            ClipboardOutcome::Pending
+        );
+        assert!(!race_marker.exists());
+
+        // Even after a prior worker exits its initial child, advancing gate.seq
+        // prevents fallback execution cleanly under the lock.
+        let (_seq_stale_tx, seq_stale_rx) = crossbeam_channel::bounded::<bool>(1);
+        let stale_child = std::process::Command::new("sh")
+            .args(["-c", "false"])
+            .spawn()
+            .unwrap();
+        let fallback_gate = Arc::new(Mutex::new(ClipboardGateState {
+            seq: 1,
+            active: Some(ActiveClipboardAttempt {
+                child: Some(stale_child),
+                stop_writer: Arc::new(AtomicBool::new(false)),
+                write_ok: false,
+            }),
+        }));
+        {
+            fallback_gate.lock().unwrap().seq = 2;
+        }
+        finish_clipboard_in_background(
+            seq_stale_rx,
+            PendingClipboardJob {
+                target: target.clone(),
+                payload: Arc::from(&b"stale-fallback"[..]),
+                remaining: vec![("sh".to_string(), vec!["-c".to_string(), stale_race_cmd])],
+                bg_timeout: Duration::from_millis(50),
+                seq: 1,
+                tx: stale_tx.clone(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                gate: fallback_gate,
+            },
+        );
+        assert!(!race_marker.exists());
+
         let _ = stale_tx.send((stale_seq, "Stale result".to_string()));
         fx.app.poll_clipboard();
         assert!(fx
@@ -1654,7 +1940,9 @@ mod key_jump_tests {
 
         fx.app
             .set_status("Permanent delete failed: permission denied");
-        let _ = live_tx.send((live_seq, "Copied: /tmp/test-item".to_string()));
+        let _ = live
+            .tx
+            .send((live.seq, "Copied: /tmp/test-item".to_string()));
         fx.app.poll_clipboard();
         assert_eq!(
             fx.app.current_status(),
@@ -1662,7 +1950,7 @@ mod key_jump_tests {
         );
 
         // 6. Multiple slow-failing helpers share one cumulative UI timeout budget.
-        let (seq_budget, tx_budget, cancel_budget) = fx.app.begin_clipboard_job();
+        let budget_handle = fx.app.begin_clipboard_job();
         let budget_start = Instant::now();
         let budget_outcome = copy_to_clipboard_with(
             &target,
@@ -1674,9 +1962,7 @@ mod key_jump_tests {
             ],
             Duration::from_millis(35),
             Duration::from_millis(120),
-            seq_budget,
-            tx_budget,
-            cancel_budget,
+            budget_handle,
         )
         .unwrap();
         assert_eq!(budget_outcome, ClipboardOutcome::Pending);
@@ -1694,21 +1980,31 @@ mod key_jump_tests {
 
         // Direct cancellation during wait and pending status formatting.
         let immediate_cancel = Arc::new(AtomicBool::new(true));
-        let (cancel_seq, cancel_tx, _) = fx.app.begin_clipboard_job();
+        let cancel_job = fx.app.begin_clipboard_job();
         let child = std::process::Command::new("sh")
             .args(["-c", "sleep 5"])
             .spawn()
             .unwrap();
+        let cancel_gate = Arc::new(Mutex::new(ClipboardGateState {
+            seq: cancel_job.seq,
+            active: Some(ActiveClipboardAttempt {
+                child: Some(child),
+                stop_writer: Arc::new(AtomicBool::new(false)),
+                write_ok: false,
+            }),
+        }));
+        let (_wtx1, wrx1) = crossbeam_channel::bounded(1);
         finish_clipboard_in_background(
-            child,
+            wrx1,
             PendingClipboardJob {
                 target: target.clone(),
-                payload: "x".to_string(),
+                payload: Arc::from(&b"x"[..]),
                 remaining: vec![("sh".to_string(), vec!["-c".to_string(), "true".to_string()])],
                 bg_timeout: Duration::from_millis(50),
-                seq: cancel_seq,
-                tx: cancel_tx,
+                seq: cancel_job.seq,
+                tx: cancel_job.tx,
                 cancel: Arc::clone(&immediate_cancel),
+                gate: cancel_gate,
             },
         );
         fx.app.poll_clipboard();
@@ -1722,14 +2018,23 @@ mod key_jump_tests {
             .args(["-c", "false"])
             .spawn()
             .unwrap();
+        let gate2 = Arc::new(Mutex::new(ClipboardGateState {
+            seq: 1,
+            active: Some(ActiveClipboardAttempt {
+                child: Some(child2),
+                stop_writer: Arc::new(AtomicBool::new(false)),
+                write_ok: false,
+            }),
+        }));
+        let (_wtx2, wrx2) = crossbeam_channel::bounded(1);
         let trigger_file = dir2.path().join("cancel-now");
         let cmd2 = format!("touch \"{}\"; sleep 5", trigger_file.display());
         let handle = std::thread::spawn(move || {
             finish_clipboard_in_background(
-                child2,
+                wrx2,
                 PendingClipboardJob {
                     target: std::path::PathBuf::from("/tmp/t"),
-                    payload: "x".to_string(),
+                    payload: Arc::from(&b"x"[..]),
                     remaining: vec![
                         ("sh".to_string(), vec!["-c".to_string(), cmd2]),
                         ("sh".to_string(), vec!["-c".to_string(), "true".to_string()]),
@@ -1738,13 +2043,14 @@ mod key_jump_tests {
                     seq: 1,
                     tx: tx2,
                     cancel: cancel2_clone,
+                    gate: gate2,
                 },
             );
         });
         while !trigger_file.exists() {
             std::thread::sleep(Duration::from_millis(5));
         }
-        cancel2.store(true, std::sync::atomic::Ordering::Relaxed);
+        cancel2.store(true, std::sync::atomic::Ordering::Release);
         handle.join().unwrap();
         let _ = rx2.try_recv();
 

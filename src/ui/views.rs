@@ -75,7 +75,11 @@ pub fn render_scan_progress(
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                "Analyzing disk usage & ghost files...",
+                if progress.is_retrying {
+                    "Retrying canonical scan (alias detected)..."
+                } else {
+                    "Analyzing disk usage & ghost files..."
+                },
                 Style::default()
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD),
@@ -3542,6 +3546,7 @@ mod render_sweep_tests {
             bytes_scanned: 1,
             current_path: std::path::PathBuf::from("/tmp/evil\u{1b}]0;pwned\u{7}"),
             is_finished: false,
+            is_retrying: false,
         };
         terminal
             .draw(|f| render_scan_progress(f, "⠋", &progress, 1.0))
@@ -3549,6 +3554,17 @@ mod render_sweep_tests {
         let out = terminal.backend().to_string();
         assert!(!out.contains('\u{1b}'));
         assert!(!out.contains('\u{7}'));
+        assert!(out.contains("Analyzing disk usage"));
+
+        let retry_progress = crate::fs::scanner::ScanProgress {
+            is_retrying: true,
+            ..progress
+        };
+        terminal
+            .draw(|f| render_scan_progress(f, "⠋", &retry_progress, 1.5))
+            .unwrap();
+        let retry_out = terminal.backend().to_string();
+        assert!(retry_out.contains("Retrying canonical scan"));
     }
 
     #[test]

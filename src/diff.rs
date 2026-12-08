@@ -5,12 +5,13 @@
 //! is deterministic across runs.
 
 use crate::fs::entry::{
-    mark_field, require_fields, DeleteSafety, EnvelopeField, FileEntry, GhostKind, NodeField,
-    PathCursor, ENV_FORMAT_VERSION, ENV_ROOT, ENV_TOOL_VERSION, EXPORT_FORMAT_VERSION,
-    NODE_CHILDREN, NODE_DELETE_SAFETY, NODE_DEV, NODE_DISK_USAGE, NODE_GHOST_KIND, NODE_HAS_ERR,
-    NODE_INO, NODE_IS_COMPLETE, NODE_IS_DIR, NODE_IS_SYMLINK, NODE_ITEMS_COUNT, NODE_MTIME_SECS,
-    NODE_NAME, NODE_OWN_MTIME_SECS, NODE_PATH, NODE_RECLAIMABLE, NODE_SAFE_ITEMS,
-    NODE_SAFE_RECLAIMABLE, NODE_SIZE, REQUIRED_ENV_FIELDS, REQUIRED_NODE_FIELDS,
+    check_child_path, mark_field, path_mismatch_error, require_fields, validate_child_name,
+    DeleteSafety, EntryName, EnvelopeField, FileEntry, GhostKind, NodeField, PathCursor,
+    ENV_FORMAT_VERSION, ENV_ROOT, ENV_TOOL_VERSION, EXPORT_FORMAT_VERSION, NODE_CHILDREN,
+    NODE_DELETE_SAFETY, NODE_DEV, NODE_DISK_USAGE, NODE_GHOST_KIND, NODE_HAS_ERR, NODE_INO,
+    NODE_IS_COMPLETE, NODE_IS_DIR, NODE_IS_SYMLINK, NODE_ITEMS_COUNT, NODE_MTIME_SECS, NODE_NAME,
+    NODE_OWN_MTIME_SECS, NODE_PATH, NODE_RECLAIMABLE, NODE_SAFE_ITEMS, NODE_SAFE_RECLAIMABLE,
+    NODE_SIZE, REQUIRED_ENV_FIELDS, REQUIRED_NODE_FIELDS,
 };
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::collections::HashMap;
@@ -57,6 +58,11 @@ pub struct DiffReport {
     pub added_bytes: u64,
     pub removed_count: usize,
     pub removed_bytes: u64,
+    /// True when the `before` snapshot or tree contains truncated subtrees
+    /// (permission error, mount boundary, depth cap, etc.).
+    pub before_incomplete: bool,
+    /// True when the `after` snapshot or tree contains truncated subtrees.
+    pub after_incomplete: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -66,20 +72,32 @@ enum DiffSlot {
     Both(u64, u64),
 }
 
-fn collect_before(root_path: &Path, root: &FileEntry, map: &mut HashMap<PathBuf, DiffSlot>) {
-    fn walk(entry: &FileEntry, cursor: &mut PathCursor, map: &mut HashMap<PathBuf, DiffSlot>) {
+fn collect_before(
+    root_path: &Path,
+    root: &FileEntry,
+    map: &mut HashMap<PathBuf, DiffSlot>,
+) -> bool {
+    fn walk(
+        entry: &FileEntry,
+        cursor: &mut PathCursor,
+        map: &mut HashMap<PathBuf, DiffSlot>,
+        incomplete: &mut bool,
+    ) {
+        *incomplete |= !entry.is_complete;
         map.insert(
             cursor.as_path().to_path_buf(),
             DiffSlot::Before(entry.disk_usage),
         );
         for child in &entry.children {
             let saved = cursor.push_entry_name(&child.name);
-            walk(child, cursor, map);
+            walk(child, cursor, map, incomplete);
             cursor.pop_to(saved);
         }
     }
+    let mut incomplete = false;
     let mut cursor = PathCursor::new(root_path);
-    walk(root, &mut cursor, map);
+    walk(root, &mut cursor, map, &mut incomplete);
+    incomplete
 }
 
 fn merge_after_slot(slot: &mut DiffSlot, after_bytes: u64) {
@@ -99,8 +117,14 @@ fn insert_after<K: Eq + std::hash::Hash>(
         .or_insert(DiffSlot::After(after_bytes));
 }
 
-fn walk_after(root_path: &Path, root: &FileEntry, map: &mut HashMap<PathBuf, DiffSlot>) {
-    fn walk(entry: &FileEntry, cursor: &mut PathCursor, map: &mut HashMap<PathBuf, DiffSlot>) {
+fn walk_after(root_path: &Path, root: &FileEntry, map: &mut HashMap<PathBuf, DiffSlot>) -> bool {
+    fn walk(
+        entry: &FileEntry,
+        cursor: &mut PathCursor,
+        map: &mut HashMap<PathBuf, DiffSlot>,
+        incomplete: &mut bool,
+    ) {
+        *incomplete |= !entry.is_complete;
         if let Some(slot) = map.get_mut(cursor.as_path()) {
             merge_after_slot(slot, entry.disk_usage);
         } else {
@@ -111,16 +135,26 @@ fn walk_after(root_path: &Path, root: &FileEntry, map: &mut HashMap<PathBuf, Dif
         }
         for child in &entry.children {
             let saved = cursor.push_entry_name(&child.name);
-            walk(child, cursor, map);
+            walk(child, cursor, map, incomplete);
             cursor.pop_to(saved);
         }
     }
+    let mut incomplete = false;
     let mut cursor = PathCursor::new(root_path);
-    walk(root, &mut cursor, map);
+    walk(root, &mut cursor, map, &mut incomplete);
+    incomplete
 }
 
-fn finalize_report<K: Into<PathBuf>>(map: HashMap<K, DiffSlot>) -> DiffReport {
-    let mut report = DiffReport::default();
+fn finalize_report<K: Into<PathBuf>>(
+    map: HashMap<K, DiffSlot>,
+    before_incomplete: bool,
+    after_incomplete: bool,
+) -> DiffReport {
+    let mut report = DiffReport {
+        before_incomplete,
+        after_incomplete,
+        ..Default::default()
+    };
     for (path, slot) in map {
         match slot {
             DiffSlot::After(after_bytes) => {
@@ -176,9 +210,9 @@ pub fn diff_trees(
     after: &FileEntry,
 ) -> DiffReport {
     let mut map = HashMap::new();
-    collect_before(before_root_path, before, &mut map);
-    walk_after(after_root_path, after, &mut map);
-    finalize_report(map)
+    let before_incomplete = collect_before(before_root_path, before, &mut map);
+    let after_incomplete = walk_after(after_root_path, after, &mut map);
+    finalize_report(map, before_incomplete, after_incomplete)
 }
 
 fn validate_format_version<E: de::Error>(version: u32) -> Result<(), E> {
@@ -191,9 +225,52 @@ fn validate_format_version<E: de::Error>(version: u32) -> Result<(), E> {
     Ok(())
 }
 
-struct ChildrenSeed<'a, F>(&'a mut F);
+struct PendingChildren {
+    sample_name: EntryName,
+    sample_path: Box<str>,
+    derived_parent: Box<[u8]>,
+}
 
-impl<'de, 'a, F: FnMut(PathBuf, u64)> DeserializeSeed<'de> for ChildrenSeed<'a, F> {
+fn derive_parent_prefix<'a, E: de::Error>(segment: &[u8], actual: &'a [u8]) -> Result<&'a [u8], E> {
+    let Some(prefix) = actual.strip_suffix(segment) else {
+        return Err(path_mismatch_error());
+    };
+    match prefix.strip_suffix(b"/") {
+        Some(b"") => Ok(b"/"),
+        Some(parent) => Ok(parent),
+        None if prefix.is_empty() => Ok(b""),
+        None => Err(path_mismatch_error()),
+    }
+}
+
+fn record_pending_child<E: de::Error>(
+    pending: &mut Option<PendingChildren>,
+    name: EntryName,
+    actual: &str,
+) -> Result<(), E> {
+    match pending {
+        Some(first) => {
+            check_child_path(&first.derived_parent, name.as_os_bytes(), actual.as_bytes())
+        }
+        None => {
+            let parent = derive_parent_prefix(name.as_os_bytes(), actual.as_bytes())?;
+            *pending = Some(PendingChildren {
+                sample_name: name,
+                sample_path: Box::from(actual),
+                derived_parent: Box::from(parent),
+            });
+            Ok(())
+        }
+    }
+}
+
+struct ChildrenSeed<'a, F>(
+    &'a mut F,
+    &'a mut PathCursor,
+    Option<&'a mut Option<PendingChildren>>,
+);
+
+impl<'de, 'a, F: FnMut(PathBuf, u64, bool)> DeserializeSeed<'de> for ChildrenSeed<'a, F> {
     type Value = ();
 
     fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
@@ -201,7 +278,7 @@ impl<'de, 'a, F: FnMut(PathBuf, u64)> DeserializeSeed<'de> for ChildrenSeed<'a, 
     }
 }
 
-impl<'de, 'a, F: FnMut(PathBuf, u64)> Visitor<'de> for ChildrenSeed<'a, F> {
+impl<'de, 'a, F: FnMut(PathBuf, u64, bool)> Visitor<'de> for ChildrenSeed<'a, F> {
     type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -209,14 +286,23 @@ impl<'de, 'a, F: FnMut(PathBuf, u64)> Visitor<'de> for ChildrenSeed<'a, F> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        while seq.next_element_seed(NodeSeed(&mut *self.0))?.is_some() {}
+        let ChildrenSeed(on_node, cursor, mut deferred) = self;
+        while seq
+            .next_element_seed(NodeSeed(on_node, cursor, false, deferred.as_deref_mut()))?
+            .is_some()
+        {}
         Ok(())
     }
 }
 
-struct NodeSeed<'a, F>(&'a mut F);
+struct NodeSeed<'a, F>(
+    &'a mut F,
+    &'a mut PathCursor,
+    bool,
+    Option<&'a mut Option<PendingChildren>>,
+);
 
-impl<'de, 'a, F: FnMut(PathBuf, u64)> DeserializeSeed<'de> for NodeSeed<'a, F> {
+impl<'de, 'a, F: FnMut(PathBuf, u64, bool)> DeserializeSeed<'de> for NodeSeed<'a, F> {
     type Value = ();
 
     fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
@@ -224,7 +310,7 @@ impl<'de, 'a, F: FnMut(PathBuf, u64)> DeserializeSeed<'de> for NodeSeed<'a, F> {
     }
 }
 
-impl<'de, 'a, F: FnMut(PathBuf, u64)> Visitor<'de> for NodeSeed<'a, F> {
+impl<'de, 'a, F: FnMut(PathBuf, u64, bool)> Visitor<'de> for NodeSeed<'a, F> {
     type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -232,18 +318,46 @@ impl<'de, 'a, F: FnMut(PathBuf, u64)> Visitor<'de> for NodeSeed<'a, F> {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let NodeSeed(on_node, cursor, is_root, deferred_out) = self;
         let mut seen = 0u32;
-        let mut path: Option<PathBuf> = None;
+        let mut name: Option<EntryName> = None;
+        let mut path: Option<String> = None;
         let mut disk_usage: Option<u64> = None;
+        let mut is_complete: Option<bool> = None;
+        let mut own_pending: Option<PendingChildren> = None;
         while let Some(key) = map.next_key::<NodeField>()? {
             match key {
                 NodeField::Name => {
                     mark_field(&mut seen, NODE_NAME, "name")?;
-                    let _: String = map.next_value()?;
+                    let raw: String = map.next_value()?;
+                    if !is_root {
+                        validate_child_name(&raw)?;
+                    }
+                    let parsed = EntryName::from(raw);
+                    if !is_root && deferred_out.is_none() {
+                        if let Some(ref actual) = path {
+                            check_child_path(
+                                cursor.as_bytes(),
+                                parsed.as_os_bytes(),
+                                actual.as_bytes(),
+                            )?;
+                        }
+                    }
+                    name = Some(parsed);
                 }
                 NodeField::Path => {
                     mark_field(&mut seen, NODE_PATH, "path")?;
-                    path = Some(map.next_value()?);
+                    let actual: String = map.next_value()?;
+                    if !is_root && deferred_out.is_none() {
+                        if let Some(ref parsed) = name {
+                            check_child_path(
+                                cursor.as_bytes(),
+                                parsed.as_os_bytes(),
+                                actual.as_bytes(),
+                            )?;
+                        }
+                    }
+                    path = Some(actual);
                 }
                 NodeField::Size => {
                     mark_field(&mut seen, NODE_SIZE, "size")?;
@@ -299,7 +413,7 @@ impl<'de, 'a, F: FnMut(PathBuf, u64)> Visitor<'de> for NodeSeed<'a, F> {
                 }
                 NodeField::IsComplete => {
                     mark_field(&mut seen, NODE_IS_COMPLETE, "is_complete")?;
-                    let _: bool = map.next_value()?;
+                    is_complete = Some(map.next_value()?);
                 }
                 NodeField::MtimeSecs => {
                     mark_field(&mut seen, NODE_MTIME_SECS, "mtime_secs")?;
@@ -311,7 +425,25 @@ impl<'de, 'a, F: FnMut(PathBuf, u64)> Visitor<'de> for NodeSeed<'a, F> {
                 }
                 NodeField::Children => {
                     mark_field(&mut seen, NODE_CHILDREN, "children")?;
-                    map.next_value_seed(ChildrenSeed(&mut *self.0))?;
+                    let saved = deferred_out
+                        .is_none()
+                        .then(|| {
+                            if is_root {
+                                path.as_ref().map(|rp| cursor.push_bytes(rp.as_bytes()))
+                            } else {
+                                name.as_ref().map(|n| cursor.push_entry_name(n))
+                            }
+                        })
+                        .flatten();
+                    if let Some(mark) = saved {
+                        let seed = ChildrenSeed(&mut *on_node, cursor, None);
+                        let res = map.next_value_seed(seed);
+                        cursor.pop_to(mark);
+                        res?;
+                    } else {
+                        let seed = ChildrenSeed(&mut *on_node, cursor, Some(&mut own_pending));
+                        map.next_value_seed(seed)?;
+                    }
                 }
                 NodeField::Other => {
                     let _: IgnoredAny = map.next_value()?;
@@ -319,14 +451,30 @@ impl<'de, 'a, F: FnMut(PathBuf, u64)> Visitor<'de> for NodeSeed<'a, F> {
             }
         }
         require_fields(seen, REQUIRED_NODE_FIELDS)?;
-        (self.0)(path.unwrap(), disk_usage.unwrap());
+        let parsed_name = name.unwrap();
+        let actual_path = path.unwrap();
+        if let Some(pending) = own_pending {
+            check_child_path(
+                actual_path.as_bytes(),
+                pending.sample_name.as_os_bytes(),
+                pending.sample_path.as_bytes(),
+            )?;
+        }
+        if let Some(out) = deferred_out {
+            record_pending_child(out, parsed_name, &actual_path)?;
+        }
+        (on_node)(
+            PathBuf::from(actual_path),
+            disk_usage.unwrap(),
+            is_complete.unwrap_or(false),
+        );
         Ok(())
     }
 }
 
-struct EnvelopeSeed<'a, F>(&'a mut F);
+struct EnvelopeSeed<'a, F>(&'a mut F, &'a mut PathCursor);
 
-impl<'de, 'a, F: FnMut(PathBuf, u64)> DeserializeSeed<'de> for EnvelopeSeed<'a, F> {
+impl<'de, 'a, F: FnMut(PathBuf, u64, bool)> DeserializeSeed<'de> for EnvelopeSeed<'a, F> {
     type Value = ();
 
     fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
@@ -334,7 +482,7 @@ impl<'de, 'a, F: FnMut(PathBuf, u64)> DeserializeSeed<'de> for EnvelopeSeed<'a, 
     }
 }
 
-impl<'de, 'a, F: FnMut(PathBuf, u64)> Visitor<'de> for EnvelopeSeed<'a, F> {
+impl<'de, 'a, F: FnMut(PathBuf, u64, bool)> Visitor<'de> for EnvelopeSeed<'a, F> {
     type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -356,7 +504,7 @@ impl<'de, 'a, F: FnMut(PathBuf, u64)> Visitor<'de> for EnvelopeSeed<'a, F> {
                 }
                 EnvelopeField::Root => {
                     mark_field(&mut seen, ENV_ROOT, "root")?;
-                    map.next_value_seed(NodeSeed(&mut *self.0))?;
+                    map.next_value_seed(NodeSeed(&mut *self.0, self.1, true, None))?;
                 }
                 EnvelopeField::Other => {
                     let _: IgnoredAny = map.next_value()?;
@@ -371,29 +519,37 @@ impl<'de, 'a, F: FnMut(PathBuf, u64)> Visitor<'de> for EnvelopeSeed<'a, F> {
 fn stream_envelope<R: Read>(
     reader: R,
     mut on_node: impl FnMut(PathBuf, u64),
-) -> Result<(), serde_json::Error> {
+) -> Result<bool, serde_json::Error> {
+    let mut incomplete = false;
+    let mut callback = |path: PathBuf, disk_usage: u64, is_complete: bool| {
+        incomplete |= !is_complete;
+        on_node(path, disk_usage);
+    };
+    let mut cursor = PathCursor::new(Path::new(""));
     let mut de = serde_json::Deserializer::from_reader(reader);
-    EnvelopeSeed(&mut on_node).deserialize(&mut de)?;
-    de.end()
+    EnvelopeSeed(&mut callback, &mut cursor).deserialize(&mut de)?;
+    de.end()?;
+    Ok(incomplete)
 }
 
 /// Compare two exported JSON snapshots without materializing `FileEntry` trees.
 /// Holds one combined `(path -> before/after bytes)` map while validating every
-/// required `ExportEnvelope` and `FileEntry` field and type during streaming (audit M15).
+/// required `ExportEnvelope` and `FileEntry` field, name, path ancestry, and
+/// `is_complete` flag during streaming (audit M15).
 pub fn diff_snapshot_readers<R1: Read, R2: Read>(
     before_reader: R1,
     after_reader: R2,
 ) -> Result<DiffReport, Box<dyn std::error::Error>> {
     let mut map = HashMap::new();
-    stream_envelope(before_reader, |path, disk_usage| {
+    let before_incomplete = stream_envelope(before_reader, |path, disk_usage| {
         map.insert(path, DiffSlot::Before(disk_usage));
     })?;
 
-    stream_envelope(after_reader, |path, after_bytes| {
+    let after_incomplete = stream_envelope(after_reader, |path, after_bytes| {
         insert_after(&mut map, path, after_bytes);
     })?;
 
-    Ok(finalize_report(map))
+    Ok(finalize_report(map, before_incomplete, after_incomplete))
 }
 
 /// Insert keeping `v` ordered by `rank` (larger first), capped at 10.
@@ -439,6 +595,16 @@ impl std::fmt::Display for DiffReport {
             self.removed_count,
             crate::fs::entry::format_size(self.removed_bytes)
         ));
+        if let Some(which) = match (self.before_incomplete, self.after_incomplete) {
+            (true, true) => Some("both snapshots are partial scans"),
+            (true, false) => Some("the before snapshot is a partial scan"),
+            (false, true) => Some("the after snapshot is a partial scan"),
+            (false, false) => None,
+        } {
+            out.push_str(&format!(
+                "Warning: {which}; added, removed, grew, or shrunk entries may reflect unscanned subtrees.\n"
+            ));
+        }
         format_delta_list("Added:", &self.added, &mut out);
         format_delta_list("Removed:", &self.removed, &mut out);
         format_delta_list("Grew:", &self.grown, &mut out);
@@ -663,5 +829,168 @@ mod tests {
         let streamed =
             diff_snapshot_readers(before_json.as_slice(), after_json.as_slice()).unwrap();
         assert_eq!(streamed, report);
+    }
+
+    #[test]
+    fn partial_snapshots_flag_and_warn_across_tree_and_stream_diffs() {
+        use crate::fs::entry::ExportEnvelope;
+
+        let root_path = Path::new("/root");
+        let full = tree(vec![file("keep.txt", 100), file("sub.txt", 200)]);
+        let mut partial = tree(vec![file("keep.txt", 100)]);
+        partial.is_complete = false;
+
+        for (before, after, expect_before, expect_after, expected_phrase) in [
+            (
+                &partial,
+                &full,
+                true,
+                false,
+                "before snapshot is a partial scan",
+            ),
+            (
+                &full,
+                &partial,
+                false,
+                true,
+                "after snapshot is a partial scan",
+            ),
+            (
+                &partial,
+                &partial,
+                true,
+                true,
+                "both snapshots are partial scans",
+            ),
+        ] {
+            let tree_report = diff_trees(root_path, before, root_path, after);
+            assert_eq!(tree_report.before_incomplete, expect_before);
+            assert_eq!(tree_report.after_incomplete, expect_after);
+            let rendered = tree_report.to_string();
+            assert!(rendered.contains("Warning:"));
+            assert!(rendered.contains(expected_phrase));
+
+            let before_json =
+                serde_json::to_vec(&ExportEnvelope::wrap(root_path, before.clone())).unwrap();
+            let after_json =
+                serde_json::to_vec(&ExportEnvelope::wrap(root_path, after.clone())).unwrap();
+            let streamed =
+                diff_snapshot_readers(before_json.as_slice(), after_json.as_slice()).unwrap();
+            assert_eq!(streamed, tree_report);
+        }
+
+        let complete = diff_trees(root_path, &full, root_path, &full);
+        assert!(!complete.to_string().contains("Warning:"));
+
+        // Partial baseline with an expanded subtree warns about growth as well.
+        let mut partial_dir = FileEntry::new_dir(
+            "dir".to_string(),
+            1,
+            10,
+            GhostKind::None,
+            DeleteSafety::UserData,
+        );
+        partial_dir.is_complete = false;
+        partial_dir.disk_usage = 40;
+        let partial_parent = tree(vec![partial_dir]);
+        let mut full_dir = FileEntry::new_dir(
+            "dir".to_string(),
+            1,
+            10,
+            GhostKind::None,
+            DeleteSafety::UserData,
+        );
+        full_dir.children = vec![file("inner.bin", 500)];
+        full_dir.disk_usage = 540;
+        let full_parent = tree(vec![full_dir]);
+        let growth_report = diff_trees(root_path, &partial_parent, root_path, &full_parent);
+        assert!(growth_report
+            .grown
+            .iter()
+            .any(|d| d.path == Path::new("/root/dir")));
+        let rendered_growth = growth_report.to_string();
+        assert!(rendered_growth.contains("grew"));
+        assert!(rendered_growth.contains("partial scan"));
+    }
+
+    #[test]
+    fn streaming_diff_validates_child_names_and_ancestry_in_any_key_order() {
+        use crate::fs::entry::ExportEnvelope;
+
+        let child_node = |name: &str, path: &str| {
+            format!(
+                r#"{{"name":"{name}","path":"{path}","size":1,"disk_usage":1,"reclaimable":1,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":false,"is_symlink":false,"dev":1,"ino":2,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"is_complete":true,"children":[]}}"#
+            )
+        };
+        let path_first_node = |path: &str, name: &str| {
+            format!(
+                r#"{{"path":"{path}","name":"{name}","size":1,"disk_usage":1,"reclaimable":1,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":false,"is_symlink":false,"dev":1,"ino":2,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"is_complete":true,"children":[]}}"#
+            )
+        };
+        let baseline = br#"{"format_version":2,"tool_version":"0.2.0","root":{"name":"r","path":"/r","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"is_complete":true,"children":[]}}"#;
+
+        // Valid key-reordered shapes: path-first child, children-first sub, children-first root,
+        // plus children-first under root "/", and empty relative root "".
+        let valid_reordered = format!(
+            r#"{{"format_version":2,"tool_version":"0.2.0","root":{{"name":"r","children":[{{"children":[{}],"name":"sub","path":"/r/sub","size":1,"disk_usage":1,"reclaimable":0,"items_count":2,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":3,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"is_complete":true}},{}],"path":"/r","size":2,"disk_usage":2,"reclaimable":0,"items_count":3,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"is_complete":true}}}}"#,
+            path_first_node("/r/sub/leaf", "leaf"),
+            child_node("peer", "/r/peer"),
+        );
+        let report =
+            diff_snapshot_readers(baseline.as_slice(), valid_reordered.as_bytes()).unwrap();
+        assert_eq!(report.added_count, 3);
+        assert!(serde_json::from_str::<ExportEnvelope>(&valid_reordered).is_ok());
+
+        for (root_name, root_path_str, child_p) in [("/", "/", "/top"), ("", "", "rel")] {
+            let reordered_special = format!(
+                r#"{{"format_version":2,"tool_version":"0.2.0","root":{{"name":"{root_name}","children":[{}],"path":"{root_path_str}","size":1,"disk_usage":1,"reclaimable":0,"items_count":2,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"is_complete":true}}}}"#,
+                child_node(child_p.trim_start_matches('/'), child_p),
+            );
+            assert!(
+                diff_snapshot_readers(baseline.as_slice(), reordered_special.as_bytes()).is_ok()
+            );
+        }
+
+        for bad_json in [
+            format!(
+                r#"{{"format_version":2,"tool_version":"0.2.0","root":{{"name":"r","path":"/r","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"is_complete":true,"children":[{}]}}}}"#,
+                child_node("../escape", "/r/../escape")
+            ),
+            format!(
+                r#"{{"format_version":2,"tool_version":"0.2.0","root":{{"name":"r","path":"/r","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"is_complete":true,"children":[{}]}}}}"#,
+                child_node("f", "/wrong/f")
+            ),
+            format!(
+                r#"{{"format_version":2,"tool_version":"0.2.0","root":{{"name":"r","path":"/r","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"is_complete":true,"children":[{}]}}}}"#,
+                path_first_node("/wrong/f", "f")
+            ),
+            format!(
+                r#"{{"format_version":2,"tool_version":"0.2.0","root":{{"name":"r","path":"/r","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"is_complete":true,"children":[{{"children":[{}],"path":"/r/sub","name":"sub","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":3,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"is_complete":true}}]}}}}"#,
+                child_node("leaf", "/wrong/leaf")
+            ),
+            format!(
+                r#"{{"format_version":2,"tool_version":"0.2.0","root":{{"name":"r","children":[{}],"path":"/r","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"is_complete":true}}}}"#,
+                child_node("f", "/wrong/f")
+            ),
+            format!(
+                r#"{{"format_version":2,"tool_version":"0.2.0","root":{{"name":"r","children":[{},{}],"path":"/r","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"is_complete":true}}}}"#,
+                child_node("a", "/r/a"),
+                child_node("b", "/other/b"),
+            ),
+            format!(
+                r#"{{"format_version":2,"tool_version":"0.2.0","root":{{"name":"r","children":[{}],"path":"/r","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"is_complete":true}}}}"#,
+                child_node("leaf", "/r/unrelated")
+            ),
+            format!(
+                r#"{{"format_version":2,"tool_version":"0.2.0","root":{{"name":"r","children":[{}],"path":"/r","size":0,"disk_usage":0,"reclaimable":0,"items_count":1,"safe_reclaimable":0,"safe_items":0,"is_dir":true,"is_symlink":false,"dev":1,"ino":1,"ghost_kind":"None","delete_safety":"UserData","has_err":false,"is_complete":true}}}}"#,
+                child_node("leaf", "/r/xleaf")
+            ),
+        ] {
+            assert!(
+                diff_snapshot_readers(bad_json.as_bytes(), baseline.as_slice()).is_err(),
+                "expected rejection for {bad_json}"
+            );
+            assert!(serde_json::from_str::<ExportEnvelope>(&bad_json).is_err());
+        }
     }
 }

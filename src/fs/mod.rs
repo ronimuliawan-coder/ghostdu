@@ -10,4 +10,7 @@ pub use entry::{
     EXPORT_FORMAT_VERSION,
 };
 pub use mount_info::{get_detailed_item_info, query_fs_info, DetailedItemInfo, FsMountInfo};
-pub use scanner::{scan_directory, scan_directory_with_options, ScanProgress, ScannerOptions};
+pub use scanner::{
+    scan_directory, scan_directory_with_options, scan_subtree_with_options, ScanProgress,
+    ScannerOptions,
+};
