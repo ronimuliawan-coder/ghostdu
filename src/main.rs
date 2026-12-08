@@ -9,7 +9,7 @@ use crossterm::{
 };
 use fs::{
     format_count, format_size, sanitize_control_chars, scan_directory_with_options,
-    truncate_end_by_width, ScanProgress, ScannerOptions,
+    scan_subtree_with_options, truncate_end_by_width, ScanProgress, ScannerOptions,
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::{
@@ -330,6 +330,7 @@ enum ScanOutcome {
 fn scan_with_progress<B: ratatui::backend::Backend>(
     terminal: &mut Terminal<B>,
     target: &std::path::Path,
+    parent_root: Option<(PathBuf, u64)>,
     options: &ScannerOptions,
     scan_poll: &dyn Fn(Duration) -> Result<bool, std::io::Error>,
     scan_read: &dyn Fn() -> Result<Event, std::io::Error>,
@@ -344,7 +345,15 @@ where
     let scan_path = target.to_path_buf();
     let thread_options = options.clone();
     let scan_handle = thread::spawn(move || {
-        scan_directory_with_options(&scan_path, Some(progress_tx), stop_clone, thread_options)
+        scan_subtree_with_options(
+            &scan_path,
+            parent_root
+                .as_ref()
+                .map(|(root, dev)| (root.as_path(), *dev)),
+            Some(progress_tx),
+            stop_clone,
+            thread_options,
+        )
     });
 
     let mut last_progress = ScanProgress {
@@ -436,13 +445,15 @@ where
     let imported = preload.is_some();
     let tree = match preload {
         Some(tree) => tree,
-        None => match scan_with_progress(terminal, target, scan_options, scan.poll, scan.read)? {
-            ScanOutcome::Completed(tree) => tree,
-            // Cancelled during the opening scan: end the session.
-            ScanOutcome::Cancelled => return Ok(None),
-            // Nothing to show yet, so a failed opening scan is fatal.
-            ScanOutcome::Failed(error) => return Err(error.into()),
-        },
+        None => {
+            match scan_with_progress(terminal, target, None, scan_options, scan.poll, scan.read)? {
+                ScanOutcome::Completed(tree) => tree,
+                // Cancelled during the opening scan: end the session.
+                ScanOutcome::Cancelled => return Ok(None),
+                // Nothing to show yet, so a failed opening scan is fatal.
+                ScanOutcome::Failed(error) => return Err(error.into()),
+            }
+        }
     };
 
     let mut app = App::new(tree.root_path, tree.root);
@@ -489,6 +500,20 @@ impl UiPollState {
     }
 }
 
+fn refresh_with_progress<B: ratatui::backend::Backend>(
+    term: &mut Terminal<B>,
+    app: &App,
+    src: &ScanSource,
+) -> Result<(PathBuf, ScanOutcome), Box<dyn std::error::Error>>
+where
+    B::Error: 'static,
+{
+    let (target, opts) = app.refresh_plan();
+    let parent = app.refresh_parent_root(&target);
+    let outcome = scan_with_progress(term, &target, parent, &opts, src.poll, src.read)?;
+    Ok((target, outcome))
+}
+
 /// Interactive scan/browse loop. The event source and subshell runner are
 /// injected so headless tests can drive every arm with scripted events;
 /// production passes the live crossterm globals (see `run_interactive`).
@@ -525,10 +550,10 @@ where
         // preloaded snapshot tree skips scanning (and implies read-only);
         // otherwise this is a fresh scan, which re-roots the tree.
         let mut app = if let Some(mut app) = carried_app.take() {
-            let (target, options) = app.refresh_plan();
             // A scan failure must not end the session: the tree on screen is
             // still valid. Only terminal/input errors stay fatal.
-            match scan_with_progress(terminal, &target, &options, refresh.poll, refresh.read)? {
+            let (target, outcome) = refresh_with_progress(terminal, &app, refresh)?;
+            match outcome {
                 ScanOutcome::Completed(scanned) => app.apply_refresh(&target, scanned.root),
                 // Cancelled mid-refresh: keep the tree and navigation as-is.
                 ScanOutcome::Cancelled => app.set_status("Refresh cancelled"),
@@ -804,9 +829,16 @@ fn apply_cli_display(app: &mut App, cli: &Cli) {
 static STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn next_staging_path(export_file: &std::path::Path, stamp: u128, seq: u64) -> PathBuf {
-    let mut temp = export_file.as_os_str().to_os_string();
-    temp.push(format!(".tmp-{}-{stamp}-{seq}", std::process::id()));
-    PathBuf::from(temp)
+    let dir = export_file
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    // Fixed-length hidden filename keeps staging independent of long output
+    // basenames while staying on the same directory/filesystem for atomic rename.
+    dir.join(format!(
+        ".ghostdu-export.tmp-{}-{stamp}-{seq}",
+        std::process::id()
+    ))
 }
 
 fn export_scan(
@@ -1232,6 +1264,25 @@ mod cli_tests {
         let second = next_staging_path(&path, 123, 1);
         assert_ne!(first, second);
         assert!(first.to_string_lossy().contains(".tmp-"));
+
+        // Relative filename with empty parent resolves into "." and long
+        // valid basenames do not inherit destination name length.
+        let bare = next_staging_path(std::path::Path::new("out.json"), 123, 0);
+        assert_eq!(bare.parent(), Some(std::path::Path::new(".")));
+        let long_name = format!("{}.json", "x".repeat(240));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.txt"), "x").unwrap();
+        let long_out = dir.path().join(&long_name);
+        let staged = next_staging_path(&long_out, 123, 0);
+        assert!(staged.file_name().unwrap().len() < long_name.len());
+        export_scan_with_limit(
+            dir.path().to_path_buf(),
+            &ScannerOptions::default(),
+            &long_out,
+            MAX_SNAPSHOT_BYTES,
+        )
+        .unwrap();
+        assert!(long_out.exists());
     }
 
     #[test]

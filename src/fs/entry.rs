@@ -803,18 +803,22 @@ impl Serialize for ExportEnvelope {
     }
 }
 
-fn validate_child_name<E: de::Error>(name: &str) -> Result<(), E> {
+pub(crate) fn validate_child_name<E: de::Error>(name: &str) -> Result<(), E> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') {
         return Err(E::custom(format!("Invalid child entry name {name:?}")));
     }
     Ok(())
 }
 
-fn path_mismatch_error<E: de::Error>() -> E {
+pub(crate) fn path_mismatch_error<E: de::Error>() -> E {
     E::custom("Snapshot child path does not match parent/name")
 }
 
-fn check_child_path<E: de::Error>(parent: &[u8], segment: &[u8], actual: &[u8]) -> Result<(), E> {
+pub(crate) fn check_child_path<E: de::Error>(
+    parent: &[u8],
+    segment: &[u8],
+    actual: &[u8],
+) -> Result<(), E> {
     if !PathCursor::matches_joined(parent, segment, actual) {
         return Err(path_mismatch_error());
     }

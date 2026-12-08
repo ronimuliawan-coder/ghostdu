@@ -603,8 +603,41 @@ pub fn scan_directory(
     )
 }
 
+pub(crate) fn crossed_ancestor_mount(
+    canonical_target: &Path,
+    session_root: &Path,
+    mount_points: &HashSet<PathBuf>,
+) -> bool {
+    let canonical_root = session_root
+        .canonicalize()
+        .unwrap_or_else(|_| session_root.to_path_buf());
+    for anc in canonical_target.ancestors() {
+        if anc == canonical_root {
+            return false;
+        }
+        if mount_points.contains(anc) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn scan_directory_with_options(
     root_path: &Path,
+    progress_tx: Option<Sender<ScanProgress>>,
+    stop_signal: Arc<AtomicBool>,
+    options: ScannerOptions,
+) -> Result<ScannedTree, String> {
+    scan_subtree_with_options(root_path, None, progress_tx, stop_signal, options)
+}
+
+/// Scans `root_path`, or a subtree beneath `parent_root = Some((session_root,
+/// session_dev))`. Subtree refreshes preserve the opening scan's mount
+/// boundary so refreshing inside a skipped mount placeholder cannot cross
+/// into that mount without `cross_mounts`.
+pub fn scan_subtree_with_options(
+    root_path: &Path,
+    parent_root: Option<(&Path, u64)>,
     progress_tx: Option<Sender<ScanProgress>>,
     stop_signal: Arc<AtomicBool>,
     options: ScannerOptions,
@@ -616,7 +649,7 @@ pub fn scan_directory_with_options(
     let root_meta = fs::symlink_metadata(&canonical)
         .map_err(|e| format!("Cannot stat root path {:?}: {}", canonical, e))?;
 
-    let root_dev = root_meta.dev();
+    let target_dev = root_meta.dev();
     let root_ino = root_meta.ino();
 
     let root_name = entry_name_for_path(&canonical);
@@ -630,12 +663,21 @@ pub fn scan_directory_with_options(
         parse_mount_points(&mountinfo)
     };
 
+    let (root_dev, target_crossed) = match parent_root {
+        Some((session_root, session_dev)) if !options.cross_mounts => {
+            let crossed = target_dev != session_dev
+                || crossed_ancestor_mount(&canonical, session_root, &mount_points);
+            (session_dev, crossed)
+        }
+        _ => (target_dev, false),
+    };
+
     let files_counter = AtomicU64::new(0);
     let bytes_counter = AtomicU64::new(0);
     let last_progress = Mutex::new(None);
 
-    // A zero depth budget lists the root alone; children would exceed it.
-    if options.max_depth != Some(0) {
+    // A crossed mount point or zero depth budget lists the directory alone.
+    if !target_crossed && options.max_depth != Some(0) {
         let ctx = ParallelScanCtx {
             root_dev,
             options: &options,
@@ -727,6 +769,13 @@ fn finalize_parallel_tree(
     ctx: &ParallelScanCtx<'_>,
 ) {
     if ctx.alias_collision.load(Ordering::Acquire) {
+        // Clear partial counters from the aborted parallel pass so progress
+        // events and final totals reflect the single canonical recursive pass.
+        ctx.files_counter.store(0, Ordering::Relaxed);
+        ctx.bytes_counter.store(0, Ordering::Relaxed);
+        if let Ok(mut last) = ctx.last_progress.lock() {
+            *last = None;
+        }
         let mut seen_inodes = HashSet::new();
         seen_inodes.insert((root_meta.dev(), root_meta.ino()));
         *root_entry = make_dir_node(root_entry.name.clone(), canonical, root_meta);
@@ -1733,10 +1782,20 @@ mod race_tests {
             .iter()
             .any(|(id, d)| d.name == "a" && id.is_none()));
 
+        *last_progress.lock().unwrap() = Some(Instant::now());
         let mut root_entry = make_dir_node(EntryName::from("root"), dir.path(), &root_meta);
         let mut nodes = vec![Some(raw_alias)];
         finalize_parallel_tree(dir.path(), &root_meta, &mut root_entry, &mut nodes, &ctx);
         assert_eq!(root_entry.size, 4096);
+        assert_eq!(files_counter.load(Ordering::Relaxed), 4);
+        assert_eq!(
+            bytes_counter.load(Ordering::Relaxed),
+            [&sub_a, &sub_b, &sub_a.join("shared.bin"), &shared]
+                .into_iter()
+                .map(|p| fs::symlink_metadata(p).unwrap().blocks() * 512)
+                .sum::<u64>()
+        );
+        assert!(last_progress.lock().unwrap().is_none());
         let a_entry = root_entry.children.iter().find(|c| c.name == "a").unwrap();
         let b_entry = root_entry.children.iter().find(|c| c.name == "b").unwrap();
         assert_eq!(a_entry.size, 4096);
@@ -1768,5 +1827,56 @@ mod race_tests {
         )
         .unwrap();
         assert_eq!(slash.name, "/");
+    }
+
+    #[test]
+    fn subtree_scan_enforces_parent_mount_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        let nested = sub.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(sub.join("inside.bin"), vec![1u8; 4096]).unwrap();
+
+        let root_meta = fs::symlink_metadata(dir.path()).unwrap();
+        let other_dev = root_meta.dev().wrapping_add(1);
+
+        // Mismatched root device without cross_mounts stops at the placeholder.
+        let blocked = scan_subtree_with_options(
+            &sub,
+            Some((dir.path(), other_dev)),
+            None,
+            Arc::new(AtomicBool::new(false)),
+            ScannerOptions::default(),
+        )
+        .unwrap();
+        assert!(blocked.root.children.is_empty());
+        assert!(!blocked.root.is_complete);
+
+        // With cross_mounts enabled the same subtree scans its contents.
+        let allowed = scan_subtree_with_options(
+            &sub,
+            Some((dir.path(), other_dev)),
+            None,
+            Arc::new(AtomicBool::new(false)),
+            ScannerOptions {
+                cross_mounts: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(allowed.root.children.len(), 2);
+        assert!(allowed.root.is_complete);
+
+        let canon_sub = sub.canonicalize().unwrap();
+        let canon_nested = nested.canonicalize().unwrap();
+        let mut mounts = HashSet::from([canon_sub.clone()]);
+        assert!(crossed_ancestor_mount(&canon_nested, dir.path(), &mounts));
+        assert!(!crossed_ancestor_mount(
+            &canon_nested,
+            Path::new("/unrelated-root-path"),
+            &HashSet::new()
+        ));
+        mounts.clear();
+        assert!(!crossed_ancestor_mount(&canon_nested, dir.path(), &mounts));
     }
 }
