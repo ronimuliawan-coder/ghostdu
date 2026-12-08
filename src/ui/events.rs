@@ -1720,7 +1720,7 @@ mod key_jump_tests {
             desc_handle.seq,
             &desc_handle.cancel,
             "sh",
-            &["-c", "sleep 2 <&0 >/dev/null 2>&1 & exit 0"],
+            &["-c", "exec 3<&0; sleep 1 <&3 >/dev/null 2>&1 & exit 0"],
             &desc_payload,
         ) {
             SpawnOutcome::Running(rx) => rx,
