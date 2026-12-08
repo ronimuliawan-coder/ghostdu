@@ -15,9 +15,14 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ## [Unreleased]
 
-Changes on `main` and `dev` after the `v0.1.1` release, not yet tagged. Items on `dev` await
-promotion to `main`; the next tag will exercise the release workflow's `verify` and `attest` jobs
-alongside `download-artifact@v8` through the publish path.
+Nothing yet.
+
+---
+
+## [0.2.0] — 2026-12-08
+
+Parallel scanning, ancestry path reconstruction, streaming diff, partial-scan reporting, bounded
+deletion traversal, and keyless build provenance.
 
 ### Added
 
@@ -81,6 +86,10 @@ alongside `download-artifact@v8` through the publish path.
 
 ### Changed
 
+- **Breaking snapshot format (`EXPORT_FORMAT_VERSION` 1 → 2):** snapshots now record per-node
+  completeness (`is_complete`); format-1 exports must be re-exported because `--import` and `diff`
+  reject v1 snapshots with a clear version error instead of treating partial totals as complete.
+  (#31)
 - **Parallel directory scanning and stack-backed classification:** directory traversal now runs
   across 2–8 scoped worker threads using `fstatat` metadata reads and single-pass stack-segment path
   classification without per-entry path vector allocations. (#40)
@@ -94,9 +103,13 @@ alongside `download-artifact@v8` through the publish path.
 - **Cached UI summaries and binary-search truncation:** `App` caches visible/selection summaries
   across cursor moves and redraws with age-tier boundary tracking, idle 100 ms polling avoids
   redundant redraws, and width truncation uses binary search over grapheme byte boundaries. (#39)
-
-- Dependency patch bump: `clap` 4.6.9 → 4.6.10 (`clap_builder` 4.6.7 → 4.6.10). (#32)
-- Commit-message law allows exactly one attribution trailer: Dependabot's machine sign-off
+- **Dependencies and CI/release automation:** upgraded `ratatui` `0.30` and `crossterm` `0.29`
+  together (#24), updated `clap` `4.6.9` → `4.6.10` (#32) plus routine Cargo and GitHub Actions
+  dependency waves (#17–#21, #25), added `workflow_dispatch` dry-run and strict archive `verify`
+  checks to `.github/workflows/release.yml` (#24), ran CI across pull requests targeting any base
+  branch (#30), and pinned `cargo-tarpaulin` `0.37.6` (`--locked`) plus `rust-toolchain.toml`
+  channel selection in CI (#42).
+- **Commit-message law:** allows exactly one attribution trailer: Dependabot's machine sign-off
   `Signed-off-by: dependabot[bot] <support@github.com>`. GitHub credits only the commit author and
   `Co-authored-by:` trailers, so that line cannot alter the contributor list. Every other trailer
   remains rejected, and `Co-authored-by:` remains forbidden for all identities. (#26)
@@ -193,25 +206,6 @@ First release: Btrfs CoW sharing and AUR packaging on top of the feature roadmap
   tree. (#6)
 - Release workflow publishes reliably: the tag is materialised for `--notes-from-tag`, ref
   auto-follow is avoided, and the publish job holds least privilege. (#6, #7)
-
----
-
-## Not yet released, on `main`
-
-Commits merged after `v0.1.1` that are not part of a tag:
-
-| Change | PR |
-| --- | --- |
-| Dependabot maintenance wave (Cargo and GitHub Actions) | #17–#21, #25 |
-| ratatui 0.30 and crossterm 0.29 upgraded together, since the two cannot land separately | #24 |
-| Release workflow: manual dry run, `--repo` fix, and two review-found gaps closed | #24 |
-| History rewrite removing attribution trailers, with the source-tarball checksum rebound | — |
-| Deletion-path safety: bounded traversal, durable trash, visible fallback cause | #27 |
-| Commit-message law: Dependabot machine sign-off allowed | #26 |
-| `clap` 4.6.9 → 4.6.10 lockfile update | #32 |
-
-The next tag will be the first to exercise the release workflow's `verify` job and
-`download-artifact@v8` through the publish path.
 
 ---
 
