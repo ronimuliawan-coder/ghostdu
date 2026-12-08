@@ -3,11 +3,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-stable-brightgreen.svg)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Linux-orange.svg)]()
-[![Binary Size](https://img.shields.io/badge/binary-1.9_MB-purple.svg)]()
+[![Binary Size](https://img.shields.io/badge/binary-2.1_MB-purple.svg)]()
 
 > **Modern, native Linux disk usage & ghost file analyzer with wastebin support, smart deletion safety tiers, and zero-flag headaches.**
 
-`ghostdu` is a compact (1.9 MB native binary) terminal disk usage analyzer engineered in Rust. Inspired by `ncdu`, it is designed to eliminate common frustrations: no need to remember complex exclusion flags, automatic isolation of Docker and ghost artifacts, 4-tier deletion safety badges, native FreeDesktop wastebin/trash integration, and responsive rendering down to the smallest terminal window.
+`ghostdu` is a compact (2.1 MB native binary) terminal disk usage analyzer engineered in Rust. Inspired by `ncdu`, it is designed to eliminate common frustrations: no need to remember complex exclusion flags, automatic isolation of Docker and ghost artifacts, 4-tier deletion safety badges, native FreeDesktop wastebin/trash integration, and responsive rendering down to the smallest terminal window.
 
 ---
 
@@ -91,8 +91,8 @@ High-impact disk consumers across modern Linux desktop and developer environment
 - **In-Place Refresh (`r` / `R`)**: Refresh directory contents or the entire tree without restarting.
 
 ### 📱 Responsive & Ultra-Lightweight
-- **1.9 MB standalone native binary** (stripped, LTO enabled, zero runtime overhead).
-- Real-time animated scan progress. Measured: full 109 GiB home scan in ~21 s (NVMe btrfs, single-threaded stat traversal, sys-time-bound; 2026-10-25).
+- **2.1 MB standalone native binary** (stripped, LTO enabled, zero runtime overhead).
+- Parallel directory traversal (2–8 workers) with ancestry path reconstruction and real-time animated scan progress. Measured: 56.33 GiB / 874.2k-item home summary scan in 0.54–0.57 s warm (1.48 s cold), 212.4 MiB peak RSS (NVMe btrfs; 2026-12-08).
 - Dynamically adapts from widescreen displays down to tiny 20x3 terminal windows.
 - Non-interactive summary mode for scripts (`ghostdu --summary` or piped output).
 
@@ -200,7 +200,7 @@ Run the comprehensive unit and integration test suite:
 cargo test
 ```
 
-All 310 unit and integration tests (plus 2 environment-gated ignored tests) verify:
+All 325 unit and integration tests (plus 2 environment-gated ignored tests) verify:
 - Automatic virtual filesystem exclusion (`/proc`, `/sys`, `/dev`, `/run`)
 - Inode deduplication on hard links
 - Safety tier classification and system deletion guardrails
