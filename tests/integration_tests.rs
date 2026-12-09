@@ -1441,22 +1441,32 @@ mod desktop_handoff_tests {
             if name_str.parse::<u32>().is_err() {
                 continue;
             }
-            let stat = match std::fs::read_to_string(entry.path().join("stat")) {
+            let stat = match std::fs::read(entry.path().join("stat")) {
                 Ok(stat) => stat,
                 Err(err)
                     if err.kind() == std::io::ErrorKind::NotFound
+                        || err.kind() == std::io::ErrorKind::PermissionDenied
                         || err.raw_os_error() == Some(libc::ESRCH) =>
                 {
                     continue;
                 }
                 Err(err) => return Err(err),
             };
-            // Field 4 (ppid) is index 1 after the last ')' closing `comm`.
-            let Some((_, rest)) = stat.rsplit_once(')') else {
+            // Field 4 (ppid) is index 1 after the last ')' closing `comm`;
+            // scan raw bytes so non-UTF-8 `comm` names never fail decoding.
+            let Some(close_idx) = stat.iter().rposition(|&b| b == b')') else {
                 continue;
             };
-            if let Some(ppid) = rest.split_whitespace().nth(1) {
-                if ppid.parse::<u32>() == Ok(parent_pid) {
+            if let Some(ppid_bytes) = stat[close_idx + 1..]
+                .split(|b| b.is_ascii_whitespace())
+                .filter(|s| !s.is_empty())
+                .nth(1)
+            {
+                if std::str::from_utf8(ppid_bytes)
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    == Some(parent_pid)
+                {
                     return Ok(true);
                 }
             }
@@ -1511,7 +1521,20 @@ mod desktop_handoff_tests {
         }
     }
 
+    fn write_worker_record(
+        record_file: &std::path::Path,
+        arm: &str,
+        expected_path: &std::path::Path,
+        token: &str,
+    ) {
+        use std::os::unix::ffi::OsStrExt;
+        let mut bytes = format!("{arm}\0{token}\0").into_bytes();
+        bytes.extend_from_slice(expected_path.as_os_str().as_bytes());
+        std::fs::write(record_file, bytes).unwrap();
+    }
+
     fn verified_worker_arm(arm_env: &str, token_file_env: &str, token_env: &str) -> Option<String> {
+        use std::os::unix::ffi::OsStrExt;
         if !std::env::args().any(|arg| arg == "--exact") {
             return None;
         }
@@ -1519,15 +1542,14 @@ mod desktop_handoff_tests {
         let token_file = std::env::var_os(token_file_env)?;
         let token = std::env::var(token_env).ok()?;
         let actual_path = std::env::var_os("PATH")?;
-        let recorded = std::fs::read_to_string(token_file).ok()?;
-        let mut lines = recorded.lines();
-        let expected_arm = lines.next()?;
-        let expected_path = lines.next()?;
-        let expected_token = lines.next()?;
-        if lines.next().is_some()
-            || expected_arm != arm
-            || expected_token != token
-            || actual_path != std::ffi::OsStr::new(expected_path)
+        let recorded = std::fs::read(token_file).ok()?;
+        let mut parts = recorded.splitn(3, |&b| b == 0);
+        let expected_arm = parts.next()?;
+        let expected_token = parts.next()?;
+        let expected_path = parts.next()?;
+        if expected_arm != arm.as_bytes()
+            || expected_token != token.as_bytes()
+            || actual_path.as_bytes() != expected_path
         {
             return None;
         }
@@ -1611,11 +1633,7 @@ mod desktop_handoff_tests {
 
         let present_token = format!("present-{}", std::process::id());
         let present_token_file = token_dir.path().join("present.token");
-        std::fs::write(
-            &present_token_file,
-            format!("present\n{}\n{present_token}\n", tools.path().display()),
-        )
-        .unwrap();
+        write_worker_record(&present_token_file, "present", tools.path(), &present_token);
         let present_status = std::process::Command::new(&exe)
             .args(["--exact", "desktop_handoff_tests::open_and_copy_both_arms"])
             .env(ARM_ENV, "present")
@@ -1629,11 +1647,12 @@ mod desktop_handoff_tests {
 
         let missing_token = format!("missing-{}", std::process::id());
         let missing_token_file = token_dir.path().join("missing.token");
-        std::fs::write(
+        write_worker_record(
             &missing_token_file,
-            format!("missing\n{}\n{missing_token}\n", missing_path.display()),
-        )
-        .unwrap();
+            "missing",
+            &missing_path,
+            &missing_token,
+        );
         let missing_status = std::process::Command::new(&exe)
             .args(["--exact", "desktop_handoff_tests::open_and_copy_both_arms"])
             .env(ARM_ENV, "missing")

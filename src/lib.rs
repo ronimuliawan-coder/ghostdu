@@ -122,8 +122,20 @@ pub(crate) fn spawn_clean_sleep(secs: &str) -> std::process::Child {
 }
 
 #[cfg(test)]
+#[cfg(not(tarpaulin_include))]
+unsafe fn install_non_cloexec_fd_in_child(cmd: &mut std::process::Command, raw_fd: libc::c_int) {
+    use std::os::unix::process::CommandExt;
+    cmd.pre_exec(move || {
+        if libc::fcntl(raw_fd, libc::F_SETFD, 0) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    });
+}
+
+#[cfg(test)]
 mod fd_cleanup_tests {
-    use super::spawn_clean_command;
+    use super::{install_non_cloexec_fd_in_child, spawn_clean_command};
     use std::os::fd::AsRawFd;
 
     #[test]
@@ -133,11 +145,15 @@ mod fd_cleanup_tests {
             std::fs::write(held.path(), vec![0u8; 64]).unwrap();
             std::fs::remove_file(held.path()).unwrap();
             let raw_fd = held.as_file().as_raw_fd();
-            // Clear FD_CLOEXEC so this deleted descriptor would normally leak across exec.
-            assert_eq!(unsafe { libc::fcntl(raw_fd, libc::F_SETFD, 0) }, 0);
 
+            // Clear FD_CLOEXEC strictly inside the forked child (registered in
+            // FIFO order before `spawn_clean_command` sets FD_CLOEXEC back), so
+            // sibling test threads' spawns never inherit this deleted FD.
             let mut sleep_cmd = std::process::Command::new("sleep");
             sleep_cmd.arg("30");
+            unsafe {
+                install_non_cloexec_fd_in_child(&mut sleep_cmd, raw_fd);
+            }
             let mut child = spawn_clean_command(&mut sleep_cmd, force_fallback).unwrap();
             assert!(
                 crate::ghost::describe_pid_ghost(child.id()).is_none(),

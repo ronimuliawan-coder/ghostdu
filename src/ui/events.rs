@@ -2024,29 +2024,30 @@ mod key_jump_tests {
 
         // 6. Multiple slow-failing helpers share one cumulative UI timeout budget:
         // verify the recorded per-attempt remaining budgets strictly shrink rather
-        // than resetting per helper.
+        // than resetting per helper (generous 300 ms UI window avoids load flakes
+        // on the first shell spawn).
         let budget_handle = fx.app.begin_clipboard_job();
         let mut observed_budgets = Vec::new();
         let budget_outcome = copy_to_clipboard_with_budgets(
             &target,
             "budget",
             &[
-                ("sh", &["-c", "sleep 0.025; exit 1"]),
-                ("sh", &["-c", "sleep 0.025; exit 1"]),
-                ("sh", &["-c", "sleep 0.05; exit 0"]),
+                ("sh", &["-c", "sleep 0.04; exit 1"]),
+                ("sh", &["-c", "sleep 0.5; exit 1"]),
+                ("sh", &["-c", "exit 0"]),
             ],
-            Duration::from_millis(35),
-            Duration::from_millis(120),
+            Duration::from_millis(300),
+            Duration::from_millis(1000),
             budget_handle,
             Some(&mut observed_budgets),
         )
         .unwrap();
         assert_eq!(budget_outcome, ClipboardOutcome::Pending);
         assert_eq!(observed_budgets.len(), 2, "{observed_budgets:?}");
-        assert!(observed_budgets[0] <= Duration::from_millis(35));
+        assert!(observed_budgets[0] <= Duration::from_millis(300));
         assert!(
             observed_budgets[1] < observed_budgets[0]
-                && observed_budgets[1] <= Duration::from_millis(20),
+                && observed_budgets[1] <= Duration::from_millis(265),
             "remaining UI budget must shrink across helpers: {observed_budgets:?}"
         );
         fx.app
@@ -2147,9 +2148,24 @@ mod key_jump_tests {
         assert!(clipboard_status(&target, Ok(ClipboardOutcome::Pending)).starts_with("Copying "));
     }
 
+    fn shell_single_quote_bytes(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes.len() + 2);
+        out.push(b'\'');
+        for &b in bytes {
+            if b == b'\'' {
+                out.extend_from_slice(b"'\\''");
+            } else {
+                out.push(b);
+            }
+        }
+        out.push(b'\'');
+        out
+    }
+
     #[test]
     fn desktop_open_and_copy_cover_present_and_missing_tools() {
         use super::key_matrix_tests::{fake_desktop_tools, fake_desktop_tools_with};
+        use std::os::unix::ffi::OsStrExt;
         use std::time::{Duration, Instant};
 
         {
@@ -2195,31 +2211,36 @@ mod key_jump_tests {
         }
 
         // Background fallback helper uses the resolved fake tool directory even
-        // after the guard drops on the test thread.
-        let marker_dir = tempfile::tempdir().unwrap();
+        // after the guard drops on the test thread. The gate file prevents
+        // `wl-copy` from failing until after `FakeDesktopToolsGuard` drops,
+        // and the `'` / `$` / `` ` `` prefix verifies shell-safe path quoting.
+        let marker_dir = tempfile::Builder::new()
+            .prefix("q'u$o`te-")
+            .tempdir()
+            .unwrap();
+        let gate_file = marker_dir.path().join("release.gate");
         let fallback_marker = marker_dir.path().join("xclip-ran");
+        let quoted_gate = shell_single_quote_bytes(gate_file.as_os_str().as_bytes());
+        let quoted_marker = shell_single_quote_bytes(fallback_marker.as_os_str().as_bytes());
         let mut fx = fixture();
+        let tools_dir_path;
         {
             use std::os::unix::fs::PermissionsExt;
             let tools = fake_desktop_tools_with(&[]);
-            std::fs::write(
-                tools.path().join("wl-copy"),
-                "#!/bin/sh\ncat > /dev/null\nsleep 0.25\nexit 1\n",
-            )
-            .unwrap();
+            tools_dir_path = tools.path().to_path_buf();
+            let mut wl_script = Vec::from(b"#!/bin/sh\ncat > /dev/null\nwhile [ ! -f ");
+            wl_script.extend_from_slice(&quoted_gate);
+            wl_script.extend_from_slice(b" ]; do sleep 0.01; done\nexit 1\n");
+            std::fs::write(tools.path().join("wl-copy"), wl_script).unwrap();
             std::fs::set_permissions(
                 tools.path().join("wl-copy"),
                 std::fs::Permissions::from_mode(0o755),
             )
             .unwrap();
-            std::fs::write(
-                tools.path().join("xclip"),
-                format!(
-                    "#!/bin/sh\ncat > /dev/null\ntouch \"{}\"\nexit 0\n",
-                    fallback_marker.display()
-                ),
-            )
-            .unwrap();
+            let mut xclip_script = Vec::from(b"#!/bin/sh\ncat > /dev/null\ntouch ");
+            xclip_script.extend_from_slice(&quoted_marker);
+            xclip_script.extend_from_slice(b"\nexit 0\n");
+            std::fs::write(tools.path().join("xclip"), xclip_script).unwrap();
             std::fs::set_permissions(
                 tools.path().join("xclip"),
                 std::fs::Permissions::from_mode(0o755),
@@ -2234,7 +2255,13 @@ mod key_jump_tests {
                 .current_status()
                 .unwrap_or("")
                 .starts_with("Copying "));
+            assert!(!fallback_marker.exists());
         }
+        // Guard has dropped on the test thread, yet the background job's keepalive
+        // still preserves the fake tool directory until the gate releases `wl-copy`.
+        assert!(tools_dir_path.join("xclip").exists());
+        assert!(!fallback_marker.exists());
+        std::fs::write(&gate_file, b"go").unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         while !fx.app.current_status().unwrap_or("").starts_with("Copied:")
             && Instant::now() < deadline
