@@ -2034,7 +2034,7 @@ mod key_jump_tests {
             &[
                 ("sh", &["-c", "sleep 0.04; exit 1"]),
                 ("sh", &["-c", "sleep 0.5; exit 1"]),
-                ("sh", &["-c", "exit 0"]),
+                ("sh", &["-c", "cat > /dev/null; exit 0"]),
             ],
             Duration::from_millis(300),
             Duration::from_millis(1000),
