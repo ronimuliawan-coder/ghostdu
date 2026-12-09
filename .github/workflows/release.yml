@@ -6,10 +6,11 @@ name: Release
 # everything as a GitHub Release. `packaging/ghostdu-bin/PKGBUILD` downloads
 # the x86_64 tarball assembled here, so keep its file list in sync.
 #
-# Least privilege by job: the build and verify jobs are read-only (the build
-# jobs run untrusted dependency build scripts without persisted git credentials
-# or OIDC token access), the attest job holds only OIDC/attestation write
-# permissions for verified archives, and only the publish job can write releases.
+# Least privilege by job: the build, verify, and sbom jobs are read-only (the
+# build and sbom jobs run untrusted dependency metadata/build scripts without
+# persisted git credentials or OIDC token access), the attest job holds only
+# OIDC/attestation write permissions for verified archives, and only the publish
+# job can write releases.
 # Release notes are written by hand at release time (`gh release edit`):
 # --generate-notes on the first tag lists every historical housekeeping PR,
 # which wagged the v0.1.0 notes.
@@ -19,8 +20,8 @@ on:
   # Manual dry run. The artifact and attestation actions appear only in this
   # workflow, which a tag push is otherwise the only way to reach, so a green
   # ordinary PR proves nothing about them. Dispatching runs the full
-  # build -> upload -> download -> attest path and skips only the publish step,
-  # which would otherwise try to `gh release create` a branch name.
+  # build/sbom -> upload -> download -> attest path and skips only the publish
+  # step, which would otherwise try to `gh release create` a branch name.
   workflow_dispatch:
 
 permissions:
@@ -95,18 +96,89 @@ jobs:
             ghostdu-*-aarch64.tar.gz
             ghostdu-*-aarch64.tar.gz.sha256
 
+  # Generates a locked CycloneDX 1.5 JSON SBOM in a separate read-only job with
+  # no OIDC/attestation token access so third-party tooling and Cargo metadata
+  # execution never share credentials with the signing step.
+  sbom:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read toolchain channel
+        id: toolchain
+        run: |
+          channel="$(python3 -c "import tomllib; print(tomllib.load(open('rust-toolchain.toml', 'rb'))['toolchain']['channel'])")"
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - name: Resolve version and lockfile
+        id: version
+        run: |
+          cargo_ver="$(cargo metadata --locked --format-version 1 --no-deps | python3 -c "import json,sys; print(json.load(sys.stdin)['packages'][0]['version'])")"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            test "${GITHUB_REF_NAME#v}" = "$cargo_ver" || \
+              { echo "tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${cargo_ver}"; exit 1; }
+          fi
+          # Verify full locked dependency metadata resolves before running cargo-cyclonedx.
+          cargo metadata --locked --format-version 1 > /dev/null
+          echo "version=$cargo_ver" >> "$GITHUB_OUTPUT"
+
+      - name: Install cargo-cyclonedx 0.5.10
+        run: |
+          set -euo pipefail
+          tmp_dl="$RUNNER_TEMP/cargo-cyclonedx-dl"
+          tool_bin="$RUNNER_TEMP/cyclonedx-bin"
+          mkdir -p "$tmp_dl" "$tool_bin"
+          curl -fsSL \
+            "https://github.com/CycloneDX/cyclonedx-rust-cargo/releases/download/cargo-cyclonedx-0.5.10/cargo-cyclonedx-x86_64-unknown-linux-gnu.tar.xz" \
+            -o "$tmp_dl/cargo-cyclonedx.tar.xz"
+          echo "2e4ef64a53c0a38d4b7d805c593b5f47ecd29821e98d81e484d03abaa0edb95f  $tmp_dl/cargo-cyclonedx.tar.xz" | sha256sum -c -
+          tar -xJf "$tmp_dl/cargo-cyclonedx.tar.xz" -C "$tool_bin" --strip-components=1 \
+            cargo-cyclonedx-x86_64-unknown-linux-gnu/cargo-cyclonedx
+          chmod +x "$tool_bin/cargo-cyclonedx"
+
+      - name: Generate CycloneDX 1.5 SBOM
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          sbom="ghostdu-${VERSION}.cdx.json"
+          "$RUNNER_TEMP/cyclonedx-bin/cargo-cyclonedx" cyclonedx \
+            --format json \
+            --spec-version 1.5 \
+            --override-filename "ghostdu-${VERSION}.cdx"
+          test -s "$sbom"
+          python3 -c "import json, sys; d = json.load(open(sys.argv[1])); assert d['bomFormat'] == 'CycloneDX' and d['specVersion'] == '1.5' and d.get('serialNumber') and len(d.get('components', [])) > 0, list(d.keys()); print(f'Validated {sys.argv[1]}: {len(d[\"components\"])} components')" "$sbom"
+          sha256sum "$sbom" > "$sbom.sha256"
+
+      - name: Upload SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-sbom
+          path: |
+            ghostdu-*.cdx.json
+            ghostdu-*.cdx.json.sha256
+
   # Proves the upload -> download round trip on every path, including a manual
   # dry run. The publish job below cannot serve as that proof: it is skipped on
   # a dispatch, and a release is the one side effect a dry run must not have.
   verify:
-    needs: build
+    needs: [build, sbom]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Download tarballs
+      - name: Download release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-tarball-*
+          pattern: release-*
           merge-multiple: true
 
       - name: Verify artifact round trip
@@ -124,6 +196,11 @@ jobs:
             sha256sum -c "ghostdu-"*"-$arch.tar.gz.sha256"
             tar -tzf "ghostdu-"*"-$arch.tar.gz" | sort
           done
+          shopt -s nullglob
+          sboms=(ghostdu-*.cdx.json)
+          test "${#sboms[@]}" -eq 1
+          sha256sum -c "${sboms[0]}.sha256"
+          python3 -c "import json, sys; d = json.load(open(sys.argv[1])); assert d['bomFormat'] == 'CycloneDX' and d['specVersion'] == '1.5' and d.get('serialNumber') and len(d.get('components', [])) > 0" "${sboms[0]}"
           # Every archive listed above must also actually extract, so a corrupt
           # aarch64 asset cannot ride along on the x86_64 binary running here.
           for arch in x86_64 aarch64; do
@@ -134,10 +211,10 @@ jobs:
           # it sits at the archive root next to its man page and completions.
           ./unpacked-x86_64/ghostdu --version
 
-  # Runs after verify in a separate job with no Cargo execution so untrusted
-  # dependency build scripts never gain OIDC/attestation token access.
+  # Runs after verify and sbom in a separate job with no Cargo execution so
+  # untrusted dependency build scripts never gain OIDC/attestation token access.
   attest:
-    needs: [build, verify]
+    needs: [build, verify, sbom]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -145,19 +222,36 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - name: Download tarballs
+      - name: Download release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-tarball-*
+          pattern: release-*
           merge-multiple: true
 
+      - name: Resolve SBOM path
+        id: sbom
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          sboms=(ghostdu-*.cdx.json)
+          test "${#sboms[@]}" -eq 1
+          sha256sum -c "${sboms[0]}.sha256"
+          echo "path=${sboms[0]}" >> "$GITHUB_OUTPUT"
+
       - name: Attest build provenance
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c698aa569d6 # v4.2.2
         with:
           subject-path: ghostdu-*.tar.gz
 
+      - name: Attest SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c698aa569d6 # v4.2.2
+        with:
+          subject-path: ghostdu-*.tar.gz
+          sbom-path: ${{ steps.sbom.outputs.path }}
+
   publish:
-    needs: [build, verify, attest]
+    needs: [build, verify, sbom, attest]
     # Only a tag *push* publishes. ref_type alone is not enough: a manual
     # dispatch may target a tag ref, which would pass that gate and create a
     # release during what is meant to be a dry run.
@@ -176,10 +270,10 @@ jobs:
           ref: ${{ github.ref }}
           fetch-tags: true
 
-      - name: Download tarballs
+      - name: Download release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-tarball-*
+          pattern: release-*
           merge-multiple: true
 
       - name: Publish GitHub Release
@@ -196,4 +290,5 @@ jobs:
           # and the checkout above already establishes the repository.
           gh release create "$GITHUB_REF_NAME" \
             --title "$GITHUB_REF_NAME" --notes-from-tag \
-            ghostdu-*.tar.gz ghostdu-*.tar.gz.sha256
+            ghostdu-*.tar.gz ghostdu-*.tar.gz.sha256 \
+            ghostdu-*.cdx.json ghostdu-*.cdx.json.sha256

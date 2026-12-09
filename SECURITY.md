@@ -7,8 +7,8 @@ single-maintainer project; older releases are not backpatched.
 
 | Version | Supported |
 | ------- | --------- |
-| 0.1.x   | yes       |
-| < 0.1   | no        |
+| 0.2.x   | yes       |
+| < 0.2   | no        |
 
 ## Reporting a vulnerability
 
@@ -59,21 +59,31 @@ limitation; it may already be intentional.
 
 ## Release verification
 
-Release archives ship with `.sha256` sidecar files for integrity checks, and
-releases built after `v0.1.1` also emit keyless Sigstore SLSA build provenance
-attestations via `actions/attest`:
+Release archives ship with `.sha256` sidecar files for integrity checks. Releases
+built after `v0.1.1` also emit keyless Sigstore SLSA build provenance
+attestations via `actions/attest`, and releases built after `v0.2.0` attach a
+CycloneDX 1.5 JSON SBOM (`ghostdu-<version>.cdx.json` + `.sha256`) alongside a
+signed `https://cyclonedx.org/bom` SBOM attestation:
 
 ```sh
 sha256sum -c ghostdu-<version>-<arch>.tar.gz.sha256
+sha256sum -c ghostdu-<version>.cdx.json.sha256
 gh attestation verify ghostdu-<version>-<arch>.tar.gz \
   --repo ronimuliawan-coder/ghostdu \
   --signer-workflow ronimuliawan-coder/ghostdu/.github/workflows/release.yml \
   --source-ref refs/tags/v<version>
+gh attestation verify ghostdu-<version>-<arch>.tar.gz \
+  --repo ronimuliawan-coder/ghostdu \
+  --predicate-type https://cyclonedx.org/bom \
+  --signer-workflow ronimuliawan-coder/ghostdu/.github/workflows/release.yml \
+  --source-ref refs/tags/v<version>
 ```
 
-The `.sha256` file catches corruption against the release page; `gh attestation
-verify` cryptographically binds the tarball digest to this repository, tag ref,
-and release workflow. `v0.1.0` and `v0.1.1` carry `.sha256` checksums only.
+The `.sha256` files catch corruption against the release page; `gh attestation
+verify` cryptographically binds the tarball digest (and, after `v0.2.0`, the
+CycloneDX SBOM predicate) to this repository, tag ref, and release workflow.
+`v0.1.0` and `v0.1.1` carry archive `.sha256` checksums only, and `v0.2.0`
+carries archive `.sha256` checksums plus SLSA build provenance.
 
 ## Out of scope
 
