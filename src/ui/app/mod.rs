@@ -1,0 +1,569 @@
+use crate::fs::entry::{DeleteSafety, FileEntry};
+use crate::fs::mount_info::{query_fs_info, DetailedItemInfo, FsMountInfo};
+use crate::fs::scanner::ScannerOptions;
+use crate::ghost::{
+    fetch_docker_disk_info, scan_deleted_open_files, DeletedOpenFile, DockerDiskInfo,
+};
+use crate::ops::TargetIdentities;
+use std::cell::{Cell, RefCell};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
+mod actions;
+mod janitor;
+mod navigation;
+mod selection;
+
+#[cfg(test)]
+mod behavior_tests;
+#[cfg(test)]
+mod reconciliation_tests;
+#[cfg(test)]
+mod state_tests;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveView {
+    Filesystem,
+    GhostInspector,
+    TopFiles,
+    Janitor,
+    HelpModal,
+    ConfirmModal,
+    ItemInfoModal,
+}
+
+/// Leaderboard size; the ranking heap never holds more entries.
+const TOP_FILES_LIMIT: usize = 50;
+
+/// One ranked row of the Top-50 leaderboard. Snapshot data for display; the
+/// destructive actions re-verify the live target before touching disk.
+#[derive(Debug, Clone)]
+pub struct TopFile {
+    pub path: PathBuf,
+    pub name: String,
+    pub size: u64,
+    pub disk_usage: u64,
+    pub safety: DeleteSafety,
+}
+
+/// Scope of the Janitor view: the current directory or the whole scan tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JanitorScope {
+    Current,
+    Global,
+}
+
+/// One toggleable janitor row. A directory unit covers its whole subtree;
+/// grouped loose files share their parent row but only trash the listed files.
+#[derive(Debug, Clone)]
+pub struct JanitorItem {
+    pub display: String,
+    pub targets: Vec<PathBuf>,
+    pub size: u64,
+    /// Trash contents cannot be trashed again; only permanent delete applies.
+    pub trash_only_delete: bool,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct JanitorCategory {
+    pub title: &'static str,
+    pub items: Vec<JanitorItem>,
+    pub expanded: bool,
+    /// Sum of item sizes, computed at build so rendering never re-sums.
+    pub total: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GhostFilterMode {
+    ShowAll,
+    HideGhost,
+    GhostOnly,
+}
+
+impl GhostFilterMode {
+    pub fn next(&self) -> Self {
+        match self {
+            GhostFilterMode::ShowAll => GhostFilterMode::HideGhost,
+            GhostFilterMode::HideGhost => GhostFilterMode::GhostOnly,
+            GhostFilterMode::GhostOnly => GhostFilterMode::ShowAll,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            GhostFilterMode::ShowAll => "All Files",
+            GhostFilterMode::HideGhost => "Ghost Files Hidden",
+            GhostFilterMode::GhostOnly => "Ghost Files ONLY",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortMode {
+    BySizeDesc,
+    BySizeAsc,
+    ByName,
+    ByItems,
+    ByAgeDesc,
+    ByAgeAsc,
+}
+
+impl SortMode {
+    pub fn next(&self) -> Self {
+        match self {
+            SortMode::BySizeDesc => SortMode::BySizeAsc,
+            SortMode::BySizeAsc => SortMode::ByName,
+            SortMode::ByName => SortMode::ByItems,
+            SortMode::ByItems => SortMode::ByAgeDesc,
+            SortMode::ByAgeDesc => SortMode::ByAgeAsc,
+            SortMode::ByAgeAsc => SortMode::BySizeDesc,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            SortMode::BySizeDesc => "Size (desc)",
+            SortMode::BySizeAsc => "Size (asc)",
+            SortMode::ByName => "Name",
+            SortMode::ByItems => "Item Count",
+            SortMode::ByAgeDesc => "Age (oldest)",
+            SortMode::ByAgeAsc => "Age (newest)",
+        }
+    }
+}
+
+/// Builds the status line for a trash action.
+///
+/// Pure so the degraded-destination and partial-failure wordings are testable
+/// without performing a real move.
+fn trash_status_message(
+    moved: usize,
+    failed: usize,
+    first_failure: Option<&str>,
+    warning: Option<&str>,
+) -> String {
+    // A note can belong to moves that *did* succeed, so a batch that also has
+    // failures must still report it; otherwise a degraded destination is hidden
+    // for exactly the runs the user is most likely to inspect.
+    let note = match warning {
+        Some(note) => format!(" — {note}"),
+        None => String::new(),
+    };
+    if failed > 0 {
+        let reason = first_failure.unwrap_or("unknown error");
+        return format!("Moved {moved} to wastebin, {failed} failed: {reason}{note}");
+    }
+    format!("✔ Moved {moved} items to Wastebin{note}")
+}
+
+#[derive(Debug)]
+pub enum ConfirmAction {
+    MoveToTrash,
+    PermanentDelete,
+    DockerPrune,
+    KillProcess {
+        pid: u32,
+        name: String,
+        start_time: u64,
+        /// Pinned handle to the confirmed instance. Signals go through it, so
+        /// PID reuse cannot redirect them. `None` only on kernels predating
+        /// pidfd (below the app's 5.6 floor): execution refuses without one.
+        pidfd: Option<rustix::fd::OwnedFd>,
+    },
+}
+
+mod tracked_root {
+    use std::ops::Deref;
+
+    use crate::fs::FileEntry;
+
+    /// Read-only wrapper around the root `FileEntry` that forces mutations
+    /// through `&mut App` accessors so derived UI caches stay coherent.
+    #[derive(Debug, Clone)]
+    pub struct TrackedRoot(FileEntry);
+
+    impl TrackedRoot {
+        pub(super) fn new(entry: FileEntry) -> Self {
+            Self(entry)
+        }
+
+        pub(super) fn as_mut(&mut self, tree_epoch: &mut u64) -> &mut FileEntry {
+            *tree_epoch = tree_epoch.wrapping_add(1);
+            &mut self.0
+        }
+    }
+
+    impl Deref for TrackedRoot {
+        type Target = FileEntry;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+}
+
+pub(crate) struct ActiveClipboardAttempt {
+    pub(crate) child: Option<std::process::Child>,
+    pub(crate) stop_writer: Arc<AtomicBool>,
+    pub(crate) write_ok: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct ClipboardGateState {
+    pub(crate) seq: u64,
+    pub(crate) active: Option<ActiveClipboardAttempt>,
+}
+
+pub(crate) type ClipboardGate = Arc<std::sync::Mutex<ClipboardGateState>>;
+
+pub(crate) struct ClipboardJobHandle {
+    pub(crate) seq: u64,
+    pub(crate) tx: crossbeam_channel::Sender<(u64, String)>,
+    pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) gate: ClipboardGate,
+}
+
+pub use tracked_root::TrackedRoot;
+
+pub struct App {
+    pub root_path: PathBuf,
+    canonical_root_path: PathBuf,
+    pub root_entry: TrackedRoot,
+    /// Scan flags in effect; refreshes reuse them so CLI options persist.
+    pub scan_options: ScannerOptions,
+    pub path_stack: Vec<usize>, // Index stack navigating into child directories
+    pub selected_paths: HashSet<PathBuf>,
+    selected_identities: TargetIdentities,
+    action_identities: TargetIdentities,
+    pub active_view: ActiveView,
+    pub previous_view: ActiveView,
+    pub ghost_filter: GhostFilterMode,
+    pub sort_mode: SortMode,
+    pub apparent_size: bool,
+    pub cursor_index: usize,
+    pub scroll_offset: Cell<usize>,
+    pub search_query: String,
+    pub is_searching: bool,
+    pub status_message: Option<(String, std::time::Instant)>,
+    status_seq: u64,
+    pub pending_action: Option<ConfirmAction>,
+    pub action_targets: Vec<PathBuf>,
+    pub action_total_size: u64,
+    /// Scroll offset for the multi-target list in the confirmation modal.
+    pub confirm_list_offset: usize,
+    /// Itemized Docker prune selection (audit H4), indexed like
+    /// `prune_categories()`. Dangling images default on; the three
+    /// unfiltered destructive categories must be opted into explicitly.
+    pub docker_prune_selection: [bool; 4],
+    /// Cursor inside the itemized Docker prune modal.
+    pub docker_prune_cursor: usize,
+    pub action_safety_blocked: bool,
+    pub action_has_recheck: bool,
+    pub action_has_system: bool,
+    pub safe_only_filter: bool,
+    pub stale_only_filter: bool,
+
+    // Ghost Inspector data
+    /// Whether the Docker and deleted-open data has been fetched yet. Startup
+    /// only needs the filesystem view, so the queries that can block on a live
+    /// daemon are deferred until the inspector is first opened. Explicit state
+    /// (rather than a defaulted `DockerDiskInfo`) so "not fetched yet" cannot
+    /// be rendered as "no Docker daemon".
+    ghost_loaded: bool,
+    pub docker_info: DockerDiskInfo,
+    pub deleted_open_files: Vec<DeletedOpenFile>,
+    pub ghost_tab_index: usize, // 0 = Docker, 1 = Deleted-Open Files
+    pub ghost_cursor_index: usize,
+    pub top_files: Vec<TopFile>,
+    pub top_cursor: usize,
+    pub janitor_cats: Vec<JanitorCategory>,
+    pub janitor_cursor: usize,
+    pub janitor_scope: JanitorScope,
+    /// Selected-byte total, refreshed on rebuild/toggle so rendering is O(page).
+    pub janitor_selected_bytes: u64,
+    pub janitor_offset: Cell<usize>,
+    pub ghost_docker_scroll_offset: Cell<usize>,
+    pub ghost_deleted_scroll_offset: Cell<usize>,
+
+    // Global Filesystem and Detailed Item Info
+    pub fs_info: Option<FsMountInfo>,
+    pub item_info: Option<DetailedItemInfo>,
+    /// Btrfs subvolume boundaries (mount path -> subvolume name), loaded once
+    /// from mountinfo. Empty on non-btrfs systems or unreadable mountinfo.
+    pub btrfs_subvols: HashMap<PathBuf, String>,
+    /// Show per-file CoW sharing in the item panel (`--cow` flag).
+    pub cow: bool,
+    /// Snapshot imported from `--import`: browse-only. Every destructive or
+    /// rescanning path refuses with a status message instead of touching the
+    /// live filesystem (remote dev/ino can never verify locally, and a
+    /// remote PID table must never signal local processes).
+    pub imported: bool,
+
+    clipboard_tx: crossbeam_channel::Sender<(u64, String)>,
+    clipboard_rx: crossbeam_channel::Receiver<(u64, String)>,
+    clipboard_seq: u64,
+    clipboard_status_seq: u64,
+    clipboard_cancel: Option<Arc<AtomicBool>>,
+    clipboard_gate: ClipboardGate,
+    tree_epoch: u64,
+    visible_cache: RefCell<Option<VisibleChildrenCache>>,
+    selection_cache: RefCell<Option<SelectionSummaryCache>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VisibleCacheKey {
+    dir_ptr: usize,
+    children_ptr: usize,
+    children_len: usize,
+    dir_disk_usage: u64,
+    dir_size: u64,
+    dir_items_count: usize,
+    dir_mtime_secs: i64,
+    tree_epoch: u64,
+    ghost_filter: GhostFilterMode,
+    sort_mode: SortMode,
+    apparent_size: bool,
+    safe_only_filter: bool,
+    stale_only_filter: bool,
+    search_query: String,
+}
+
+#[derive(Debug, Clone)]
+struct VisibleChildrenCache {
+    key: VisibleCacheKey,
+    stale_floor: Option<i64>,
+    stale_ceil: Option<i64>,
+    indices: Vec<usize>,
+    #[cfg(test)]
+    rebuilds: usize,
+}
+
+fn stale_validity_window(children: &[FileEntry], now_secs: i64) -> (Option<i64>, Option<i64>) {
+    let mut floor: Option<i64> = None;
+    let mut ceil: Option<i64> = None;
+    for entry in children {
+        if entry.mtime_secs <= 0 {
+            continue;
+        }
+        if let Some(cutoff) = entry.mtime_secs.checked_add(180 * 86400) {
+            if cutoff <= now_secs {
+                floor = Some(floor.map_or(cutoff, |f| f.max(cutoff)));
+            } else {
+                ceil = Some(ceil.map_or(cutoff, |c| c.min(cutoff)));
+            }
+        }
+    }
+    (floor, ceil)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SelectionCacheKey {
+    tree_epoch: u64,
+    root_items_count: usize,
+    root_disk_usage: u64,
+    root_size: u64,
+    apparent_size: bool,
+    selected_len: usize,
+    selected_fingerprint: u64,
+}
+
+#[derive(Debug, Clone)]
+struct SelectionSummaryCache {
+    key: SelectionCacheKey,
+    total_size: u64,
+    #[cfg(test)]
+    rebuilds: usize,
+}
+
+fn hash_paths_fingerprint(paths: &HashSet<PathBuf>) -> u64 {
+    let mut acc = 0u64;
+    for path in paths {
+        let mut h = DefaultHasher::new();
+        path.hash(&mut h);
+        acc = acc.wrapping_add(h.finish());
+    }
+    acc
+}
+
+impl App {
+    pub fn new(root_path: impl Into<PathBuf>, root_entry: FileEntry) -> Self {
+        let root_path = root_path.into();
+        // Capture the canonical opening root once so later symlink replacement
+        // on disk cannot redefine the subtree mount-boundary anchor.
+        let canonical_root_path = root_path
+            .canonicalize()
+            .unwrap_or_else(|_| root_path.clone());
+        // Startup deliberately does NOT query Docker or /proc: those are only
+        // needed by the Ghost Inspector, and a wedged Docker daemon would
+        // otherwise stall the first frame by up to its 4s read timeout (or
+        // 14s wall clock). `ensure_ghost_loaded` fetches them on first open.
+        let fs_info = query_fs_info(&root_path);
+        let btrfs_subvols = std::fs::read("/proc/self/mountinfo")
+            .map(|topology| crate::fs::scanner::parse_btrfs_subvolumes(&topology))
+            .unwrap_or_default();
+        let (clipboard_tx, clipboard_rx) = crossbeam_channel::unbounded();
+
+        Self {
+            root_path,
+            canonical_root_path,
+            root_entry: TrackedRoot::new(root_entry),
+            scan_options: ScannerOptions::default(),
+            path_stack: Vec::new(),
+            selected_paths: HashSet::new(),
+            selected_identities: TargetIdentities::new(),
+            action_identities: TargetIdentities::new(),
+            active_view: ActiveView::Filesystem,
+            previous_view: ActiveView::Filesystem,
+            ghost_filter: GhostFilterMode::ShowAll,
+            sort_mode: SortMode::BySizeDesc,
+            apparent_size: false,
+            cursor_index: 0,
+            scroll_offset: Cell::new(0),
+            search_query: String::new(),
+            is_searching: false,
+            status_message: None,
+            status_seq: 0,
+            pending_action: None,
+            action_targets: Vec::new(),
+            action_total_size: 0,
+            confirm_list_offset: 0,
+            docker_prune_selection: [true, false, false, false],
+            docker_prune_cursor: 0,
+            action_safety_blocked: false,
+            action_has_recheck: false,
+            action_has_system: false,
+            safe_only_filter: false,
+            stale_only_filter: false,
+            ghost_loaded: false,
+            docker_info: DockerDiskInfo::default(),
+            deleted_open_files: Vec::new(),
+            ghost_tab_index: 0,
+            ghost_cursor_index: 0,
+            top_files: Vec::new(),
+            top_cursor: 0,
+            janitor_cats: Vec::new(),
+            janitor_cursor: 0,
+            janitor_scope: JanitorScope::Global,
+            janitor_selected_bytes: 0,
+            janitor_offset: Cell::new(0),
+            ghost_docker_scroll_offset: Cell::new(0),
+            ghost_deleted_scroll_offset: Cell::new(0),
+            fs_info,
+            btrfs_subvols,
+            cow: false,
+            imported: false,
+            item_info: None,
+            clipboard_tx,
+            clipboard_rx,
+            clipboard_seq: 0,
+            clipboard_status_seq: 0,
+            clipboard_cancel: None,
+            clipboard_gate: Arc::new(std::sync::Mutex::new(ClipboardGateState::default())),
+            tree_epoch: 0,
+            visible_cache: RefCell::new(None),
+            selection_cache: RefCell::new(None),
+        }
+    }
+
+    /// Cancels any active background clipboard worker, terminates any in-flight
+    /// clipboard child process under the gate, and issues a fresh
+    /// job handle for the latest `y` press.
+    pub(crate) fn begin_clipboard_job(&mut self) -> ClipboardJobHandle {
+        if let Some(prev) = self.clipboard_cancel.take() {
+            prev.store(true, Ordering::Release);
+        }
+        self.clipboard_seq = self.clipboard_seq.wrapping_add(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.clipboard_cancel = Some(Arc::clone(&cancel));
+        let stale = {
+            let mut gate = self.clipboard_gate.lock().expect("clipboard gate poisoned");
+            gate.seq = self.clipboard_seq;
+            gate.active.take()
+        };
+        if let Some(attempt) = stale {
+            attempt.stop_writer.store(true, Ordering::Release);
+            if let Some(mut child) = attempt.child {
+                let _ = child.kill();
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+        }
+        ClipboardJobHandle {
+            seq: self.clipboard_seq,
+            tx: self.clipboard_tx.clone(),
+            cancel,
+            gate: Arc::clone(&self.clipboard_gate),
+        }
+    }
+
+    pub(crate) fn apply_clipboard_start(&mut self, status: String) {
+        self.set_status(status);
+        self.clipboard_status_seq = self.status_seq;
+    }
+
+    /// Applies completed background clipboard status updates only when neither a
+    /// newer copy job nor any other UI status message has superseded it.
+    /// Returns `true` if a status message changed so the render loop can redraw.
+    pub fn poll_clipboard(&mut self) -> bool {
+        let mut updated = false;
+        while let Ok((seq, message)) = self.clipboard_rx.try_recv() {
+            if seq == self.clipboard_seq && self.status_seq == self.clipboard_status_seq {
+                self.set_status(message);
+                updated = true;
+            }
+        }
+        updated
+    }
+
+    /// True when a snapshot-like btrfs subvolume is mounted anywhere:
+    /// deletions there may free 0 bytes while snapshots hold the extents.
+    /// Always false for imported snapshots, whose live topology is absent.
+    pub fn has_snapshot_volumes(&self) -> bool {
+        !self.imported && crate::fs::scanner::has_snapshot_subvolumes(&self.btrfs_subvols)
+    }
+
+    /// Fetch the Docker and deleted-open data the first time the Ghost
+    /// Inspector is opened. Kept out of `new` so startup never waits on a
+    /// Docker daemon; a later refresh goes through `refresh_ghost_info`.
+    pub fn ensure_ghost_loaded(&mut self) {
+        if !self.ghost_loaded {
+            self.ghost_loaded = true;
+            self.refresh_ghost_info();
+        }
+    }
+
+    /// Refresh Docker and deleted-open ghost file info
+    pub fn refresh_ghost_info(&mut self) {
+        self.ghost_loaded = true;
+        self.docker_info = fetch_docker_disk_info();
+        self.deleted_open_files = scan_deleted_open_files();
+        self.set_status("Refreshed Docker & Ghost files data");
+    }
+
+    pub fn set_status(&mut self, msg: impl Into<String>) {
+        self.status_seq = self.status_seq.wrapping_add(1);
+        self.status_message = Some((msg.into(), std::time::Instant::now()));
+    }
+
+    pub fn current_status(&self) -> Option<&str> {
+        if let Some((ref msg, time)) = self.status_message {
+            if time.elapsed().as_secs() < 5 {
+                return Some(msg.as_str());
+            }
+        }
+        None
+    }
+
+    /// Mutable access to the root tree; bumps `tree_epoch` so UI caches
+    /// never serve stale orderings or selected-byte totals after an edit.
+    pub fn root_entry_mut(&mut self) -> &mut FileEntry {
+        self.root_entry.as_mut(&mut self.tree_epoch)
+    }
+}
