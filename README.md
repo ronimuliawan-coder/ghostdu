@@ -200,7 +200,7 @@ Run the comprehensive unit and integration test suite:
 cargo test
 ```
 
-All 325 unit and integration tests (plus 2 environment-gated ignored tests) verify:
+All 331 unit and integration tests (plus 2 environment-gated ignored tests) verify:
 - Automatic virtual filesystem exclusion (`/proc`, `/sys`, `/dev`, `/run`)
 - Inode deduplication on hard links
 - Safety tier classification and system deletion guardrails

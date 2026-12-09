@@ -2977,7 +2977,6 @@ mod reconciliation_tests {
 
     #[test]
     fn kill_through_pidfd_terminates_only_the_pinned_child() {
-        use std::process::Command;
         let fixture = tempfile::tempdir().unwrap();
         let scanned = crate::fs::scanner::scan_directory(
             fixture.path(),
@@ -2986,10 +2985,7 @@ mod reconciliation_tests {
         )
         .unwrap();
         let mut app = App::new(scanned.root_path, scanned.root);
-        let mut child = Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("sleep must exist for the kill test");
+        let mut child = crate::spawn_clean_sleep("30");
         let pid = child.id();
         let start_time = crate::ghost::proc_start_time(pid).expect("child is alive");
         let pidfd = rustix::process::Pid::from_raw(pid as i32)
@@ -3023,10 +3019,7 @@ mod reconciliation_tests {
                 .unwrap();
         let mut app = App::new(scanned.root_path, scanned.root);
         // SIGKILL branch on a pinned child.
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("sleep must exist");
+        let mut child = crate::spawn_clean_sleep("30");
         let pid = child.id();
         let start = crate::ghost::proc_start_time(pid).expect("child alive");
         let pidfd = rustix::process::Pid::from_raw(pid as i32)
@@ -3860,10 +3853,7 @@ mod execution_tests {
         app.cursor_to_start();
         app.cursor_to_end();
         // SIGKILL branch on a pinned child.
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("sleep must exist");
+        let mut child = crate::spawn_clean_sleep("30");
         let pid = child.id();
         let start = crate::ghost::proc_start_time(pid).expect("child alive");
         let pidfd = rustix::process::Pid::from_raw(pid as i32)
@@ -4188,10 +4178,7 @@ mod coverage_gap_tests {
     #[test]
     fn prompt_kill_without_live_ghost_reports() {
         let (_dir, mut app) = app_with_files(1);
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut child = crate::spawn_clean_sleep("30");
         let pid = child.id();
         let start = crate::ghost::proc_start_time(pid).unwrap();
         app.deleted_open_files.push(DeletedOpenFile {
@@ -4257,10 +4244,7 @@ mod coverage_gap_tests {
         // gone, so the instance check refuses instead of signalling a
         // possibly recycled PID.
         let (_dir, mut app) = app_with_files(1);
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut child = crate::spawn_clean_sleep("30");
         let pid = child.id();
         let start = crate::ghost::proc_start_time(pid).unwrap();
         let pidfd = rustix::process::Pid::from_raw(pid as i32)

@@ -11,6 +11,20 @@ use std::sync::Arc;
 #[test]
 #[ignore = "requires Linux user/mount namespaces and mount/unshare utilities"]
 fn bind_mount_boundaries_and_ancestor_cycles() {
+    const SUBCASE_ENV: &str = "GHOSTDU_MOUNT_SUBCASE";
+    const FIXTURE_ENV: &str = "GHOSTDU_MOUNT_FIXTURE";
+    if let (Some(subcase), Some(fixture_dir)) = (
+        std::env::var(SUBCASE_ENV).ok(),
+        std::env::var_os(FIXTURE_ENV).map(std::path::PathBuf::from),
+    ) {
+        if std::env::var_os("GHOSTDU_MOUNT_TEST_CHILD").is_some()
+            && std::env::args().any(|arg| arg == "--exact")
+            && fixture_dir.join("mount-subcase-token").is_file()
+        {
+            run_mount_trash_subcase(&subcase, &fixture_dir);
+            return;
+        }
+    }
     if std::env::var_os("GHOSTDU_MOUNT_TEST_CHILD").is_none() {
         let output = Command::new("timeout")
             .args(["30s", "unshare", "--user", "--map-root-user", "--mount"])
@@ -228,113 +242,46 @@ fn bind_mount_boundaries_and_ancestor_cycles() {
             b"123456789"
         );
     }
-    // This test runs alone in its child process, so environment changes are isolated.
-    // HOME shares the source mount, but XDG_DATA_HOME selects a different mount.
+    // Each trash scenario below inherits the active user/mount namespace in a
+    // dedicated subprocess receiving its `HOME` and `XDG_DATA_HOME` via
+    // `Command::env`, avoiding runtime `std::env::set_var` mutations.
     let invalid_xdg = fixture.path().join("invalid-xdg");
     fs::create_dir(&invalid_xdg).unwrap();
     fs::write(invalid_xdg.join("Trash"), "not a directory").unwrap();
     let synthetic_home = other_device.join("home");
     fs::create_dir(&synthetic_home).unwrap();
-    std::env::set_var("HOME", &synthetic_home);
-    std::env::set_var("XDG_DATA_HOME", &invalid_xdg);
-    let same_mount_source = fixture.path().join("same-mount-source");
-    fs::write(&same_mount_source, "preserve").unwrap();
-    let result = ghostdu::ops::move_to_trash(&[&same_mount_source]);
-    assert!(result.succeeded.is_empty());
-    assert_eq!(
-        result.failed[0].1,
-        std::io::Error::from_raw_os_error(libc::ENOTDIR).to_string()
-    );
-    assert_eq!(fs::read_to_string(&same_mount_source).unwrap(), "preserve");
-    // Trashing a normal file on another volume uses that volume's private trash.
-    let trash_source = other_device.join("trash-file");
-    fs::write(&trash_source, "restore me").unwrap();
-    let result = ghostdu::ops::move_to_trash(&[&trash_source]);
-    assert!(result.failed.is_empty(), "{:?}", result.failed);
-    assert_eq!(result.succeeded.len(), 1);
-    assert!(!trash_source.exists());
-    let private_trash = fs::read_dir(&other_device)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|path| {
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with(".Trash-")
-        })
-        .unwrap();
-    let stored = fs::read_dir(private_trash.join("files"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    assert_eq!(fs::read_to_string(stored).unwrap(), "restore me");
-    let metadata = fs::read_dir(private_trash.join("info"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    assert!(fs::read_to_string(metadata)
-        .unwrap()
-        .contains("Path=trash-file\n"));
-
-    // Also support the FreeDesktop sticky shared .Trash/<uid> layout.
-    use std::os::unix::fs::PermissionsExt;
-    let shared_trash = other_device.join(".Trash");
-    fs::create_dir(&shared_trash).unwrap();
-    fs::set_permissions(&shared_trash, fs::Permissions::from_mode(0o1777)).unwrap();
-    fs::write(&trash_source, "shared location").unwrap();
-    let result = ghostdu::ops::move_to_trash(&[&trash_source]);
-    assert!(result.failed.is_empty(), "{:?}", result.failed);
-    let user_trash = fs::read_dir(&shared_trash)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let stored = fs::read_dir(user_trash.join("files"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    assert_eq!(fs::read_to_string(stored).unwrap(), "shared location");
-    // A broken XDG trash on the source mount must not redirect into the volume trash.
     let same_mount_xdg = other_device.join("invalid-data");
     fs::create_dir(&same_mount_xdg).unwrap();
     fs::write(same_mount_xdg.join("Trash"), "not a directory").unwrap();
-    std::env::set_var("XDG_DATA_HOME", &same_mount_xdg);
-    fs::write(&trash_source, "must stay").unwrap();
-    let result = ghostdu::ops::move_to_trash(&[&trash_source]);
-    assert!(result.succeeded.is_empty());
-    assert_eq!(
-        result.failed[0].1,
-        std::io::Error::from_raw_os_error(libc::ENOTDIR).to_string()
-    );
-    assert_eq!(fs::read_to_string(&trash_source).unwrap(), "must stay");
-    // One batch alternates source mounts: each uses its own cached destination.
     let batch_data = fixture.path().join("batch-data");
-    std::env::set_var("XDG_DATA_HOME", &batch_data);
-    let mut batch = Vec::new();
-    for index in 0..3 {
-        for directory in [&root, &other_device] {
-            let path = directory.join(format!("batch-{index}"));
-            fs::write(&path, "batch payload").unwrap();
-            batch.push(path);
-        }
+    fs::write(fixture.path().join("mount-subcase-token"), "active").unwrap();
+
+    for (subcase, xdg_home) in [
+        ("1", &invalid_xdg),
+        ("2", &same_mount_xdg),
+        ("3", &batch_data),
+    ] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "bind_mount_boundaries_and_ancestor_cycles",
+                "--nocapture",
+            ])
+            .env("GHOSTDU_MOUNT_TEST_CHILD", "1")
+            .env(SUBCASE_ENV, subcase)
+            .env(FIXTURE_ENV, fixture.path())
+            .env("HOME", &synthetic_home)
+            .env("XDG_DATA_HOME", xdg_home)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "mount trash subcase {subcase} failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
-    let result = ghostdu::ops::move_to_trash(&batch);
-    assert!(result.failed.is_empty(), "{:?}", result.failed);
-    assert_eq!(result.succeeded.len(), 6);
-    assert_eq!(
-        fs::read_dir(batch_data.join("Trash/files"))
-            .unwrap()
-            .count(),
-        3
-    );
-    assert_eq!(fs::read_dir(user_trash.join("files")).unwrap().count(), 4);
 
     // Audit H2 regression: a bind alias of /etc must be undeletable — the alias
     // root itself (NO_XDEV) and, under cross_mounts scans, everything beneath
@@ -464,5 +411,119 @@ fn bind_mount_boundaries_and_ancestor_cycles() {
             .status()
             .unwrap()
             .success());
+    }
+}
+
+fn run_mount_trash_subcase(subcase: &str, fixture_dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = fixture_dir.join("scan");
+    let other_device = root.join("other-device");
+    let trash_source = other_device.join("trash-file");
+    let shared_trash = other_device.join(".Trash");
+    match subcase {
+        "1" => {
+            let same_mount_source = fixture_dir.join("same-mount-source");
+            fs::write(&same_mount_source, "preserve").unwrap();
+            let result = ghostdu::ops::move_to_trash(&[&same_mount_source]);
+            assert!(result.succeeded.is_empty());
+            assert_eq!(
+                result.failed[0].1,
+                std::io::Error::from_raw_os_error(libc::ENOTDIR).to_string()
+            );
+            assert_eq!(fs::read_to_string(&same_mount_source).unwrap(), "preserve");
+
+            // Trashing a normal file on another volume uses that volume's private trash.
+            fs::write(&trash_source, "restore me").unwrap();
+            let result = ghostdu::ops::move_to_trash(&[&trash_source]);
+            assert!(result.failed.is_empty(), "{:?}", result.failed);
+            assert_eq!(result.succeeded.len(), 1);
+            assert!(!trash_source.exists());
+            let private_trash = fs::read_dir(&other_device)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(".Trash-")
+                })
+                .unwrap();
+            let stored = fs::read_dir(private_trash.join("files"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert_eq!(fs::read_to_string(stored).unwrap(), "restore me");
+            let metadata = fs::read_dir(private_trash.join("info"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert!(fs::read_to_string(metadata)
+                .unwrap()
+                .contains("Path=trash-file\n"));
+
+            // Also support the FreeDesktop sticky shared .Trash/<uid> layout.
+            fs::create_dir(&shared_trash).unwrap();
+            fs::set_permissions(&shared_trash, fs::Permissions::from_mode(0o1777)).unwrap();
+            fs::write(&trash_source, "shared location").unwrap();
+            let result = ghostdu::ops::move_to_trash(&[&trash_source]);
+            assert!(result.failed.is_empty(), "{:?}", result.failed);
+            let user_trash = fs::read_dir(&shared_trash)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let stored = fs::read_dir(user_trash.join("files"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert_eq!(fs::read_to_string(stored).unwrap(), "shared location");
+        }
+        "2" => {
+            // A broken XDG trash on the source mount must not redirect into the volume trash.
+            fs::write(&trash_source, "must stay").unwrap();
+            let result = ghostdu::ops::move_to_trash(&[&trash_source]);
+            assert!(result.succeeded.is_empty());
+            assert_eq!(
+                result.failed[0].1,
+                std::io::Error::from_raw_os_error(libc::ENOTDIR).to_string()
+            );
+            assert_eq!(fs::read_to_string(&trash_source).unwrap(), "must stay");
+        }
+        "3" => {
+            // One batch alternates source mounts: each uses its own cached destination.
+            let batch_data = fixture_dir.join("batch-data");
+            let user_trash = fs::read_dir(&shared_trash)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let mut batch = Vec::new();
+            for index in 0..3 {
+                for directory in [&root, &other_device] {
+                    let path = directory.join(format!("batch-{index}"));
+                    fs::write(&path, "batch payload").unwrap();
+                    batch.push(path);
+                }
+            }
+            let result = ghostdu::ops::move_to_trash(&batch);
+            assert!(result.failed.is_empty(), "{:?}", result.failed);
+            assert_eq!(result.succeeded.len(), 6);
+            assert_eq!(
+                fs::read_dir(batch_data.join("Trash/files"))
+                    .unwrap()
+                    .count(),
+                3
+            );
+            assert_eq!(fs::read_dir(user_trash.join("files")).unwrap().count(), 4);
+        }
+        other => panic!("unexpected mount trash subcase: {other}"),
     }
 }

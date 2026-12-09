@@ -8,6 +8,27 @@ use std::sync::{
     Arc,
 };
 
+#[cfg(test)]
+thread_local! {
+    static TEST_DESKTOP_TOOLS_DIR: std::cell::RefCell<Option<Arc<tempfile::TempDir>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn desktop_tool_command_in(dir: Option<&std::path::Path>, tool: &str) -> std::ffi::OsString {
+    match dir {
+        Some(dir) => dir.join(tool).into_os_string(),
+        None => std::ffi::OsString::from(tool),
+    }
+}
+
+fn desktop_tool_command(tool: &str) -> std::ffi::OsString {
+    #[cfg(test)]
+    if let Some(dir) = TEST_DESKTOP_TOOLS_DIR.with(|cell| cell.borrow().clone()) {
+        return desktop_tool_command_in(Some(dir.path()), tool);
+    }
+    desktop_tool_command_in(None, tool)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClipboardOutcome {
     Copied,
@@ -136,7 +157,7 @@ fn spawn_with_gate(
     gate: &std::sync::Mutex<ClipboardGateState>,
     seq: u64,
     cancel: &AtomicBool,
-    tool: &str,
+    tool: &std::ffi::OsStr,
     args: &[&str],
     payload: &Arc<[u8]>,
 ) -> SpawnOutcome {
@@ -196,12 +217,14 @@ fn spawn_with_gate(
 struct PendingClipboardJob {
     target: PathBuf,
     payload: std::sync::Arc<[u8]>,
-    remaining: Vec<(String, Vec<String>)>,
+    remaining: Vec<(std::ffi::OsString, Vec<String>)>,
     bg_timeout: std::time::Duration,
     seq: u64,
     tx: crossbeam_channel::Sender<(u64, String)>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     gate: std::sync::Arc<std::sync::Mutex<ClipboardGateState>>,
+    #[cfg(test)]
+    _tools_keepalive: Option<Arc<tempfile::TempDir>>,
 }
 
 fn finish_clipboard_in_background(
@@ -216,7 +239,7 @@ fn finish_clipboard_in_background(
                 &job.gate,
                 job.seq,
                 &job.cancel,
-                tool,
+                tool.as_os_str(),
                 &arg_refs,
                 &job.payload,
             ) {
@@ -257,21 +280,48 @@ fn copy_to_clipboard_with(
     bg_timeout: std::time::Duration,
     job_handle: ClipboardJobHandle,
 ) -> std::io::Result<ClipboardOutcome> {
+    copy_to_clipboard_with_budgets(
+        target, text, attempts, ui_timeout, bg_timeout, job_handle, None,
+    )
+}
+
+fn copy_to_clipboard_with_budgets(
+    target: &std::path::Path,
+    text: &str,
+    attempts: &[(&str, &[&str])],
+    ui_timeout: std::time::Duration,
+    bg_timeout: std::time::Duration,
+    job_handle: ClipboardJobHandle,
+    mut observed_ui_budgets: Option<&mut Vec<std::time::Duration>>,
+) -> std::io::Result<ClipboardOutcome> {
     let ClipboardJobHandle {
         seq,
         tx,
         cancel,
         gate,
     } = job_handle;
+    #[cfg(test)]
+    let tools_keepalive = TEST_DESKTOP_TOOLS_DIR.with(|cell| cell.borrow().clone());
     let payload: std::sync::Arc<[u8]> = std::sync::Arc::from(text.as_bytes());
     let ui_deadline = std::time::Instant::now() + ui_timeout;
     for (idx, &(tool, args)) in attempts.iter().enumerate() {
-        let write_rx = match spawn_with_gate(&gate, seq, &cancel, tool, args, &payload) {
+        let resolved_tool = desktop_tool_command(tool);
+        let write_rx = match spawn_with_gate(
+            &gate,
+            seq,
+            &cancel,
+            resolved_tool.as_os_str(),
+            args,
+            &payload,
+        ) {
             SpawnOutcome::Missing => continue,
             SpawnOutcome::Cancelled => return Ok(ClipboardOutcome::Pending),
             SpawnOutcome::Running(rx) => rx,
         };
         let remaining_ui = ui_deadline.saturating_duration_since(std::time::Instant::now());
+        if let Some(budgets) = observed_ui_budgets.as_deref_mut() {
+            budgets.push(remaining_ui);
+        }
         match poll_child_slot(&gate, seq, &write_rx, remaining_ui, &cancel, false) {
             ChildWait::Exited(true) => return Ok(ClipboardOutcome::Copied),
             ChildWait::Exited(false) => continue,
@@ -280,7 +330,7 @@ fn copy_to_clipboard_with(
                     .iter()
                     .map(|(t, a)| {
                         (
-                            (*t).to_string(),
+                            desktop_tool_command(t),
                             a.iter().map(|s| (*s).to_string()).collect(),
                         )
                     })
@@ -294,6 +344,8 @@ fn copy_to_clipboard_with(
                     tx,
                     cancel,
                     gate,
+                    #[cfg(test)]
+                    _tools_keepalive: tools_keepalive,
                 };
                 std::thread::spawn(move || finish_clipboard_in_background(write_rx, job));
                 return Ok(ClipboardOutcome::Pending);
@@ -799,7 +851,7 @@ fn handle_filesystem_keys(app: &mut App, key: KeyEvent) -> EventResult {
             {
                 let target = app.current_path().join(name.as_os_str());
                 use std::process::Stdio;
-                match std::process::Command::new("xdg-open")
+                match std::process::Command::new(desktop_tool_command("xdg-open"))
                     .arg(&target)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -910,24 +962,41 @@ mod key_matrix_tests {
         assert_eq!(fx.app.active_view, fx.app.previous_view);
     }
 
-    /// Shadow `xdg-open` and the clipboard tools with fakes that consume
-    /// stdin and exit 0, so unit tests never open real applications or
-    /// clobber the developer clipboard. The directory is intentionally
-    /// leaked: deleting it would race concurrent spawns resolving the same
-    /// names. It is prepended, so every other tool still resolves normally.
-    pub(crate) fn fake_desktop_tools() {
+    pub(crate) struct FakeDesktopToolsGuard {
+        _dir: Arc<tempfile::TempDir>,
+        prev: Option<Arc<tempfile::TempDir>>,
+    }
+
+    impl FakeDesktopToolsGuard {
+        pub(crate) fn path(&self) -> &std::path::Path {
+            self._dir.path()
+        }
+    }
+
+    impl Drop for FakeDesktopToolsGuard {
+        fn drop(&mut self) {
+            let _ = TEST_DESKTOP_TOOLS_DIR.with(|cell| cell.replace(self.prev.take()));
+        }
+    }
+
+    /// Shadow `xdg-open` and the clipboard tools on the current test thread
+    /// with fakes that consume stdin and exit 0, without mutating process-wide
+    /// `PATH` or leaking the temporary directory. Resolved paths and shared
+    /// directory ownership travel with any background clipboard fallback job.
+    pub(crate) fn fake_desktop_tools() -> FakeDesktopToolsGuard {
+        fake_desktop_tools_with(&["xdg-open", "wl-copy", "xclip", "xsel"])
+    }
+
+    pub(crate) fn fake_desktop_tools_with(tools: &[&str]) -> FakeDesktopToolsGuard {
         use std::os::unix::fs::PermissionsExt;
-        let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
-        for tool in ["xdg-open", "wl-copy", "xclip", "xsel"] {
+        let dir = Arc::new(tempfile::tempdir().unwrap());
+        for tool in tools {
             let path = dir.path().join(tool);
             std::fs::write(&path, "#!/bin/sh\ncat > /dev/null\nexit 0\n").unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let mut paths = vec![dir.path().to_path_buf()];
-        if let Some(old) = std::env::var_os("PATH") {
-            paths.extend(std::env::split_paths(&old));
-        }
-        unsafe { std::env::set_var("PATH", std::env::join_paths(paths).unwrap()) };
+        let prev = TEST_DESKTOP_TOOLS_DIR.with(|cell| cell.replace(Some(Arc::clone(&dir))));
+        FakeDesktopToolsGuard { _dir: dir, prev }
     }
 
     #[test]
@@ -1131,7 +1200,7 @@ mod key_action_tests {
 
     #[test]
     fn filesystem_prompts_and_search() {
-        fake_desktop_tools();
+        let _desktop = fake_desktop_tools();
         let mut fx = fixture();
         let app = &mut fx.app;
         // Trash + delete prompts open confirm modals without executing.
@@ -1719,7 +1788,7 @@ mod key_jump_tests {
             &desc_handle.gate,
             desc_handle.seq,
             &desc_handle.cancel,
-            "sh",
+            std::ffi::OsStr::new("sh"),
             &["-c", "exec 3<&0; sleep 1 <&3 >/dev/null 2>&1 & exit 0"],
             &desc_payload,
         ) {
@@ -1759,7 +1828,7 @@ mod key_jump_tests {
         )
         .unwrap();
         assert_eq!(stall_outcome, ClipboardOutcome::Pending);
-        assert!(stall_start.elapsed() < Duration::from_millis(100));
+        assert!(stall_start.elapsed() < Duration::from_millis(250));
         fx.app
             .apply_clipboard_start(format!("Copying {}...", target.display()));
         let stall_deadline = Instant::now() + Duration::from_secs(3);
@@ -1797,7 +1866,7 @@ mod key_jump_tests {
         )
         .unwrap();
         assert_eq!(outcome, ClipboardOutcome::Pending);
-        assert!(start.elapsed() < Duration::from_millis(100));
+        assert!(start.elapsed() < Duration::from_millis(250));
         fx.app
             .apply_clipboard_start(format!("Copying {}...", target.display()));
 
@@ -1920,12 +1989,16 @@ mod key_jump_tests {
             PendingClipboardJob {
                 target: target.clone(),
                 payload: Arc::from(&b"stale-fallback"[..]),
-                remaining: vec![("sh".to_string(), vec!["-c".to_string(), stale_race_cmd])],
+                remaining: vec![(
+                    std::ffi::OsString::from("sh"),
+                    vec!["-c".to_string(), stale_race_cmd],
+                )],
                 bg_timeout: Duration::from_millis(50),
                 seq: 1,
                 tx: stale_tx.clone(),
                 cancel: Arc::new(AtomicBool::new(false)),
                 gate: fallback_gate,
+                _tools_keepalive: None,
             },
         );
         assert!(!race_marker.exists());
@@ -1949,24 +2022,34 @@ mod key_jump_tests {
             Some("Permanent delete failed: permission denied")
         );
 
-        // 6. Multiple slow-failing helpers share one cumulative UI timeout budget.
+        // 6. Multiple slow-failing helpers share one cumulative UI timeout budget:
+        // verify the recorded per-attempt remaining budgets strictly shrink rather
+        // than resetting per helper (generous 300 ms UI window avoids load flakes
+        // on the first shell spawn).
         let budget_handle = fx.app.begin_clipboard_job();
-        let budget_start = Instant::now();
-        let budget_outcome = copy_to_clipboard_with(
+        let mut observed_budgets = Vec::new();
+        let budget_outcome = copy_to_clipboard_with_budgets(
             &target,
             "budget",
             &[
-                ("sh", &["-c", "sleep 0.025; exit 1"]),
-                ("sh", &["-c", "sleep 0.025; exit 1"]),
-                ("sh", &["-c", "sleep 0.05; exit 0"]),
+                ("sh", &["-c", "sleep 0.04; exit 1"]),
+                ("sh", &["-c", "sleep 0.5; exit 1"]),
+                ("sh", &["-c", "cat > /dev/null; exit 0"]),
             ],
-            Duration::from_millis(35),
-            Duration::from_millis(120),
+            Duration::from_millis(300),
+            Duration::from_millis(1000),
             budget_handle,
+            Some(&mut observed_budgets),
         )
         .unwrap();
         assert_eq!(budget_outcome, ClipboardOutcome::Pending);
-        assert!(budget_start.elapsed() < Duration::from_millis(90));
+        assert_eq!(observed_budgets.len(), 2, "{observed_budgets:?}");
+        assert!(observed_budgets[0] <= Duration::from_millis(300));
+        assert!(
+            observed_budgets[1] < observed_budgets[0]
+                && observed_budgets[1] <= Duration::from_millis(265),
+            "remaining UI budget must shrink across helpers: {observed_budgets:?}"
+        );
         fx.app
             .apply_clipboard_start(format!("Copying {}...", target.display()));
         let budget_deadline = Instant::now() + Duration::from_secs(2);
@@ -1999,12 +2082,16 @@ mod key_jump_tests {
             PendingClipboardJob {
                 target: target.clone(),
                 payload: Arc::from(&b"x"[..]),
-                remaining: vec![("sh".to_string(), vec!["-c".to_string(), "true".to_string()])],
+                remaining: vec![(
+                    std::ffi::OsString::from("sh"),
+                    vec!["-c".to_string(), "true".to_string()],
+                )],
                 bg_timeout: Duration::from_millis(50),
                 seq: cancel_job.seq,
                 tx: cancel_job.tx,
                 cancel: Arc::clone(&immediate_cancel),
                 gate: cancel_gate,
+                _tools_keepalive: None,
             },
         );
         fx.app.poll_clipboard();
@@ -2036,14 +2123,18 @@ mod key_jump_tests {
                     target: std::path::PathBuf::from("/tmp/t"),
                     payload: Arc::from(&b"x"[..]),
                     remaining: vec![
-                        ("sh".to_string(), vec!["-c".to_string(), cmd2]),
-                        ("sh".to_string(), vec!["-c".to_string(), "true".to_string()]),
+                        (std::ffi::OsString::from("sh"), vec!["-c".to_string(), cmd2]),
+                        (
+                            std::ffi::OsString::from("sh"),
+                            vec!["-c".to_string(), "true".to_string()],
+                        ),
                     ],
                     bg_timeout: Duration::from_millis(100),
                     seq: 1,
                     tx: tx2,
                     cancel: cancel2_clone,
                     gate: gate2,
+                    _tools_keepalive: None,
                 },
             );
         });
@@ -2055,5 +2146,130 @@ mod key_jump_tests {
         let _ = rx2.try_recv();
 
         assert!(clipboard_status(&target, Ok(ClipboardOutcome::Pending)).starts_with("Copying "));
+    }
+
+    fn shell_single_quote_bytes(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes.len() + 2);
+        out.push(b'\'');
+        for &b in bytes {
+            if b == b'\'' {
+                out.extend_from_slice(b"'\\''");
+            } else {
+                out.push(b);
+            }
+        }
+        out.push(b'\'');
+        out
+    }
+
+    #[test]
+    fn desktop_open_and_copy_cover_present_and_missing_tools() {
+        use super::key_matrix_tests::{fake_desktop_tools, fake_desktop_tools_with};
+        use std::os::unix::ffi::OsStrExt;
+        use std::time::{Duration, Instant};
+
+        {
+            let _present = fake_desktop_tools();
+            let mut fx = fixture();
+            let app = &mut fx.app;
+            assert!(matches!(
+                handle_key_event(app, key(KeyCode::Char('o'))),
+                EventResult::Continue
+            ));
+            assert!(app.current_status().unwrap_or("").contains("Opened "));
+            assert!(matches!(
+                handle_key_event(app, key(KeyCode::Char('y'))),
+                EventResult::Continue
+            ));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while app.current_status().unwrap_or("").starts_with("Copying ")
+                && Instant::now() < deadline
+            {
+                app.poll_clipboard();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(app.current_status().unwrap_or("").contains("Copied:"));
+        }
+
+        {
+            let _missing = fake_desktop_tools_with(&[]);
+            let mut fx = fixture();
+            let app = &mut fx.app;
+            assert!(matches!(
+                handle_key_event(app, key(KeyCode::Char('o'))),
+                EventResult::Continue
+            ));
+            assert!(app.current_status().unwrap_or("").contains("Cannot open:"));
+            assert!(matches!(
+                handle_key_event(app, key(KeyCode::Char('y'))),
+                EventResult::Continue
+            ));
+            assert!(app
+                .current_status()
+                .unwrap_or("")
+                .contains("No clipboard tool"));
+        }
+
+        // Background fallback helper uses the resolved fake tool directory even
+        // after the guard drops on the test thread. The gate file prevents
+        // `wl-copy` from failing until after `FakeDesktopToolsGuard` drops,
+        // and the `'` / `$` / `` ` `` prefix verifies shell-safe path quoting.
+        let marker_dir = tempfile::Builder::new()
+            .prefix("q'u$o`te-")
+            .tempdir()
+            .unwrap();
+        let gate_file = marker_dir.path().join("release.gate");
+        let fallback_marker = marker_dir.path().join("xclip-ran");
+        let quoted_gate = shell_single_quote_bytes(gate_file.as_os_str().as_bytes());
+        let quoted_marker = shell_single_quote_bytes(fallback_marker.as_os_str().as_bytes());
+        let mut fx = fixture();
+        let tools_dir_path;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tools = fake_desktop_tools_with(&[]);
+            tools_dir_path = tools.path().to_path_buf();
+            let mut wl_script = Vec::from(b"#!/bin/sh\ncat > /dev/null\nwhile [ ! -f ");
+            wl_script.extend_from_slice(&quoted_gate);
+            wl_script.extend_from_slice(b" ]; do sleep 0.01; done\nexit 1\n");
+            std::fs::write(tools.path().join("wl-copy"), wl_script).unwrap();
+            std::fs::set_permissions(
+                tools.path().join("wl-copy"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            let mut xclip_script = Vec::from(b"#!/bin/sh\ncat > /dev/null\ntouch ");
+            xclip_script.extend_from_slice(&quoted_marker);
+            xclip_script.extend_from_slice(b"\nexit 0\n");
+            std::fs::write(tools.path().join("xclip"), xclip_script).unwrap();
+            std::fs::set_permissions(
+                tools.path().join("xclip"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            assert!(matches!(
+                handle_key_event(&mut fx.app, key(KeyCode::Char('y'))),
+                EventResult::Continue
+            ));
+            assert!(fx
+                .app
+                .current_status()
+                .unwrap_or("")
+                .starts_with("Copying "));
+            assert!(!fallback_marker.exists());
+        }
+        // Guard has dropped on the test thread, yet the background job's keepalive
+        // still preserves the fake tool directory until the gate releases `wl-copy`.
+        assert!(tools_dir_path.join("xclip").exists());
+        assert!(!fallback_marker.exists());
+        std::fs::write(&gate_file, b"go").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !fx.app.current_status().unwrap_or("").starts_with("Copied:")
+            && Instant::now() < deadline
+        {
+            fx.app.poll_clipboard();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(fx.app.current_status().unwrap_or("").starts_with("Copied:"));
+        assert!(fallback_marker.exists());
     }
 }

@@ -1397,8 +1397,9 @@ fn replacement_between_scan_and_confirmation_or_selection_is_rejected() {
         .contains("Target changed since scan"));
 }
 
-/// PATH-controlled desktop/clipboard tests. This binary is its own process, so
-/// mutating PATH here cannot affect siblings or the lib test binary.
+/// PATH-controlled desktop/clipboard tests. Each arm runs inside a dedicated
+/// subprocess whose `PATH` is supplied at `Command::spawn` time, avoiding
+/// process-global `set_var` races across concurrent integration tests.
 mod desktop_handoff_tests {
     use ghostdu::ui::{handle_key_event, ActiveView, App, EventResult};
     use std::os::unix::fs::PermissionsExt;
@@ -1420,90 +1421,248 @@ mod desktop_handoff_tests {
         crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
     }
 
-    fn fake_tool(dir: &std::path::Path, name: &str) {
-        // Consume stdin like a real clipboard tool: a bare `exit 0` can win
-        // the race against our write (especially under ptrace), breaking the
-        // pipe deterministically. Pure shell builtins only: the test PATH
-        // contains nothing else.
+    fn fake_tool(dir: &std::path::Path, name: &str, body: &str) {
         let path = dir.join(name);
-        std::fs::write(
-            &path,
-            "#!/bin/sh\nwhile IFS= read -r line; do :; done\nexit 0\n",
-        )
-        .unwrap();
+        std::fs::write(&path, body).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    struct SavedPath(Option<std::ffi::OsString>);
-    impl SavedPath {
-        fn set(new: &std::path::Path) -> Self {
-            let saved = std::env::var_os("PATH");
-            // SAFETY: integration binary is single-purpose here; restored on drop.
-            unsafe { std::env::set_var("PATH", new) };
-            SavedPath(saved)
-        }
-        fn empty() -> Self {
-            Self::set(std::path::Path::new("/nonexistent-xyz"))
-        }
-    }
-    impl Drop for SavedPath {
-        fn drop(&mut self) {
-            if let Some(ref saved) = self.0 {
-                // SAFETY: restoring the exact previous value.
-                unsafe { std::env::set_var("PATH", saved) };
-            } else {
-                // PATH was initially absent: remove the replacement instead
-                // of leaving a pointer to the deleted tool directory behind.
-                unsafe { std::env::remove_var("PATH") };
+    fn has_direct_child(parent_pid: u32) -> std::io::Result<bool> {
+        for entry in std::fs::read_dir("/proc")? {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.parse::<u32>().is_err() {
+                continue;
+            }
+            let stat = match std::fs::read(entry.path().join("stat")) {
+                Ok(stat) => stat,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::NotFound
+                        || err.kind() == std::io::ErrorKind::PermissionDenied
+                        || err.raw_os_error() == Some(libc::ESRCH) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            // Field 4 (ppid) is index 1 after the last ')' closing `comm`;
+            // scan raw bytes so non-UTF-8 `comm` names never fail decoding.
+            let Some(close_idx) = stat.iter().rposition(|&b| b == b')') else {
+                continue;
+            };
+            if let Some(ppid_bytes) = stat[close_idx + 1..]
+                .split(|b| b.is_ascii_whitespace())
+                .filter(|s| !s.is_empty())
+                .nth(1)
+            {
+                if std::str::from_utf8(ppid_bytes)
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    == Some(parent_pid)
+                {
+                    return Ok(true);
+                }
             }
         }
+        Ok(false)
+    }
+
+    fn wait_for_opener_reaped(pid_file: &std::path::Path) {
+        std::fs::metadata("/proc/self/stat").expect("procfs must be readable");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let opener_pid: u32 = loop {
+            if let Ok(raw) = std::fs::read_to_string(pid_file) {
+                if raw.ends_with('\n') {
+                    if let Ok(pid) = raw.trim().parse::<u32>() {
+                        break pid;
+                    }
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fake xdg-open helper never recorded its PID"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+
+        let proc_stat = std::path::PathBuf::from(format!("/proc/{opener_pid}/stat"));
+        loop {
+            match std::fs::read_to_string(&proc_stat) {
+                Ok(_) => {}
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::NotFound
+                        || err.raw_os_error() == Some(libc::ESRCH) =>
+                {
+                    break;
+                }
+                Err(err) => panic!("failed to observe {proc_stat:?}: {err}"),
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "spawned xdg-open child {opener_pid} remained in /proc (unreaped/zombie)"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let own_pid = std::process::id();
+        while has_direct_child(own_pid).expect("procfs scan must succeed") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "spawned desktop helper left an unreaped direct child"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn write_worker_record(
+        record_file: &std::path::Path,
+        arm: &str,
+        expected_path: &std::path::Path,
+        token: &str,
+    ) {
+        use std::os::unix::ffi::OsStrExt;
+        let mut bytes = format!("{arm}\0{token}\0").into_bytes();
+        bytes.extend_from_slice(expected_path.as_os_str().as_bytes());
+        std::fs::write(record_file, bytes).unwrap();
+    }
+
+    fn verified_worker_arm(arm_env: &str, token_file_env: &str, token_env: &str) -> Option<String> {
+        use std::os::unix::ffi::OsStrExt;
+        if !std::env::args().any(|arg| arg == "--exact") {
+            return None;
+        }
+        let arm = std::env::var(arm_env).ok()?;
+        let token_file = std::env::var_os(token_file_env)?;
+        let token = std::env::var(token_env).ok()?;
+        let actual_path = std::env::var_os("PATH")?;
+        let recorded = std::fs::read(token_file).ok()?;
+        let mut parts = recorded.splitn(3, |&b| b == 0);
+        let expected_arm = parts.next()?;
+        let expected_token = parts.next()?;
+        let expected_path = parts.next()?;
+        if expected_arm != arm.as_bytes()
+            || expected_token != token.as_bytes()
+            || actual_path.as_bytes() != expected_path
+        {
+            return None;
+        }
+        Some(arm)
     }
 
     #[test]
     fn open_and_copy_both_arms() {
-        let (_dir, mut app) = test_app();
-        let tools = tempfile::tempdir().unwrap();
-        fake_tool(tools.path(), "xdg-open");
-        fake_tool(tools.path(), "wl-copy");
-        {
-            let _path = SavedPath::set(tools.path());
-            assert!(matches!(
-                handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('o'))),
-                EventResult::Continue
-            ));
-            assert!(app.current_status().unwrap_or("").contains("Opened"));
-            // Give the reaper thread a moment; no zombie may remain.
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            assert!(matches!(
-                handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('y'))),
-                EventResult::Continue
-            ));
-            let copy_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while app.current_status().unwrap_or("").starts_with("Copying ")
-                && std::time::Instant::now() < copy_deadline
-            {
-                app.poll_clipboard();
-                std::thread::sleep(std::time::Duration::from_millis(10));
+        const ARM_ENV: &str = "GHOSTDU_DESKTOP_TEST_ARM";
+        const TOKEN_FILE_ENV: &str = "GHOSTDU_DESKTOP_TEST_TOKEN_FILE";
+        const TOKEN_ENV: &str = "GHOSTDU_DESKTOP_TEST_TOKEN";
+        const OPENER_PID_ENV: &str = "GHOSTDU_OPENER_PID_FILE";
+
+        match verified_worker_arm(ARM_ENV, TOKEN_FILE_ENV, TOKEN_ENV).as_deref() {
+            Some("present") => {
+                let pid_file = std::path::PathBuf::from(std::env::var_os(OPENER_PID_ENV).unwrap());
+                let (_dir, mut app) = test_app();
+                assert!(matches!(
+                    handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('o'))),
+                    EventResult::Continue
+                ));
+                assert!(app.current_status().unwrap_or("").contains("Opened"));
+                wait_for_opener_reaped(&pid_file);
+                assert!(matches!(
+                    handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('y'))),
+                    EventResult::Continue
+                ));
+                let copy_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while app.current_status().unwrap_or("").starts_with("Copying ")
+                    && std::time::Instant::now() < copy_deadline
+                {
+                    app.poll_clipboard();
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(app.current_status().unwrap_or("").contains("Copied"));
+                assert_eq!(app.active_view, ActiveView::Filesystem);
+                return;
             }
-            assert!(app.current_status().unwrap_or("").contains("Copied"));
+            Some("missing") => {
+                let (_dir, mut app) = test_app();
+                assert!(matches!(
+                    handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('o'))),
+                    EventResult::Continue
+                ));
+                assert!(app.current_status().unwrap_or("").contains("Cannot open"));
+                assert!(matches!(
+                    handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('y'))),
+                    EventResult::Continue
+                ));
+                assert!(app
+                    .current_status()
+                    .unwrap_or("")
+                    .contains("No clipboard tool"));
+                assert_eq!(app.active_view, ActiveView::Filesystem);
+                return;
+            }
+            _ => {}
         }
-        {
-            let _path = SavedPath::empty();
-            assert!(matches!(
-                handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('o'))),
-                EventResult::Continue
-            ));
-            assert!(app.current_status().unwrap_or("").contains("Cannot open"));
-            assert!(matches!(
-                handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('y'))),
-                EventResult::Continue
-            ));
-            assert!(app
-                .current_status()
-                .unwrap_or("")
-                .contains("No clipboard tool"));
-        }
-        assert_eq!(app.active_view, ActiveView::Filesystem);
+
+        let tools = tempfile::tempdir().unwrap();
+        let pid_file = tools.path().join("opener.pid");
+        fake_tool(
+            tools.path(),
+            "xdg-open",
+            "#!/bin/sh\necho \"$$\" > \"$GHOSTDU_OPENER_PID_FILE\"\nwhile IFS= read -r line; do :; done\nexit 0\n",
+        );
+        // Consume stdin like a real clipboard tool: a bare `exit 0` can win
+        // the race against our write (especially under ptrace), breaking the
+        // pipe deterministically. Pure shell builtins only: the test PATH
+        // contains nothing else.
+        fake_tool(
+            tools.path(),
+            "wl-copy",
+            "#!/bin/sh\nwhile IFS= read -r line; do :; done\nexit 0\n",
+        );
+
+        let token_dir = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let missing_path = token_dir.path().join("empty-path");
+        std::fs::create_dir(&missing_path).unwrap();
+
+        let present_token = format!("present-{}", std::process::id());
+        let present_token_file = token_dir.path().join("present.token");
+        write_worker_record(&present_token_file, "present", tools.path(), &present_token);
+        let present_status = std::process::Command::new(&exe)
+            .args(["--exact", "desktop_handoff_tests::open_and_copy_both_arms"])
+            .env(ARM_ENV, "present")
+            .env(TOKEN_FILE_ENV, &present_token_file)
+            .env(TOKEN_ENV, &present_token)
+            .env(OPENER_PID_ENV, &pid_file)
+            .env("PATH", tools.path())
+            .status()
+            .unwrap();
+        assert!(present_status.success(), "present desktop arm failed");
+
+        let missing_token = format!("missing-{}", std::process::id());
+        let missing_token_file = token_dir.path().join("missing.token");
+        write_worker_record(
+            &missing_token_file,
+            "missing",
+            &missing_path,
+            &missing_token,
+        );
+        let missing_status = std::process::Command::new(&exe)
+            .args(["--exact", "desktop_handoff_tests::open_and_copy_both_arms"])
+            .env(ARM_ENV, "missing")
+            .env(TOKEN_FILE_ENV, &missing_token_file)
+            .env(TOKEN_ENV, &missing_token)
+            .env_remove(OPENER_PID_ENV)
+            .env("PATH", &missing_path)
+            .status()
+            .unwrap();
+        assert!(missing_status.success(), "missing desktop arm failed");
     }
 }
 
