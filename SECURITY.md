@@ -72,6 +72,10 @@ gh attestation verify ghostdu-<version>-<arch>.tar.gz \
   --repo ronimuliawan-coder/ghostdu \
   --signer-workflow ronimuliawan-coder/ghostdu/.github/workflows/release.yml \
   --source-ref refs/tags/v<version>
+gh attestation verify ghostdu-<version>.cdx.json \
+  --repo ronimuliawan-coder/ghostdu \
+  --signer-workflow ronimuliawan-coder/ghostdu/.github/workflows/release.yml \
+  --source-ref refs/tags/v<version>
 gh attestation verify ghostdu-<version>-<arch>.tar.gz \
   --repo ronimuliawan-coder/ghostdu \
   --predicate-type https://cyclonedx.org/bom \
@@ -80,10 +84,12 @@ gh attestation verify ghostdu-<version>-<arch>.tar.gz \
 ```
 
 The `.sha256` files catch corruption against the release page; `gh attestation
-verify` cryptographically binds the tarball digest (and, after `v0.2.0`, the
-CycloneDX SBOM predicate) to this repository, tag ref, and release workflow.
-`v0.1.0` and `v0.1.1` carry archive `.sha256` checksums only, and `v0.2.0`
-carries archive `.sha256` checksums plus SLSA build provenance.
+verify` cryptographically binds both the tarball and standalone `.cdx.json`
+SBOM digests (plus the CycloneDX SBOM predicate on each tarball after `v0.2.0`)
+to this repository, tag ref, and release workflow, so modifying `ghostdu-<version>.cdx.json`
+and its `.sha256` sidecar together still fails verification. `v0.1.0` and
+`v0.1.1` carry archive `.sha256` checksums only, and `v0.2.0` carries archive
+`.sha256` checksums plus SLSA build provenance.
 
 ## Out of scope
 
