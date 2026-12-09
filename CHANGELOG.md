@@ -19,12 +19,12 @@ request as the change (and keep the local developer QA checklist in sync).
 
 - CycloneDX 1.5 JSON SBOM asset (`ghostdu-<version>.cdx.json` and `.sha256` sidecar) plus keyless
   `https://cyclonedx.org/bom` SBOM attestation for tagged release archives in
-  `.github/workflows/release.yml`.
+  `.github/workflows/release.yml`. (#51)
 
 ### Changed
 
 - Updated `SECURITY.md` supported version table (`0.2.x`) and added CycloneDX SBOM and
-  `gh attestation verify --predicate-type https://cyclonedx.org/bom` verification commands.
+  `gh attestation verify --predicate-type https://cyclonedx.org/bom` verification commands. (#51)
 
 ---
 
