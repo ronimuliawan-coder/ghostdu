@@ -327,10 +327,28 @@ fn validate_private(directory: &File) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_XDG_DATA_HOME: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn swap_test_data_home_override(next: Option<PathBuf>) -> Option<PathBuf> {
+    TEST_XDG_DATA_HOME.with(|cell| cell.replace(next))
+}
+
 fn data_home_path() -> io::Result<PathBuf> {
-    let data_home = std::env::var_os("XDG_DATA_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
+    #[cfg(test)]
+    let override_home = TEST_XDG_DATA_HOME.with(|cell| cell.borrow().clone());
+    #[cfg(not(test))]
+    let override_home: Option<PathBuf> = None;
+    let data_home = override_home
+        .or_else(|| {
+            std::env::var_os("XDG_DATA_HOME")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
         .ok_or_else(|| io::Error::other("No home trash location configured"))?;
     if !data_home.is_absolute() {

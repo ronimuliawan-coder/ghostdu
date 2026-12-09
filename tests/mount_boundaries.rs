@@ -228,7 +228,9 @@ fn bind_mount_boundaries_and_ancestor_cycles() {
             b"123456789"
         );
     }
-    // This test runs alone in its child process, so environment changes are isolated.
+    // This test is the sole `#[test]` in `mount_boundaries` and runs sequentially
+    // inside its re-exec'd `GHOSTDU_MOUNT_TEST_CHILD` namespace child, so
+    // `set_var` has no sibling threads to race against (`edition = "2021"`).
     // HOME shares the source mount, but XDG_DATA_HOME selects a different mount.
     let invalid_xdg = fixture.path().join("invalid-xdg");
     fs::create_dir(&invalid_xdg).unwrap();

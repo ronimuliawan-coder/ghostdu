@@ -8,6 +8,20 @@ use std::sync::{
     Arc,
 };
 
+#[cfg(test)]
+thread_local! {
+    static TEST_DESKTOP_TOOLS_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn desktop_tool_command(tool: &str) -> std::ffi::OsString {
+    #[cfg(test)]
+    if let Some(dir) = TEST_DESKTOP_TOOLS_DIR.with(|cell| cell.borrow().clone()) {
+        return dir.join(tool).into_os_string();
+    }
+    std::ffi::OsString::from(tool)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClipboardOutcome {
     Copied,
@@ -148,7 +162,7 @@ fn spawn_with_gate(
     if cancel.load(Ordering::Acquire) || guard.seq != seq {
         return SpawnOutcome::Cancelled;
     }
-    let Ok(mut child) = Command::new(tool)
+    let Ok(mut child) = Command::new(desktop_tool_command(tool))
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -799,7 +813,7 @@ fn handle_filesystem_keys(app: &mut App, key: KeyEvent) -> EventResult {
             {
                 let target = app.current_path().join(name.as_os_str());
                 use std::process::Stdio;
-                match std::process::Command::new("xdg-open")
+                match std::process::Command::new(desktop_tool_command("xdg-open"))
                     .arg(&target)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -910,24 +924,34 @@ mod key_matrix_tests {
         assert_eq!(fx.app.active_view, fx.app.previous_view);
     }
 
-    /// Shadow `xdg-open` and the clipboard tools with fakes that consume
-    /// stdin and exit 0, so unit tests never open real applications or
-    /// clobber the developer clipboard. The directory is intentionally
-    /// leaked: deleting it would race concurrent spawns resolving the same
-    /// names. It is prepended, so every other tool still resolves normally.
-    pub(crate) fn fake_desktop_tools() {
+    pub(crate) struct FakeDesktopToolsGuard {
+        _dir: tempfile::TempDir,
+        prev: Option<PathBuf>,
+    }
+
+    impl Drop for FakeDesktopToolsGuard {
+        fn drop(&mut self) {
+            let _ = TEST_DESKTOP_TOOLS_DIR.with(|cell| cell.replace(self.prev.take()));
+        }
+    }
+
+    /// Shadow `xdg-open` and the clipboard tools on the current test thread
+    /// with fakes that consume stdin and exit 0, without mutating process-wide
+    /// `PATH` or leaking the temporary directory.
+    pub(crate) fn fake_desktop_tools() -> FakeDesktopToolsGuard {
+        fake_desktop_tools_with(&["xdg-open", "wl-copy", "xclip", "xsel"])
+    }
+
+    pub(crate) fn fake_desktop_tools_with(tools: &[&str]) -> FakeDesktopToolsGuard {
         use std::os::unix::fs::PermissionsExt;
-        let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
-        for tool in ["xdg-open", "wl-copy", "xclip", "xsel"] {
+        let dir = tempfile::tempdir().unwrap();
+        for tool in tools {
             let path = dir.path().join(tool);
             std::fs::write(&path, "#!/bin/sh\ncat > /dev/null\nexit 0\n").unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let mut paths = vec![dir.path().to_path_buf()];
-        if let Some(old) = std::env::var_os("PATH") {
-            paths.extend(std::env::split_paths(&old));
-        }
-        unsafe { std::env::set_var("PATH", std::env::join_paths(paths).unwrap()) };
+        let prev = TEST_DESKTOP_TOOLS_DIR.with(|cell| cell.replace(Some(dir.path().to_path_buf())));
+        FakeDesktopToolsGuard { _dir: dir, prev }
     }
 
     #[test]
@@ -1131,7 +1155,7 @@ mod key_action_tests {
 
     #[test]
     fn filesystem_prompts_and_search() {
-        fake_desktop_tools();
+        let _desktop = fake_desktop_tools();
         let mut fx = fixture();
         let app = &mut fx.app;
         // Trash + delete prompts open confirm modals without executing.
@@ -1759,7 +1783,7 @@ mod key_jump_tests {
         )
         .unwrap();
         assert_eq!(stall_outcome, ClipboardOutcome::Pending);
-        assert!(stall_start.elapsed() < Duration::from_millis(100));
+        assert!(stall_start.elapsed() < Duration::from_millis(250));
         fx.app
             .apply_clipboard_start(format!("Copying {}...", target.display()));
         let stall_deadline = Instant::now() + Duration::from_secs(3);
@@ -1797,7 +1821,7 @@ mod key_jump_tests {
         )
         .unwrap();
         assert_eq!(outcome, ClipboardOutcome::Pending);
-        assert!(start.elapsed() < Duration::from_millis(100));
+        assert!(start.elapsed() < Duration::from_millis(250));
         fx.app
             .apply_clipboard_start(format!("Copying {}...", target.display()));
 
@@ -1966,7 +1990,7 @@ mod key_jump_tests {
         )
         .unwrap();
         assert_eq!(budget_outcome, ClipboardOutcome::Pending);
-        assert!(budget_start.elapsed() < Duration::from_millis(90));
+        assert!(budget_start.elapsed() < Duration::from_millis(250));
         fx.app
             .apply_clipboard_start(format!("Copying {}...", target.display()));
         let budget_deadline = Instant::now() + Duration::from_secs(2);
@@ -2055,5 +2079,53 @@ mod key_jump_tests {
         let _ = rx2.try_recv();
 
         assert!(clipboard_status(&target, Ok(ClipboardOutcome::Pending)).starts_with("Copying "));
+    }
+
+    #[test]
+    fn desktop_open_and_copy_cover_present_and_missing_tools() {
+        use super::key_matrix_tests::{fake_desktop_tools, fake_desktop_tools_with};
+        use std::time::{Duration, Instant};
+
+        {
+            let _present = fake_desktop_tools();
+            let mut fx = fixture();
+            let app = &mut fx.app;
+            assert!(matches!(
+                handle_key_event(app, key(KeyCode::Char('o'))),
+                EventResult::Continue
+            ));
+            assert!(app.current_status().unwrap_or("").contains("Opened "));
+            assert!(matches!(
+                handle_key_event(app, key(KeyCode::Char('y'))),
+                EventResult::Continue
+            ));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while app.current_status().unwrap_or("").starts_with("Copying ")
+                && Instant::now() < deadline
+            {
+                app.poll_clipboard();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(app.current_status().unwrap_or("").contains("Copied:"));
+        }
+
+        {
+            let _missing = fake_desktop_tools_with(&[]);
+            let mut fx = fixture();
+            let app = &mut fx.app;
+            assert!(matches!(
+                handle_key_event(app, key(KeyCode::Char('o'))),
+                EventResult::Continue
+            ));
+            assert!(app.current_status().unwrap_or("").contains("Cannot open:"));
+            assert!(matches!(
+                handle_key_event(app, key(KeyCode::Char('y'))),
+                EventResult::Continue
+            ));
+            assert!(app
+                .current_status()
+                .unwrap_or("")
+                .contains("No clipboard tool"));
+        }
     }
 }

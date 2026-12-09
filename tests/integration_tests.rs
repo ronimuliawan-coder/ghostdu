@@ -1397,8 +1397,9 @@ fn replacement_between_scan_and_confirmation_or_selection_is_rejected() {
         .contains("Target changed since scan"));
 }
 
-/// PATH-controlled desktop/clipboard tests. This binary is its own process, so
-/// mutating PATH here cannot affect siblings or the lib test binary.
+/// PATH-controlled desktop/clipboard tests. Each arm runs inside a dedicated
+/// subprocess whose `PATH` is supplied at `Command::spawn` time, avoiding
+/// process-global `set_var` races across concurrent integration tests.
 mod desktop_handoff_tests {
     use ghostdu::ui::{handle_key_event, ActiveView, App, EventResult};
     use std::os::unix::fs::PermissionsExt;
@@ -1434,76 +1435,114 @@ mod desktop_handoff_tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    struct SavedPath(Option<std::ffi::OsString>);
-    impl SavedPath {
-        fn set(new: &std::path::Path) -> Self {
-            let saved = std::env::var_os("PATH");
-            // SAFETY: integration binary is single-purpose here; restored on drop.
-            unsafe { std::env::set_var("PATH", new) };
-            SavedPath(saved)
-        }
-        fn empty() -> Self {
-            Self::set(std::path::Path::new("/nonexistent-xyz"))
-        }
-    }
-    impl Drop for SavedPath {
-        fn drop(&mut self) {
-            if let Some(ref saved) = self.0 {
-                // SAFETY: restoring the exact previous value.
-                unsafe { std::env::set_var("PATH", saved) };
-            } else {
-                // PATH was initially absent: remove the replacement instead
-                // of leaving a pointer to the deleted tool directory behind.
-                unsafe { std::env::remove_var("PATH") };
+    fn has_direct_child(parent_pid: u32) -> bool {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.parse::<u32>().is_err() {
+                continue;
             }
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            // Field 4 (ppid) is index 1 after the last ')' closing `comm`.
+            let Some((_, rest)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            if let Some(ppid) = rest.split_whitespace().nth(1) {
+                if ppid.parse::<u32>() == Ok(parent_pid) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn wait_for_children_reaped() {
+        let own_pid = std::process::id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while has_direct_child(own_pid) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "spawned desktop helper left an unreaped child or zombie"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
 
     #[test]
     fn open_and_copy_both_arms() {
-        let (_dir, mut app) = test_app();
+        const ARM_ENV: &str = "GHOSTDU_DESKTOP_TEST_ARM";
+        match std::env::var(ARM_ENV).ok().as_deref() {
+            Some("present") => {
+                let (_dir, mut app) = test_app();
+                assert!(matches!(
+                    handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('o'))),
+                    EventResult::Continue
+                ));
+                assert!(app.current_status().unwrap_or("").contains("Opened"));
+                wait_for_children_reaped();
+                assert!(matches!(
+                    handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('y'))),
+                    EventResult::Continue
+                ));
+                let copy_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while app.current_status().unwrap_or("").starts_with("Copying ")
+                    && std::time::Instant::now() < copy_deadline
+                {
+                    app.poll_clipboard();
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(app.current_status().unwrap_or("").contains("Copied"));
+                assert_eq!(app.active_view, ActiveView::Filesystem);
+                return;
+            }
+            Some("missing") => {
+                let (_dir, mut app) = test_app();
+                assert!(matches!(
+                    handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('o'))),
+                    EventResult::Continue
+                ));
+                assert!(app.current_status().unwrap_or("").contains("Cannot open"));
+                assert!(matches!(
+                    handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('y'))),
+                    EventResult::Continue
+                ));
+                assert!(app
+                    .current_status()
+                    .unwrap_or("")
+                    .contains("No clipboard tool"));
+                assert_eq!(app.active_view, ActiveView::Filesystem);
+                return;
+            }
+            _ => {}
+        }
+
         let tools = tempfile::tempdir().unwrap();
         fake_tool(tools.path(), "xdg-open");
         fake_tool(tools.path(), "wl-copy");
-        {
-            let _path = SavedPath::set(tools.path());
-            assert!(matches!(
-                handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('o'))),
-                EventResult::Continue
-            ));
-            assert!(app.current_status().unwrap_or("").contains("Opened"));
-            // Give the reaper thread a moment; no zombie may remain.
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            assert!(matches!(
-                handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('y'))),
-                EventResult::Continue
-            ));
-            let copy_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while app.current_status().unwrap_or("").starts_with("Copying ")
-                && std::time::Instant::now() < copy_deadline
-            {
-                app.poll_clipboard();
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            assert!(app.current_status().unwrap_or("").contains("Copied"));
-        }
-        {
-            let _path = SavedPath::empty();
-            assert!(matches!(
-                handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('o'))),
-                EventResult::Continue
-            ));
-            assert!(app.current_status().unwrap_or("").contains("Cannot open"));
-            assert!(matches!(
-                handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('y'))),
-                EventResult::Continue
-            ));
-            assert!(app
-                .current_status()
-                .unwrap_or("")
-                .contains("No clipboard tool"));
-        }
-        assert_eq!(app.active_view, ActiveView::Filesystem);
+        let exe = std::env::current_exe().unwrap();
+
+        let present_status = std::process::Command::new(&exe)
+            .args(["--exact", "desktop_handoff_tests::open_and_copy_both_arms"])
+            .env(ARM_ENV, "present")
+            .env("PATH", tools.path())
+            .status()
+            .unwrap();
+        assert!(present_status.success(), "present desktop arm failed");
+
+        let missing_status = std::process::Command::new(&exe)
+            .args(["--exact", "desktop_handoff_tests::open_and_copy_both_arms"])
+            .env(ARM_ENV, "missing")
+            .env("PATH", "/nonexistent-xyz")
+            .status()
+            .unwrap();
+        assert!(missing_status.success(), "missing desktop arm failed");
     }
 }
 
