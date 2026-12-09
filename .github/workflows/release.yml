@@ -42,6 +42,18 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Read toolchain channel
+        id: toolchain
+        run: |
+          channel="$(python3 -c "import tomllib; print(tomllib.load(open('rust-toolchain.toml', 'rb'))['toolchain']['channel'])")"
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
       - name: Resolve version
         id: version
         run: |
@@ -55,8 +67,6 @@ jobs:
             echo "Manual dry run on ${GITHUB_REF_NAME}: building ${cargo_ver}, publish step skipped"
           fi
           echo "version=$cargo_ver" >> "$GITHUB_OUTPUT"
-
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
 
       - name: Build release binary
         run: cargo build --release --locked
