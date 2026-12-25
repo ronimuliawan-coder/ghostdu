@@ -15,6 +15,12 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in on-demand `b` / `B` Btrfs summary modal in the TUI querying subvolume qgroups and
+  filesystem-wide extent-tree accounting in a background thread (never run on startup or scan;
+  degrades explicitly on non-Btrfs, unprivileged, disabled-quota, or imported views).
+
 ---
 
 ## [0.3.0] — 2026-12-25

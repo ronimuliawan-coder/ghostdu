@@ -891,6 +891,17 @@ pub(super) fn render_footer(f: &mut Frame, app: &App, area: Rect) {
                 Style::default().fg(Color::Black).bg(Color::Green),
             ),
         ],
+        ActiveView::BtrfsModal => vec![
+            Span::styled(
+                " [b / q / Esc] Close Btrfs ",
+                Style::default().fg(Color::White).bg(Color::DarkGray),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                " [r] Refresh ",
+                Style::default().fg(Color::Black).bg(Color::Green),
+            ),
+        ],
     };
 
     f.render_widget(Paragraph::new(Line::from(footer_spans)), area);

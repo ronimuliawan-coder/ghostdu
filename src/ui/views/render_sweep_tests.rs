@@ -940,3 +940,110 @@ fn footer_chips_fit_without_clipping() {
         );
     }
 }
+
+#[test]
+fn btrfs_modal_renders_all_states() {
+    use crate::fs::btrfs::{ExtentReport, QgroupEntry, QgroupReport, QgroupStatus, SubvolInfo};
+    use crate::ui::app::BtrfsSummary;
+
+    let mut fx = fixture();
+    fx.app.active_view = ActiveView::BtrfsModal;
+    // None state returns early without panicking.
+    let _ = render(&fx.app, 90, 26);
+
+    // Imported snapshot note.
+    fx.app.imported = true;
+    fx.app.open_btrfs_summary();
+    let note_out = render(&fx.app, 90, 26);
+    assert!(note_out.contains("Imported snapshot"));
+    assert!(note_out.contains("[b / q / Esc] Close Btrfs"));
+
+    // Loading state.
+    fx.app.btrfs_summary = Some(BtrfsSummary::loading(fx.app.root_path.clone()));
+    assert!(render(&fx.app, 90, 26).contains("Querying Btrfs"));
+
+    // Empty qgroups + error extents.
+    fx.app.btrfs_summary = Some(BtrfsSummary::from_results(
+        fx.app.root_path.clone(),
+        Ok(QgroupReport {
+            subvol: SubvolInfo {
+                treeid: 256,
+                name: "@home".to_string(),
+                parent_id: 5,
+                generation: 10,
+            },
+            status: QgroupStatus {
+                is_enabled: true,
+                is_inconsistent: false,
+                is_simple_mode: false,
+            },
+            entries: Vec::new(),
+        }),
+        Err("CAP_SYS_ADMIN required".to_string()),
+    ));
+    let empty_out = render(&fx.app, 90, 26);
+    assert!(empty_out.contains("No qgroup entries reported."));
+    assert!(empty_out.contains("CAP_SYS_ADMIN required"));
+
+    // Populated (>6 rows, inconsistent + squota + level > 0) + extents + error qgroups.
+    let mut entries = vec![QgroupEntry {
+        qgroupid: 256,
+        level: 0,
+        subvol_id: Some(256),
+        referenced_bytes: 4096,
+        exclusive_bytes: 1024,
+        shared_bytes: Some(3072),
+    }];
+    for i in 1..=6u64 {
+        entries.push(QgroupEntry {
+            qgroupid: (1u64 << 48) | i,
+            level: 1,
+            subvol_id: None,
+            referenced_bytes: 8192,
+            exclusive_bytes: 2048,
+            shared_bytes: None,
+        });
+    }
+    fx.app.btrfs_summary = Some(BtrfsSummary::from_results(
+        fx.app.root_path.clone(),
+        Ok(QgroupReport {
+            subvol: SubvolInfo {
+                treeid: 256,
+                name: "@home".to_string(),
+                parent_id: 5,
+                generation: 10,
+            },
+            status: QgroupStatus {
+                is_enabled: true,
+                is_inconsistent: true,
+                is_simple_mode: true,
+            },
+            entries,
+        }),
+        Ok(ExtentReport {
+            fs_nodesize: 16384,
+            data_extents: 10,
+            data_total_bytes: 40960,
+            data_exclusive_bytes: 20480,
+            data_shared_bytes: 20480,
+            metadata_extents: 4,
+            metadata_total_bytes: 65536,
+            metadata_exclusive_bytes: 65536,
+            metadata_shared_bytes: 0,
+            max_refs: 3,
+        }),
+    ));
+    let full_out = render(&fx.app, 90, 26);
+    assert!(full_out.contains("inconsistent, squota"));
+    assert!(full_out.contains("0/256"));
+    assert!(full_out.contains("(+1 more qgroups)"));
+    assert!(full_out.contains("Data: 10 extents"));
+    assert!(full_out.contains("Max refs: 3"));
+
+    fx.app.btrfs_summary = Some(BtrfsSummary::from_results(
+        fx.app.root_path.clone(),
+        Err("quotas disabled".to_string()),
+        Err("not btrfs".to_string()),
+    ));
+    assert!(render(&fx.app, 90, 26).contains("quotas disabled"));
+}

@@ -468,6 +468,7 @@ pub(super) fn render_help_modal(f: &mut Frame, screen: Rect) {
             Line::from("  Home / End   Top / Bottom"),
             Line::from(""),
             Line::from("  i            Item & Disk info"),
+            Line::from("  b            Btrfs qgroups / extents"),
             Line::from("  T / J        Top 50 files / Janitor"),
             Line::from("  ! / o / y    Shell here / Open / Copy path"),
             Line::from("  s            Cycle sort order"),
@@ -869,4 +870,196 @@ pub(super) fn render_item_info_modal(f: &mut Frame, app: &App, screen: Rect) {
         .block(block)
         .wrap(Wrap { trim: false });
     f.render_widget(widget, area);
+}
+
+pub(super) fn render_btrfs_modal(f: &mut Frame, app: &App, screen: Rect) {
+    let popup_width = 78.min(screen.width.saturating_sub(2));
+    let popup_height = 22.min(screen.height.saturating_sub(2));
+    let area = Rect {
+        x: (screen.width.saturating_sub(popup_width)) / 2,
+        y: (screen.height.saturating_sub(popup_height)) / 2,
+        width: popup_width,
+        height: popup_height,
+    };
+    f.render_widget(Clear, area);
+
+    let summary = match &app.btrfs_summary {
+        Some(s) => s,
+        None => return,
+    };
+
+    let max_p = (popup_width as usize).saturating_sub(12);
+    let target_display = truncate_path(
+        &sanitize_control_chars(&summary.target.to_string_lossy()),
+        max_p,
+    );
+    let mut lines = vec![Line::from(vec![
+        Span::styled(
+            "Path: ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(target_display, Style::default().fg(Color::White)),
+    ])];
+
+    if let Some(ref note) = summary.note {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            sanitize_control_chars(note),
+            Style::default().fg(Color::LightYellow),
+        )));
+    } else if summary.loading {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Querying Btrfs qgroups and extent tree… (requires CAP_SYS_ADMIN)",
+            Style::default().fg(Color::LightYellow),
+        )));
+    } else {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Qgroups (subvolume quota accounting):",
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        )));
+        if let Some(qgroups) = &summary.qgroups {
+            match qgroups {
+                Ok(report) => {
+                    let mut status_parts = Vec::new();
+                    if report.status.is_inconsistent {
+                        status_parts.push("inconsistent");
+                    }
+                    if report.status.is_simple_mode {
+                        status_parts.push("squota");
+                    }
+                    let status_suffix = if status_parts.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", status_parts.join(", "))
+                    };
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "  Subvol: {} (treeid={}){}",
+                            sanitize_control_chars(&report.subvol.name),
+                            report.subvol.treeid,
+                            status_suffix
+                        ),
+                        Style::default().fg(Color::White),
+                    )));
+                    if report.entries.is_empty() {
+                        lines.push(Line::from(Span::styled(
+                            "  No qgroup entries reported.",
+                            Style::default().fg(Color::DarkGray),
+                        )));
+                    } else {
+                        for entry in report.entries.iter().take(6) {
+                            let marker = if entry.level == 0
+                                && entry.subvol_id == Some(report.subvol.treeid)
+                            {
+                                " *"
+                            } else {
+                                ""
+                            };
+                            let shared = entry
+                                .shared_bytes
+                                .map(format_size)
+                                .unwrap_or_else(|| "n/a".to_string());
+                            lines.push(Line::from(Span::styled(
+                                format!(
+                                    "  {:<8} rfer {:>9} │ excl {:>9} │ shared {:>9}{}",
+                                    crate::fs::btrfs::format_qgroup_id(entry.qgroupid),
+                                    format_size(entry.referenced_bytes),
+                                    format_size(entry.exclusive_bytes),
+                                    shared,
+                                    marker
+                                ),
+                                Style::default().fg(Color::White),
+                            )));
+                        }
+                        if report.entries.len() > 6 {
+                            lines.push(Line::from(Span::styled(
+                                format!("  … (+{} more qgroups)", report.entries.len() - 6),
+                                Style::default().fg(Color::DarkGray),
+                            )));
+                        }
+                    }
+                }
+                Err(err) => {
+                    lines.push(Line::from(Span::styled(
+                        format!("  Unavailable: {}", sanitize_control_chars(err)),
+                        Style::default().fg(Color::Yellow),
+                    )));
+                }
+            }
+        }
+
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Extents (filesystem-wide CoW accounting):",
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        )));
+        if let Some(extents) = &summary.extents {
+            match extents {
+                Ok(report) => {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "  Data: {} extents │ {} total ({} excl, {} shared)",
+                            report.data_extents,
+                            format_size(report.data_total_bytes),
+                            format_size(report.data_exclusive_bytes),
+                            format_size(report.data_shared_bytes)
+                        ),
+                        Style::default().fg(Color::White),
+                    )));
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "  Meta: {} extents │ {} total ({} excl, {} shared)",
+                            report.metadata_extents,
+                            format_size(report.metadata_total_bytes),
+                            format_size(report.metadata_exclusive_bytes),
+                            format_size(report.metadata_shared_bytes)
+                        ),
+                        Style::default().fg(Color::White),
+                    )));
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "  Nodesize: {} │ Max refs: {}",
+                            format_size(u64::from(report.fs_nodesize)),
+                            report.max_refs
+                        ),
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                }
+                Err(err) => {
+                    lines.push(Line::from(Span::styled(
+                        format!("  Unavailable: {}", sanitize_control_chars(err)),
+                        Style::default().fg(Color::Yellow),
+                    )));
+                }
+            }
+        }
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Press 'b', 'q', Enter, or Esc to close; 'r' to refresh",
+        Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::ITALIC),
+    )));
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" Btrfs Qgroups & Extents ");
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
 }

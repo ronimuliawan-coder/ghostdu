@@ -35,6 +35,57 @@ pub enum ActiveView {
     HelpModal,
     ConfirmModal,
     ItemInfoModal,
+    BtrfsModal,
+}
+
+/// Snapshot shown inside the opt-in `b` / `B` Btrfs modal. Populated lazily
+/// on a background thread so startup and normal scans pay zero cost.
+#[derive(Debug, Clone)]
+pub struct BtrfsSummary {
+    pub target: PathBuf,
+    pub loading: bool,
+    pub note: Option<String>,
+    pub qgroups: Option<Result<crate::fs::btrfs::QgroupReport, String>>,
+    pub extents: Option<Result<crate::fs::btrfs::ExtentReport, String>>,
+}
+
+impl BtrfsSummary {
+    pub fn loading(target: PathBuf) -> Self {
+        Self {
+            target,
+            loading: true,
+            note: None,
+            qgroups: None,
+            extents: None,
+        }
+    }
+
+    pub fn from_results(
+        target: PathBuf,
+        qgroups: Result<crate::fs::btrfs::QgroupReport, String>,
+        extents: Result<crate::fs::btrfs::ExtentReport, String>,
+    ) -> Self {
+        Self {
+            target,
+            loading: false,
+            note: None,
+            qgroups: Some(qgroups),
+            extents: Some(extents),
+        }
+    }
+}
+
+#[cfg(not(tarpaulin_include))]
+fn spawn_btrfs_query(
+    target: PathBuf,
+    seq: u64,
+    tx: crossbeam_channel::Sender<(u64, BtrfsSummary)>,
+) {
+    std::thread::spawn(move || {
+        let qgroups = crate::fs::btrfs::query_btrfs_qgroups(&target).map_err(|e| e.to_string());
+        let extents = crate::fs::btrfs::query_btrfs_extents(&target).map_err(|e| e.to_string());
+        let _ = tx.send((seq, BtrfsSummary::from_results(target, qgroups, extents)));
+    });
 }
 
 /// Leaderboard size; the ranking heap never holds more entries.
@@ -294,6 +345,7 @@ pub struct App {
     // Global Filesystem and Detailed Item Info
     pub fs_info: Option<FsMountInfo>,
     pub item_info: Option<DetailedItemInfo>,
+    pub btrfs_summary: Option<BtrfsSummary>,
     /// Btrfs subvolume boundaries (mount path -> subvolume name), loaded once
     /// from mountinfo. Empty on non-btrfs systems or unreadable mountinfo.
     pub btrfs_subvols: HashMap<PathBuf, String>,
@@ -311,6 +363,9 @@ pub struct App {
     clipboard_status_seq: u64,
     clipboard_cancel: Option<Arc<AtomicBool>>,
     clipboard_gate: ClipboardGate,
+    btrfs_tx: crossbeam_channel::Sender<(u64, BtrfsSummary)>,
+    btrfs_rx: crossbeam_channel::Receiver<(u64, BtrfsSummary)>,
+    btrfs_seq: u64,
     tree_epoch: u64,
     visible_cache: RefCell<Option<VisibleChildrenCache>>,
     selection_cache: RefCell<Option<SelectionSummaryCache>>,
@@ -408,6 +463,7 @@ impl App {
             .map(|topology| crate::fs::scanner::parse_btrfs_subvolumes(&topology))
             .unwrap_or_default();
         let (clipboard_tx, clipboard_rx) = crossbeam_channel::unbounded();
+        let (btrfs_tx, btrfs_rx) = crossbeam_channel::unbounded();
 
         Self {
             root_path,
@@ -459,12 +515,16 @@ impl App {
             cow: false,
             imported: false,
             item_info: None,
+            btrfs_summary: None,
             clipboard_tx,
             clipboard_rx,
             clipboard_seq: 0,
             clipboard_status_seq: 0,
             clipboard_cancel: None,
             clipboard_gate: Arc::new(std::sync::Mutex::new(ClipboardGateState::default())),
+            btrfs_tx,
+            btrfs_rx,
+            btrfs_seq: 0,
             tree_epoch: 0,
             visible_cache: RefCell::new(None),
             selection_cache: RefCell::new(None),
@@ -516,6 +576,63 @@ impl App {
         while let Ok((seq, message)) = self.clipboard_rx.try_recv() {
             if seq == self.clipboard_seq && self.status_seq == self.clipboard_status_seq {
                 self.set_status(message);
+                updated = true;
+            }
+        }
+        updated
+    }
+
+    /// Resolve the directory target for the on-demand Btrfs summary modal.
+    fn selected_btrfs_target(&self) -> PathBuf {
+        let cur = self.current_path();
+        self.visible_children()
+            .get(self.cursor_index)
+            .filter(|entry| entry.is_dir && !entry.is_symlink)
+            .map(|entry| cur.join(entry.name.as_os_str()))
+            .unwrap_or(cur)
+    }
+
+    /// Open the opt-in Btrfs qgroup / extent summary modal (`b` / `B` key).
+    pub fn open_btrfs_summary(&mut self) {
+        let target = self.selected_btrfs_target();
+        self.previous_view = self.active_view;
+        self.active_view = ActiveView::BtrfsModal;
+        self.start_btrfs_query(target);
+    }
+
+    /// Re-run Btrfs qgroup and extent-tree queries for the active target.
+    pub fn refresh_btrfs_summary(&mut self) {
+        let target = self
+            .btrfs_summary
+            .as_ref()
+            .map(|s| s.target.clone())
+            .unwrap_or_else(|| self.selected_btrfs_target());
+        self.start_btrfs_query(target);
+    }
+
+    fn start_btrfs_query(&mut self, target: PathBuf) {
+        self.btrfs_seq = self.btrfs_seq.wrapping_add(1);
+        if self.imported {
+            self.btrfs_summary = Some(BtrfsSummary {
+                target,
+                loading: false,
+                note: Some("Imported snapshot — live Btrfs queries are unavailable.".to_string()),
+                qgroups: None,
+                extents: None,
+            });
+            return;
+        }
+        self.btrfs_summary = Some(BtrfsSummary::loading(target.clone()));
+        spawn_btrfs_query(target, self.btrfs_seq, self.btrfs_tx.clone());
+    }
+
+    /// Apply completed background Btrfs summary results when their sequence
+    /// still matches the latest request. Returns `true` when updated.
+    pub fn poll_btrfs(&mut self) -> bool {
+        let mut updated = false;
+        while let Ok((seq, summary)) = self.btrfs_rx.try_recv() {
+            if seq == self.btrfs_seq {
+                self.btrfs_summary = Some(summary);
                 updated = true;
             }
         }
