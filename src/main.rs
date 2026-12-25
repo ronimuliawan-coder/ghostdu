@@ -1339,35 +1339,56 @@ struct PlanReportJson {
     total_targets: usize,
     total_bytes: u64,
     trashable_bytes: u64,
+    auto_trashable_bytes: u64,
+    manual_only_bytes: u64,
+    partial_bytes: u64,
     trash_only_bytes: u64,
     categories: Vec<PlanCategoryJson>,
 }
 
-fn summarize_plan_totals(groups: &[ghostdu::ops::CleanableGroup]) -> (usize, usize, u64, u64, u64) {
-    let mut total_items = 0usize;
-    let mut total_targets = 0usize;
-    let mut total_bytes = 0u64;
-    let mut trashable_bytes = 0u64;
-    let mut trash_only_bytes = 0u64;
+struct PlanTotals {
+    total_items: usize,
+    total_targets: usize,
+    total_bytes: u64,
+    trashable_bytes: u64,
+    auto_trashable_bytes: u64,
+    manual_only_bytes: u64,
+    partial_bytes: u64,
+    trash_only_bytes: u64,
+}
+
+fn summarize_plan_totals(groups: &[ghostdu::ops::CleanableGroup]) -> PlanTotals {
+    let mut totals = PlanTotals {
+        total_items: 0,
+        total_targets: 0,
+        total_bytes: 0,
+        trashable_bytes: 0,
+        auto_trashable_bytes: 0,
+        manual_only_bytes: 0,
+        partial_bytes: 0,
+        trash_only_bytes: 0,
+    };
     for group in groups {
         for item in &group.items {
-            total_items += 1;
-            total_targets += item.targets.len();
-            total_bytes = total_bytes.saturating_add(item.size);
+            totals.total_items += 1;
+            totals.total_targets += item.targets.len();
+            totals.total_bytes = totals.total_bytes.saturating_add(item.size);
             if item.trash_only_delete {
-                trash_only_bytes = trash_only_bytes.saturating_add(item.size);
+                totals.trash_only_bytes = totals.trash_only_bytes.saturating_add(item.size);
             } else {
-                trashable_bytes = trashable_bytes.saturating_add(item.size);
+                totals.trashable_bytes = totals.trashable_bytes.saturating_add(item.size);
+                if !item.is_complete {
+                    totals.partial_bytes = totals.partial_bytes.saturating_add(item.size);
+                } else if item.unattended_skip_reason.is_some() {
+                    totals.manual_only_bytes = totals.manual_only_bytes.saturating_add(item.size);
+                } else {
+                    totals.auto_trashable_bytes =
+                        totals.auto_trashable_bytes.saturating_add(item.size);
+                }
             }
         }
     }
-    (
-        total_items,
-        total_targets,
-        total_bytes,
-        trashable_bytes,
-        trash_only_bytes,
-    )
+    totals
 }
 
 /// Builds the untruncated machine-readable summary JSON payload. Paths use
@@ -1474,8 +1495,7 @@ fn build_plan_json(
     is_complete: bool,
     groups: &[ghostdu::ops::CleanableGroup],
 ) -> String {
-    let (total_items, total_targets, total_bytes, trashable_bytes, trash_only_bytes) =
-        summarize_plan_totals(groups);
+    let totals = summarize_plan_totals(groups);
     let categories = groups
         .iter()
         .map(|group| PlanCategoryJson {
@@ -1512,11 +1532,14 @@ fn build_plan_json(
             non_utf8_bytes(root_path.as_os_str().as_bytes())
         },
         is_complete,
-        total_items,
-        total_targets,
-        total_bytes,
-        trashable_bytes,
-        trash_only_bytes,
+        total_items: totals.total_items,
+        total_targets: totals.total_targets,
+        total_bytes: totals.total_bytes,
+        trashable_bytes: totals.trashable_bytes,
+        auto_trashable_bytes: totals.auto_trashable_bytes,
+        manual_only_bytes: totals.manual_only_bytes,
+        partial_bytes: totals.partial_bytes,
+        trash_only_bytes: totals.trash_only_bytes,
         categories,
     };
     serde_json::to_string(&report).expect("plan report JSON serialization cannot fail")
@@ -1528,8 +1551,7 @@ fn format_plan_text(
     is_complete: bool,
     groups: &[ghostdu::ops::CleanableGroup],
 ) -> String {
-    let (total_items, total_targets, total_bytes, trashable_bytes, trash_only_bytes) =
-        summarize_plan_totals(groups);
+    let totals = summarize_plan_totals(groups);
     let mut out = String::new();
     out.push_str(SECTION_RULE);
     out.push('\n');
@@ -1543,7 +1565,7 @@ fn format_plan_text(
     }
     out.push_str(SECTION_RULE);
     out.push('\n');
-    if total_items == 0 {
+    if totals.total_items == 0 {
         out.push_str("  No safe-to-clean items found.\n");
     } else {
         for group in groups {
@@ -1584,20 +1606,27 @@ fn format_plan_text(
     }
     out.push_str(SECTION_RULE);
     out.push('\n');
+    let partial_segment = if totals.partial_bytes > 0 {
+        format!(" | Partial: {}", format_size(totals.partial_bytes))
+    } else {
+        String::new()
+    };
     out.push_str(&format!(
-        "  Total: {} ({}, {} {}) | Trashable: {} | Trash-only: {}\n",
-        format_size(total_bytes),
-        format_count(total_items),
-        ghostdu::fs::format_count_short(total_targets),
-        if total_targets == 1 {
+        "  Total: {} ({}, {} {}) | Auto-trashable: {} | Manual-only: {}{} | Trash-only: {}\n",
+        format_size(totals.total_bytes),
+        format_count(totals.total_items),
+        ghostdu::fs::format_count_short(totals.total_targets),
+        if totals.total_targets == 1 {
             "target"
         } else {
             "targets"
         },
-        format_size(trashable_bytes),
-        format_size(trash_only_bytes),
+        format_size(totals.auto_trashable_bytes),
+        format_size(totals.manual_only_bytes),
+        partial_segment,
+        format_size(totals.trash_only_bytes),
     ));
-    out.push_str("  No changes made (dry run). Pass --trash --yes to move trashable items to FreeDesktop Trash.\n");
+    out.push_str("  No changes made (dry run). Pass --trash --yes to move auto-trashable items to FreeDesktop Trash.\n");
     out.push_str(SECTION_RULE);
     out.push('\n');
     out
@@ -2312,16 +2341,40 @@ mod cli_tests {
             ghostdu::ops::CleanableGroup {
                 category: ghostdu::ops::PlanCategory::PackageAndBuildCache,
                 title: ghostdu::ops::PlanCategory::PackageAndBuildCache.title(),
-                total_size: 4096,
-                items: vec![ghostdu::ops::CleanableItem {
-                    category: ghostdu::ops::PlanCategory::PackageAndBuildCache,
-                    display: "/r/.cache/pip\u{1b}x".to_string(),
-                    targets: vec![non_utf8, replacement],
-                    size: 4096,
-                    trash_only_delete: false,
-                    is_complete: false,
-                    unattended_skip_reason: Some(ghostdu::ops::plan::SKIP_UNVERIFIED_TARGET_REASON),
-                }],
+                total_size: 4096 + 2048 + 512,
+                items: vec![
+                    ghostdu::ops::CleanableItem {
+                        category: ghostdu::ops::PlanCategory::PackageAndBuildCache,
+                        display: "/r/.cache/pip\u{1b}x".to_string(),
+                        targets: vec![non_utf8, replacement],
+                        size: 4096,
+                        trash_only_delete: false,
+                        is_complete: false,
+                        unattended_skip_reason: Some(
+                            ghostdu::ops::plan::SKIP_UNVERIFIED_TARGET_REASON,
+                        ),
+                    },
+                    ghostdu::ops::CleanableItem {
+                        category: ghostdu::ops::PlanCategory::PackageAndBuildCache,
+                        display: "/r/docs/target".to_string(),
+                        targets: vec![PathBuf::from("/r/docs/target")],
+                        size: 2048,
+                        trash_only_delete: false,
+                        is_complete: true,
+                        unattended_skip_reason: Some(
+                            ghostdu::ops::plan::SKIP_UNVERIFIED_TARGET_REASON,
+                        ),
+                    },
+                    ghostdu::ops::CleanableItem {
+                        category: ghostdu::ops::PlanCategory::PackageAndBuildCache,
+                        display: "/r/.cache/uv".to_string(),
+                        targets: vec![PathBuf::from("/r/.cache/uv")],
+                        size: 512,
+                        trash_only_delete: false,
+                        is_complete: true,
+                        unattended_skip_reason: None,
+                    },
+                ],
             },
             ghostdu::ops::CleanableGroup {
                 category: ghostdu::ops::PlanCategory::Trash,
@@ -2344,8 +2397,11 @@ mod cli_tests {
         assert!(plan_text.contains("[permanent delete only]"));
         assert!(plan_text.contains("[partial scan]"));
         assert!(plan_text.contains("[manual selection only]"));
-        assert!(plan_text.contains("(2 items, 3 targets)"));
-        assert!(plan_text.contains("No changes made (dry run)."));
+        assert!(plan_text.contains("(4 items, 5 targets)"));
+        assert!(plan_text.contains(
+            "Auto-trashable: 512 B | Manual-only: 2.0 KiB | Partial: 4.0 KiB | Trash-only: 1.0 KiB"
+        ));
+        assert!(plan_text.contains("move auto-trashable items to FreeDesktop Trash."));
         let single_text = format_plan_text(
             std::path::Path::new("/r"),
             true,
@@ -2355,16 +2411,20 @@ mod cli_tests {
             }],
         );
         assert!(single_text.contains("(1 item, 1 target)"));
+        assert!(!single_text.contains("Partial:"));
 
         let plan_json = build_plan_json(std::path::Path::new("/r"), true, &groups);
         let plan_val: serde_json::Value = serde_json::from_str(&plan_json).unwrap();
         assert_eq!(plan_val["schema_version"], 1);
         assert_eq!(plan_val["mode"], "plan");
         assert_eq!(plan_val["dry_run"], true);
-        assert_eq!(plan_val["total_items"], 2);
-        assert_eq!(plan_val["total_targets"], 3);
-        assert_eq!(plan_val["total_bytes"], 5120);
-        assert_eq!(plan_val["trashable_bytes"], 4096);
+        assert_eq!(plan_val["total_items"], 4);
+        assert_eq!(plan_val["total_targets"], 5);
+        assert_eq!(plan_val["total_bytes"], 7680);
+        assert_eq!(plan_val["trashable_bytes"], 6656);
+        assert_eq!(plan_val["auto_trashable_bytes"], 512);
+        assert_eq!(plan_val["manual_only_bytes"], 2048);
+        assert_eq!(plan_val["partial_bytes"], 4096);
         assert_eq!(plan_val["trash_only_bytes"], 1024);
         assert_eq!(plan_val["categories"][0]["id"], "package_and_build_cache");
         assert_eq!(plan_val["categories"][0]["items"][0]["is_complete"], false);
