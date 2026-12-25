@@ -1,4 +1,5 @@
 use crate::fs::entry::{DeleteSafety, FileEntry, GhostKind, PathCursor};
+use crate::ghost::{has_target_build_marker, is_known_log_path};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -69,40 +70,15 @@ pub const SKIP_UNVERIFIED_TARGET_REASON: &str =
 pub const SKIP_UNVERIFIED_LOG_REASON: &str =
     "log file is outside known log directories (/var/log, .local/state/log(s), .npm/_logs)";
 
-fn is_known_log_path(path: &Path) -> bool {
-    use std::path::Component;
-    if path.starts_with("/var/log") {
-        return true;
-    }
-    let normals: Vec<&std::ffi::OsStr> = path
-        .components()
-        .filter_map(|comp| match comp {
-            Component::Normal(seg) => Some(seg),
-            _ => None,
-        })
-        .collect();
-    normals
-        .windows(3)
-        .any(|w| w[0] == ".local" && w[1] == "state" && (w[2] == "log" || w[2] == "logs"))
-        || normals
-            .windows(2)
-            .any(|w| w[0] == ".npm" && w[1] == "_logs")
-}
-
 /// Explain why a `DeleteSafety::Safe` item requires explicit human selection
 /// in the TUI instead of unattended `--trash --yes`, or `None` when structural
-/// evidence backs the classification.
+/// evidence backs the classification. Kept as defense in depth for imported or
+/// synthetic `Safe` entries alongside `detector::classify_safety`.
 pub fn unattended_skip_reason(path: &Path, kind: GhostKind) -> Option<&'static str> {
     match kind {
         GhostKind::Trash => Some(SKIP_TRASH_ONLY_REASON),
         GhostKind::BuildCache if path.file_name() == Some(std::ffi::OsStr::new("target")) => {
-            let has_tag_inside = path.join("CACHEDIR.TAG").is_file();
-            let has_sibling_marker = path.parent().is_some_and(|parent| {
-                ["Cargo.toml", "pom.xml", "build.sbt", "CACHEDIR.TAG"]
-                    .iter()
-                    .any(|marker| parent.join(marker).is_file())
-            });
-            if has_tag_inside || has_sibling_marker {
+            if has_target_build_marker(path) {
                 None
             } else {
                 Some(SKIP_UNVERIFIED_TARGET_REASON)
@@ -652,10 +628,15 @@ mod tests {
 
         // Real scan propagates --exclude upward so planned targets skip excluded parents.
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\n",
+        )
+        .unwrap();
         let cache = dir.path().join("target");
         std::fs::create_dir(&cache).unwrap();
         std::fs::write(cache.join("keep-me"), "personal").unwrap();
-        std::fs::write(cache.join("build.log"), "log").unwrap();
+        std::fs::write(cache.join("app.coredump"), "dump").unwrap();
         let scanned = crate::fs::scanner::scan_directory_with_options(
             dir.path(),
             None,

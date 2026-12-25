@@ -318,7 +318,9 @@ mod janitor_edge_tests {
         let trash_files = dir.path().join(".local/share/Trash/files");
         std::fs::create_dir_all(&trash_files).unwrap();
         std::fs::write(trash_files.join("old.txt"), vec![0u8; 1000]).unwrap();
-        std::fs::write(dir.path().join("app.log"), vec![0u8; 1000]).unwrap();
+        let log_dir = dir.path().join(".local/state/logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::write(log_dir.join("app.log"), vec![0u8; 1000]).unwrap();
         let tree = scan(dir.path());
         let mut app = App::new(tree.root_path, tree.root);
         app.open_janitor();
@@ -368,12 +370,14 @@ mod janitor_edge_tests {
 
     #[test]
     fn oversized_batches_abort_before_capturing() {
-        // 300 loose logs in one directory exceed the 256-identity cap.
+        // 300 loose logs inside a known log directory exceed the 256-identity cap.
         let dir = tempfile::tempdir().unwrap();
+        let log_dir = dir.path().join(".local/state/logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
         for i in 0..300 {
-            std::fs::write(dir.path().join(format!("rotated-{i}.log")), "x").unwrap();
+            std::fs::write(log_dir.join(format!("rotated-{i}.log")), "x").unwrap();
         }
-        let tree = scan(dir.path());
+        let tree = scan(&log_dir);
         let mut app = App::new(tree.root_path, tree.root);
         app.open_janitor();
         app.toggle_janitor_all();
@@ -385,14 +389,16 @@ mod janitor_edge_tests {
     #[test]
     fn changed_targets_abort_batch_confirmation() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.log"), "x").unwrap();
-        std::fs::write(dir.path().join("b.log"), "x").unwrap();
-        let tree = scan(dir.path());
+        let log_dir = dir.path().join(".local/state/logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::write(log_dir.join("a.log"), "x").unwrap();
+        std::fs::write(log_dir.join("b.log"), "x").unwrap();
+        let tree = scan(&log_dir);
         let mut app = App::new(tree.root_path, tree.root);
         app.open_janitor();
         app.toggle_janitor_all();
         // Remove a target out from under the snapshot: fail closed.
-        std::fs::remove_file(dir.path().join("a.log")).unwrap();
+        std::fs::remove_file(log_dir.join("a.log")).unwrap();
         app.janitor_action(true);
         assert_ne!(app.active_view, ActiveView::ConfirmModal);
         assert!(app

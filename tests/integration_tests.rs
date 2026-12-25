@@ -456,11 +456,11 @@ fn test_category_taxonomy_scanning() {
     );
     assert_eq!(
         find_child("target").delete_safety,
-        ghostdu_scanner::DeleteSafety::Safe
+        ghostdu_scanner::DeleteSafety::Recheck
     );
     assert_eq!(
         find_child("system.log").delete_safety,
-        ghostdu_scanner::DeleteSafety::Safe
+        ghostdu_scanner::DeleteSafety::Recheck
     );
     assert_eq!(
         find_child("node_modules").delete_safety,
@@ -479,9 +479,9 @@ fn test_category_taxonomy_scanning() {
         ghostdu_scanner::DeleteSafety::UserData
     );
 
-    // Verify safe reclaimable calculation
+    // Verify safe reclaimable calculation (bare target and system.log require Recheck)
     assert!(root.safe_reclaimable_bytes() > 0);
-    assert_eq!(root.safe_items_count(), 3); // .Trash-1000, target, system.log
+    assert_eq!(root.safe_items_count(), 1); // .Trash-1000 only
 
     // Verify Safe-Only filter in App
     let mut app = ghostdu::ui::App::new(scanned.root_path, scanned.root);
@@ -490,7 +490,7 @@ fn test_category_taxonomy_scanning() {
     app.toggle_safe_filter();
     assert!(app.safe_only_filter);
     let safe_children = app.visible_children();
-    assert_eq!(safe_children.len(), 3);
+    assert_eq!(safe_children.len(), 1);
     for child in safe_children {
         assert_eq!(child.delete_safety, ghostdu_scanner::DeleteSafety::Safe);
     }
@@ -1094,10 +1094,12 @@ fn test_truncation_preserves_grapheme_boundaries() {
 #[test]
 fn test_duplicate_safe_hardlink_stored_totals() {
     let dir = tempfile::tempdir().unwrap();
-    let original = dir.path().join("original.log");
+    let log_dir = dir.path().join(".local/state/logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    let original = log_dir.join("original.log");
     fs::write(&original, vec![b'x'; 4096]).unwrap();
-    fs::hard_link(&original, dir.path().join("alias.log")).unwrap();
-    let root = ghostdu_scanner::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)))
+    fs::hard_link(&original, log_dir.join("alias.log")).unwrap();
+    let root = ghostdu_scanner::scan_directory(&log_dir, None, Arc::new(AtomicBool::new(false)))
         .unwrap()
         .root;
     let duplicate = root
@@ -1134,6 +1136,7 @@ fn test_snap_archives_are_not_virtual_filesystems() {
 #[test]
 fn test_external_hardlinks_do_not_inflate_safe_directory_savings() {
     let fixture = tempfile::tempdir().unwrap();
+    fs::write(fixture.path().join("Cargo.toml"), "[package]\n").unwrap();
     let safe = fixture.path().join("target");
     fs::create_dir(&safe).unwrap();
     fs::write(safe.join("linked"), vec![b'x'; 8192]).unwrap();
@@ -1671,7 +1674,8 @@ fn test_temp_and_backup_files_require_recheck_and_hide_under_safe_filter() {
     let temp_dir = tempfile::tempdir().expect("create temp dir");
     fs::write(temp_dir.path().join("draft.bak"), "backup").unwrap();
     fs::write(temp_dir.path().join("scratch.tmp"), "temp").unwrap();
-    fs::write(temp_dir.path().join("daemon.log"), "rotated").unwrap();
+    fs::write(temp_dir.path().join("notes.log"), "user-log").unwrap();
+    fs::write(temp_dir.path().join("daemon.coredump"), "crash").unwrap();
 
     let stop_signal = Arc::new(AtomicBool::new(false));
     let scanned = ghostdu_scanner::scan_directory(temp_dir.path(), None, stop_signal).unwrap();
@@ -1690,6 +1694,10 @@ fn test_temp_and_backup_files_require_recheck_and_hide_under_safe_filter() {
         "scratch.tmp".to_string(),
         ghostdu_scanner::DeleteSafety::Recheck
     )));
+    assert!(names_before.contains(&(
+        "notes.log".to_string(),
+        ghostdu_scanner::DeleteSafety::Recheck
+    )));
 
     app.toggle_safe_filter();
     let safe_names: Vec<_> = app
@@ -1697,7 +1705,7 @@ fn test_temp_and_backup_files_require_recheck_and_hide_under_safe_filter() {
         .iter()
         .map(|e| e.name.as_str())
         .collect();
-    assert_eq!(safe_names, vec!["daemon.log"]);
+    assert_eq!(safe_names, vec!["daemon.coredump"]);
 }
 
 #[test]
@@ -1807,6 +1815,19 @@ fn cli_trash_enforces_yes_and_moves_safe_targets_to_isolated_xdg_trash() {
     assert_eq!(partial_report["skipped"].as_array().unwrap().len(), 1);
     assert!(partial_target.exists(), "partial target must stay on disk");
 
+    // Bare name-only matches are classified Recheck during live scans, so they
+    // never enter the cleanup plan or unattended --trash --yes.
+    let plan_out = Command::new(bin)
+        .args(["--plan", "--json"])
+        .arg(root.path())
+        .env("XDG_DATA_HOME", xdg.path())
+        .output()
+        .unwrap();
+    assert_eq!(plan_out.status.code(), Some(0));
+    let plan_json: serde_json::Value = serde_json::from_slice(&plan_out.stdout).unwrap();
+    assert_eq!(plan_json["total_items"], 2);
+    assert_eq!(plan_json["manual_only_bytes"], 0);
+
     let executed = Command::new(bin)
         .args(["--trash", "--yes", "--json"])
         .arg(root.path())
@@ -1834,7 +1855,7 @@ fn cli_trash_enforces_yes_and_moves_safe_targets_to_isolated_xdg_trash() {
     assert!(succeeded
         .iter()
         .any(|v| v.as_str().unwrap().ends_with("/.local/state/logs")));
-    assert_eq!(report["skipped"].as_array().unwrap().len(), 2);
+    assert_eq!(report["skipped"].as_array().unwrap().len(), 0);
     assert!(!safe_dir.exists(), "verified cargo target should move");
     assert!(!known_log.exists(), "known log file should move");
     assert!(

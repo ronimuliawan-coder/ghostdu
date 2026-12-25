@@ -364,9 +364,54 @@ fn is_critical_system_bytes(p: &[u8]) -> bool {
     }
 }
 
+/// True when `path` lies inside a recognized system or application log location
+/// (`/var/log`, `.local/state/.../log(s)`, `.npm/_logs`, or `.../log/journal`).
+/// Name-only `*.log` files elsewhere remain visible as `LogFiles` but require
+/// manual `Recheck` rather than `Safe` classification.
+pub fn is_known_log_path(path: &Path) -> bool {
+    if path.starts_with("/var/log") {
+        return true;
+    }
+    let mut saw_local_state = false;
+    let mut prev: Option<&std::ffi::OsStr> = None;
+    for comp in path.components() {
+        let Component::Normal(seg) = comp else {
+            continue;
+        };
+        if prev == Some(std::ffi::OsStr::new(".local")) && seg == "state" {
+            saw_local_state = true;
+        }
+        if (prev == Some(std::ffi::OsStr::new(".npm")) && seg == "_logs")
+            || (prev == Some(std::ffi::OsStr::new("log")) && seg == "journal")
+            || (saw_local_state && (seg == "log" || seg == "logs"))
+        {
+            return true;
+        }
+        prev = Some(seg);
+    }
+    false
+}
+
+/// True when `path` is a real directory (not a symlink or regular file) named
+/// `target` backed by a build-tool or cache marker (`CACHEDIR.TAG` inside, or
+/// sibling `Cargo.toml`, `pom.xml`, `build.sbt`, or `CACHEDIR.TAG`).
+pub fn has_target_build_marker(path: &Path) -> bool {
+    if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
+        return false;
+    }
+    if path.join("CACHEDIR.TAG").is_file() {
+        return true;
+    }
+    path.parent().is_some_and(|parent| {
+        ["Cargo.toml", "pom.xml", "build.sbt", "CACHEDIR.TAG"]
+            .iter()
+            .any(|marker| parent.join(marker).is_file())
+    })
+}
+
 /// Classifies a path and its ghost kind into a Deletion Safety Tier:
-/// - Safe: Caches, trash, crash dumps, rotated logs, build artifacts (can be recreated safely)
-/// - Recheck: Dependencies, models, ISOs, VM disks, snapshots, backups/temp files (reproducible with cost/bandwidth)
+/// - Safe: Caches, trash, crash dumps, verified log locations, marker-backed build caches
+/// - Recheck: Dependencies, models, ISOs, VM disks, snapshots, unverified `target/` or `*.log`, backups/temp files
 /// - UserData: Documents, source code, personal files, configuration (permanent loss)
 /// - System: Critical OS roots and directories (/usr, /etc, /boot, /bin, etc. — deletion blocked)
 pub fn classify_safety(path: &Path, ghost: GhostKind) -> DeleteSafety {
@@ -387,7 +432,17 @@ pub fn classify_safety(path: &Path, ghost: GhostKind) -> DeleteSafety {
         return DeleteSafety::Recheck;
     }
 
-    // 2. Safe to remove (Caches, Trashes, Crash Dumps, Rotated Logs, Ephemeral Caches)
+    // Bare `target/` directories lacking a build-tool or cache marker stay
+    // visible as BuildCache but require Recheck so user folders named `target`
+    // never enter Safe filters, Janitor, or unattended cleanup plans.
+    if ghost == GhostKind::BuildCache
+        && path.file_name() == Some(std::ffi::OsStr::new("target"))
+        && !has_target_build_marker(path)
+    {
+        return DeleteSafety::Recheck;
+    }
+
+    // 2. Safe to remove (Caches, Trashes, Crash Dumps, verified Logs, Ephemeral Caches)
     match ghost {
         GhostKind::Trash
         | GhostKind::BuildCache
@@ -403,9 +458,10 @@ pub fn classify_safety(path: &Path, ghost: GhostKind) -> DeleteSafety {
                 DeleteSafety::Recheck
             };
         }
-        // Rotated or old logs or journal logs are safe to clean, but /var/log container itself is Recheck!
+        // Only logs inside recognized log locations are Safe; `/var/log` itself
+        // and name-only `*.log` files elsewhere require Recheck.
         GhostKind::LogFiles => {
-            return if p == b"/var/log" || p == b"/var/log/" {
+            return if p == b"/var/log" || p == b"/var/log/" || !is_known_log_path(path) {
                 DeleteSafety::Recheck
             } else {
                 DeleteSafety::Safe
@@ -777,12 +833,94 @@ mod tests {
             ),
             DeleteSafety::Safe
         );
+        // Synthetic nonexistent `target/` lacks a build marker, so it requires Recheck.
         assert_eq!(
             classify_safety(
                 &PathBuf::from("/home/ron/project/target"),
                 GhostKind::BuildCache
             ),
+            DeleteSafety::Recheck
+        );
+        // Real filesystem checks for `target/` markers (dir, file, symlink, bare) and log dirs.
+        let dir = tempfile::tempdir().unwrap();
+        let cargo_target = dir.path().join("rust-proj").join("target");
+        std::fs::create_dir_all(&cargo_target).unwrap();
+        std::fs::write(dir.path().join("rust-proj").join("Cargo.toml"), "[package]").unwrap();
+        assert_eq!(
+            classify_safety(&cargo_target, GhostKind::BuildCache),
             DeleteSafety::Safe
+        );
+        let tagged_target = dir.path().join("tagged").join("target");
+        std::fs::create_dir_all(&tagged_target).unwrap();
+        std::fs::write(tagged_target.join("CACHEDIR.TAG"), "Signature").unwrap();
+        assert_eq!(
+            classify_safety(&tagged_target, GhostKind::BuildCache),
+            DeleteSafety::Safe
+        );
+        let bare_target = dir.path().join("docs").join("target");
+        std::fs::create_dir_all(&bare_target).unwrap();
+        assert_eq!(
+            classify_safety(&bare_target, GhostKind::BuildCache),
+            DeleteSafety::Recheck
+        );
+        let file_target = dir.path().join("file-proj").join("target");
+        std::fs::create_dir_all(file_target.parent().unwrap()).unwrap();
+        std::fs::write(
+            file_target.parent().unwrap().join("Cargo.toml"),
+            "[package]",
+        )
+        .unwrap();
+        std::fs::write(&file_target, "not a dir").unwrap();
+        assert_eq!(
+            classify_safety(&file_target, GhostKind::BuildCache),
+            DeleteSafety::Recheck
+        );
+        let link_target = dir.path().join("link-proj").join("target");
+        std::fs::create_dir_all(link_target.parent().unwrap()).unwrap();
+        std::fs::write(
+            link_target.parent().unwrap().join("Cargo.toml"),
+            "[package]",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&cargo_target, &link_target).unwrap();
+        assert_eq!(
+            classify_safety(&link_target, GhostKind::BuildCache),
+            DeleteSafety::Recheck
+        );
+        assert_eq!(
+            classify_safety(
+                &PathBuf::from("/home/ron/.local/state/logs/app.log"),
+                GhostKind::LogFiles
+            ),
+            DeleteSafety::Safe
+        );
+        assert_eq!(
+            classify_safety(
+                &PathBuf::from("/home/ron/.local/state/app/log"),
+                GhostKind::LogFiles
+            ),
+            DeleteSafety::Safe
+        );
+        assert_eq!(
+            classify_safety(
+                &PathBuf::from("/home/ron/.npm/_logs/debug.log"),
+                GhostKind::LogFiles
+            ),
+            DeleteSafety::Safe
+        );
+        assert_eq!(
+            classify_safety(
+                &PathBuf::from("/mnt/log/journal/sys.journal"),
+                GhostKind::LogFiles
+            ),
+            DeleteSafety::Safe
+        );
+        assert_eq!(
+            classify_safety(
+                &PathBuf::from("/home/ron/docs/notes.log"),
+                GhostKind::LogFiles
+            ),
+            DeleteSafety::Recheck
         );
         assert_eq!(
             classify_safety(

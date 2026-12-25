@@ -679,6 +679,7 @@ fn item_info_tiers() {
     std::fs::write(dir.path().join("node_modules/pkg/index.js"), "x").unwrap();
     std::fs::create_dir_all(dir.path().join(".cache")).unwrap();
     std::fs::write(dir.path().join(".cache/thumb"), vec![0u8; 100]).unwrap();
+    std::fs::write(dir.path().join("Cargo.toml"), "[package]\n").unwrap();
     std::fs::create_dir_all(dir.path().join("target/debug")).unwrap();
     std::fs::write(dir.path().join("target/debug/app"), "x").unwrap();
     std::fs::write(dir.path().join("plain.txt"), "x").unwrap();
