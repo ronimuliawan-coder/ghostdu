@@ -234,8 +234,7 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
     }
 
     if let Some(ref import_file) = cli.import {
-        run_imported(import_file, &cli, &scan_options)?;
-        return Ok(0);
+        return run_imported(import_file, &cli, &scan_options);
     }
 
     if let Some(ref export_file) = cli.export {
@@ -854,18 +853,21 @@ fn run_imported(
     import_file: &std::path::Path,
     cli: &Cli,
     scan_options: &ScannerOptions,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let tree = load_snapshot(import_file)?;
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let tree = match load_snapshot(import_file) {
+        Ok(tree) => tree,
+        Err(err) => return report_or_err(cli.json, "summary", 1, err.to_string()),
+    };
     if cli.json {
         println!(
             "{}",
             build_summary_json(&tree.root, &tree.root_path, false, None, None, None)
         );
-        return Ok(());
+        return Ok(0);
     }
     if !(io::stdout().is_terminal() && io::stdin().is_terminal() && !cli.summary) {
         print_headless_report(&tree.root, &tree.root_path, false);
-        return Ok(());
+        return Ok(0);
     }
 
     // Interactive sessions need a real terminal, which ptrace-based coverage
@@ -874,7 +876,7 @@ fn run_imported(
     {
         install_panic_hook();
         let target = tree.root_path.clone();
-        run_interactive(target, cli, scan_options, Some(tree))
+        run_interactive(target, cli, scan_options, Some(tree)).map(|()| 0)
     }
     #[cfg(tarpaulin_include)]
     {
@@ -1360,6 +1362,8 @@ const CLI_JSON_SCHEMA_VERSION: u32 = 1;
 struct FsInfoJson {
     device: String,
     mount_point: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mount_point_bytes: Option<Vec<u8>>,
     fs_type: String,
     total_bytes: u64,
     used_bytes: u64,
@@ -1637,15 +1641,19 @@ fn build_summary_json(
     docker_info: Option<&ghostdu::ghost::DockerDiskInfo>,
     deleted_open: Option<&[ghostdu::ghost::DeletedOpenFile]>,
 ) -> String {
-    let filesystem = fs_info.map(|info| FsInfoJson {
-        device: info.device.clone(),
-        mount_point: info.mount_point.to_string_lossy().into_owned(),
-        fs_type: info.fs_type.clone(),
-        total_bytes: info.total_bytes,
-        used_bytes: info.used_bytes,
-        free_bytes: info.free_bytes,
-        avail_bytes: info.avail_bytes,
-        use_percent: info.use_percent,
+    let filesystem = fs_info.map(|info| {
+        use std::os::unix::ffi::OsStrExt;
+        FsInfoJson {
+            device: info.device.clone(),
+            mount_point: info.mount_point.to_string_lossy().into_owned(),
+            mount_point_bytes: non_utf8_bytes(info.mount_point.as_os_str().as_bytes()),
+            fs_type: info.fs_type.clone(),
+            total_bytes: info.total_bytes,
+            used_bytes: info.used_bytes,
+            free_bytes: info.free_bytes,
+            avail_bytes: info.avail_bytes,
+            use_percent: info.use_percent,
+        }
     });
     let children = root_entry
         .children
@@ -3108,6 +3116,392 @@ mod cli_tests {
                 "expected conflict for {conflict:?}"
             );
         }
+    }
+
+    #[test]
+    fn json_schema_v1_keys_are_frozen() {
+        use ghostdu::fs::btrfs::{
+            ExtentReport, QgroupEntry, QgroupReport, QgroupStatus, SubvolInfo,
+        };
+        use ghostdu::fs::{DeleteSafety, FileEntry, FsMountInfo, GhostKind};
+        use ghostdu::ghost::{DeletedOpenFile, DockerDiskInfo};
+
+        fn obj_keys(value: &serde_json::Value) -> Vec<String> {
+            let mut out: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+            out.sort();
+            out
+        }
+
+        fn parse_v1(json: &str) -> serde_json::Value {
+            let value: serde_json::Value = serde_json::from_str(json).unwrap();
+            assert_eq!(value["schema_version"], 1);
+            value
+        }
+
+        let mut root = FileEntry::new_dir("r", 1, 1, GhostKind::None, DeleteSafety::UserData);
+        root.children.push(FileEntry::new_file(
+            "a.txt",
+            1,
+            1,
+            false,
+            1,
+            2,
+            GhostKind::None,
+            DeleteSafety::UserData,
+        ));
+        let fs_info = FsMountInfo {
+            device: "/dev/sda1".to_string(),
+            mount_point: PathBuf::from("/"),
+            fs_type: "btrfs".to_string(),
+            total_bytes: 1,
+            used_bytes: 0,
+            free_bytes: 1,
+            avail_bytes: 1,
+            use_percent: 0.0,
+        };
+        let docker = DockerDiskInfo::default();
+        let deleted = vec![DeletedOpenFile {
+            pid: 1,
+            process_name: "app".to_string(),
+            original_path: "/gone".to_string(),
+            size: 1,
+            fd: "3".to_string(),
+            start_time: Some(1),
+        }];
+        let summary_live = parse_v1(&build_summary_json(
+            &root,
+            std::path::Path::new("/r"),
+            true,
+            Some(&fs_info),
+            Some(&docker),
+            Some(&deleted),
+        ));
+        assert_eq!(
+            obj_keys(&summary_live),
+            vec![
+                "apparent_size",
+                "children",
+                "deleted_open",
+                "disk_usage",
+                "docker",
+                "filesystem",
+                "is_complete",
+                "items_count",
+                "live",
+                "mode",
+                "reclaimable",
+                "root_path",
+                "safe_items",
+                "safe_reclaimable",
+                "schema_version",
+                "tool_version",
+            ]
+        );
+        assert_eq!(
+            obj_keys(&summary_live["filesystem"]),
+            vec![
+                "avail_bytes",
+                "device",
+                "free_bytes",
+                "fs_type",
+                "mount_point",
+                "total_bytes",
+                "use_percent",
+                "used_bytes",
+            ]
+        );
+        assert_eq!(
+            obj_keys(&summary_live["children"][0]),
+            vec![
+                "apparent_size",
+                "delete_safety",
+                "disk_usage",
+                "ghost_kind",
+                "is_complete",
+                "is_dir",
+                "is_symlink",
+                "items_count",
+                "mtime_secs",
+                "name",
+                "path",
+                "reclaimable",
+                "safe_items",
+                "safe_reclaimable",
+            ]
+        );
+        assert_eq!(
+            obj_keys(&summary_live["docker"]),
+            vec![
+                "build_cache_reclaimable_size",
+                "containers_count",
+                "containers_reclaimable_size",
+                "images_count",
+                "images_reclaimable_size",
+                "is_available",
+                "total_reclaimable_size",
+                "total_size",
+                "volumes_count",
+                "volumes_reclaimable_size",
+            ]
+        );
+        assert_eq!(
+            obj_keys(&summary_live["deleted_open"]),
+            vec!["count", "files", "total_held_bytes"]
+        );
+        assert_eq!(
+            obj_keys(&summary_live["deleted_open"]["files"][0]),
+            vec!["fd", "original_path", "pid", "process_name", "size"]
+        );
+        let summary_imported = parse_v1(&build_summary_json(
+            &root,
+            std::path::Path::new("/r"),
+            false,
+            None,
+            None,
+            None,
+        ));
+        assert_eq!(
+            obj_keys(&summary_imported),
+            vec![
+                "apparent_size",
+                "children",
+                "disk_usage",
+                "is_complete",
+                "items_count",
+                "live",
+                "mode",
+                "reclaimable",
+                "root_path",
+                "safe_items",
+                "safe_reclaimable",
+                "schema_version",
+                "tool_version",
+            ]
+        );
+        let plan_groups = vec![ghostdu::ops::CleanableGroup {
+            category: ghostdu::ops::PlanCategory::PackageAndBuildCache,
+            title: ghostdu::ops::PlanCategory::PackageAndBuildCache.title(),
+            total_size: 4096,
+            items: vec![ghostdu::ops::CleanableItem {
+                category: ghostdu::ops::PlanCategory::PackageAndBuildCache,
+                display: "/r/proj/target".to_string(),
+                targets: vec![PathBuf::from("/r/proj/target")],
+                size: 4096,
+                trash_only_delete: false,
+                is_complete: true,
+                unattended_skip_reason: None,
+            }],
+        }];
+        let plan = parse_v1(&build_plan_json(
+            std::path::Path::new("/r"),
+            true,
+            &plan_groups,
+        ));
+        assert_eq!(
+            obj_keys(&plan),
+            vec![
+                "auto_trashable_bytes",
+                "categories",
+                "dry_run",
+                "is_complete",
+                "manual_only_bytes",
+                "mode",
+                "partial_bytes",
+                "root_path",
+                "schema_version",
+                "tool_version",
+                "total_bytes",
+                "total_items",
+                "total_targets",
+                "trash_only_bytes",
+                "trashable_bytes",
+            ]
+        );
+        assert_eq!(
+            obj_keys(&plan["categories"][0]),
+            vec!["id", "items", "title", "total_size"]
+        );
+        assert_eq!(
+            obj_keys(&plan["categories"][0]["items"][0]),
+            vec![
+                "display",
+                "is_complete",
+                "size",
+                "targets",
+                "trash_only_delete"
+            ]
+        );
+        let sample_skipped = vec![ghostdu::ops::SkippedPlanItem {
+            item: plan_groups[0].items[0].clone(),
+            reason: ghostdu::ops::plan::SKIP_PARTIAL_SCAN_REASON,
+            is_partial: true,
+        }];
+        let trash = parse_v1(&build_trash_json(
+            std::path::Path::new("/r"),
+            false,
+            &ghostdu::ops::trash::TrashResult {
+                succeeded: vec![PathBuf::from("/r/ok")],
+                failed: vec![(PathBuf::from("/r/bad"), "denied".to_string())],
+                warnings: vec![(PathBuf::from("/r/ok"), "fallback".to_string())],
+            },
+            &sample_skipped,
+            3,
+        ));
+        assert_eq!(
+            obj_keys(&trash),
+            vec![
+                "dry_run",
+                "exit_code",
+                "failed",
+                "is_complete",
+                "mode",
+                "root_path",
+                "schema_version",
+                "skipped",
+                "succeeded",
+                "tool_version",
+                "warnings",
+            ]
+        );
+        assert_eq!(obj_keys(&trash["failed"][0]), vec!["path", "reason"]);
+        assert_eq!(obj_keys(&trash["warnings"][0]), vec!["path", "reason"]);
+        assert_eq!(
+            obj_keys(&trash["skipped"][0]),
+            vec!["display", "reason", "size", "targets"]
+        );
+        let delete = parse_v1(&build_delete_json(
+            std::path::Path::new("/r"),
+            false,
+            &ghostdu::ops::delete::DeleteResult {
+                succeeded: vec![PathBuf::from("/r/ok")],
+                failed: vec![(PathBuf::from("/r/bad"), "denied".to_string())],
+            },
+            &sample_skipped,
+            3,
+        ));
+        assert_eq!(
+            obj_keys(&delete),
+            vec![
+                "dry_run",
+                "exit_code",
+                "failed",
+                "is_complete",
+                "mode",
+                "root_path",
+                "schema_version",
+                "skipped",
+                "succeeded",
+                "tool_version",
+            ]
+        );
+        assert_eq!(obj_keys(&delete["failed"][0]), vec!["path", "reason"]);
+        assert_eq!(
+            obj_keys(&delete["skipped"][0]),
+            vec!["display", "reason", "size", "targets"]
+        );
+        let qreport = QgroupReport {
+            subvol: SubvolInfo {
+                treeid: 256,
+                name: "@home".to_string(),
+                parent_id: 5,
+                generation: 1,
+            },
+            status: QgroupStatus {
+                is_enabled: true,
+                is_inconsistent: false,
+                is_simple_mode: false,
+            },
+            entries: vec![QgroupEntry {
+                qgroupid: 256,
+                level: 0,
+                subvol_id: 256,
+                referenced_bytes: 0,
+                exclusive_bytes: 0,
+                shared_bytes: Some(0),
+            }],
+        };
+        let qgroups = parse_v1(&build_btrfs_qgroups_json(
+            std::path::Path::new("/home"),
+            &qreport,
+        ));
+        assert_eq!(
+            obj_keys(&qgroups),
+            vec![
+                "entries",
+                "mode",
+                "path",
+                "schema_version",
+                "status",
+                "subvolume",
+                "tool_version",
+            ]
+        );
+        assert_eq!(
+            obj_keys(&qgroups["subvolume"]),
+            vec!["generation", "name", "parent_id", "treeid"]
+        );
+        assert_eq!(
+            obj_keys(&qgroups["status"]),
+            vec!["is_enabled", "is_inconsistent", "is_simple_mode"]
+        );
+        assert_eq!(
+            obj_keys(&qgroups["entries"][0]),
+            vec![
+                "exclusive_bytes",
+                "id",
+                "level",
+                "qgroupid",
+                "referenced_bytes",
+                "shared_bytes",
+                "subvol_id",
+            ]
+        );
+        let extents = parse_v1(&build_btrfs_extents_json(
+            std::path::Path::new("/home"),
+            &ExtentReport::default(),
+        ));
+        assert_eq!(
+            obj_keys(&extents),
+            vec![
+                "data",
+                "fs_nodesize",
+                "max_refs",
+                "metadata",
+                "mode",
+                "path",
+                "schema_version",
+                "scope",
+                "tool_version",
+            ]
+        );
+        assert_eq!(
+            obj_keys(&extents["data"]),
+            vec!["exclusive_bytes", "extents", "shared_bytes", "total_bytes"]
+        );
+        assert_eq!(
+            obj_keys(&extents["metadata"]),
+            vec!["exclusive_bytes", "extents", "shared_bytes", "total_bytes"]
+        );
+        assert_eq!(
+            obj_keys(&parse_v1(&build_error_json("diff", 2, "bad"))),
+            vec![
+                "error",
+                "exit_code",
+                "mode",
+                "schema_version",
+                "tool_version",
+            ]
+        );
+        assert_eq!(
+            run(parse(&[
+                "ghostdu",
+                "--import",
+                "/nonexistent-ghostdu-snap.json",
+                "--json"
+            ]))
+            .unwrap(),
+            1
+        );
     }
 
     #[test]

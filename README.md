@@ -204,7 +204,20 @@ ghostdu diff /tmp/before.json /tmp/after.json
 # Query Btrfs subvolume and qgroup referenced/exclusive/shared bytes
 # (requires root / CAP_SYS_ADMIN and enabled Btrfs quotas)
 sudo ghostdu --btrfs-qgroups /home
+sudo ghostdu --btrfs-qgroups --json /home
+
+# Walk Btrfs extent tree for filesystem-wide CoW accounting without qgroups
+# (requires root / CAP_SYS_ADMIN)
+sudo ghostdu --btrfs-extents /home
+sudo ghostdu --btrfs-extents --json /home
+
+# Permanently delete planned safe-to-clean items (skips Trash contents & partial scans)
+ghostdu --delete --yes ~
+ghostdu --delete --yes --json ~
 ```
+
+See [JSON_SCHEMA.md](JSON_SCHEMA.md) for the frozen `schema_version: 1` CLI JSON contract and exit
+codes.
 
 ---
 
@@ -216,7 +229,7 @@ Run the comprehensive unit and integration test suite:
 cargo test
 ```
 
-All 345 unit and integration tests (plus 2 environment-gated ignored tests) verify:
+All 352 unit and integration tests (plus 2 environment-gated ignored tests) verify:
 - Automatic virtual filesystem exclusion (`/proc`, `/sys`, `/dev`, `/run`)
 - Inode deduplication on hard links
 - Safety tier classification and system deletion guardrails
