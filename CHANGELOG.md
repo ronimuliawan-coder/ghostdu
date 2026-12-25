@@ -17,6 +17,10 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ### Added
 
+- Interactive diff TUI (`--diff-tui <BEFORE> <AFTER>`) with `+`/`-` bars, filter/sort cycling, and
+  partial-snapshot warnings, plus saved growth snapshots (`--snapshot-save` under
+  `$XDG_STATE_HOME/ghostdu/snapshots/` with 10-snapshot retention and atomic staging) and
+  `--since <DURATION>` (`m`/`h`/`d`/`w`) comparison against the closest saved baseline.
 - Read-only Linux hidden-hogs tab (`3. System Hogs`) in Ghost & System Storage Inspector (`Tab`/`g`),
   lazily reporting Podman rootless socket/storage, Pacman/AUR (`yay`/`paru`) cache totals with
   keep-2-versions reclaimable estimate, bounded-timeout `journalctl --disk-usage`, and Flatpak

@@ -36,7 +36,7 @@ impl Delta {
         }
     }
 
-    fn change(&self) -> i128 {
+    pub fn change(&self) -> i128 {
         self.after_bytes as i128 - self.before_bytes as i128
     }
 }
