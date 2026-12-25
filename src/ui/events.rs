@@ -417,6 +417,7 @@ pub fn handle_key_event(app: &mut App, key: KeyEvent) -> EventResult {
         ActiveView::BtrfsModal => handle_btrfs_keys(app, key),
         ActiveView::TypesModal => handle_types_keys(app, key),
         ActiveView::TrashModal => handle_trash_keys(app, key),
+        ActiveView::DupesModal => handle_dupes_keys(app, key),
         ActiveView::GhostInspector => handle_ghost_keys(app, key),
         ActiveView::TopFiles => handle_top_files_keys(app, key),
         ActiveView::Janitor => handle_janitor_keys(app, key),
@@ -572,6 +573,42 @@ fn handle_types_keys(app: &mut App, key: KeyEvent) -> EventResult {
         | KeyCode::Char('q')
         | KeyCode::Esc
         | KeyCode::Enter => {
+            app.active_view = app.previous_view;
+        }
+        _ => {}
+    }
+    EventResult::Continue
+}
+
+fn handle_dupes_keys(app: &mut App, key: KeyEvent) -> EventResult {
+    if app.dupes_confirm_all {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => app.dupes_trash_selected(true),
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                app.dupes_confirm_all = false;
+            }
+            _ => {}
+        }
+        return EventResult::Continue;
+    }
+    match key.code {
+        KeyCode::Down | KeyCode::Char('j') => {
+            let len = app.dupes_flat_rows().len();
+            if app.dupes_cursor + 1 < len {
+                app.dupes_cursor += 1;
+            }
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.dupes_cursor = app.dupes_cursor.saturating_sub(1);
+        }
+        KeyCode::Char(' ') => app.dupes_toggle_current(),
+        KeyCode::Char('a') => app.dupes_select_extras(),
+        KeyCode::Char('t') | KeyCode::Char('w') | KeyCode::Enter => {
+            app.dupes_trash_selected(false);
+        }
+        KeyCode::Char('r') | KeyCode::Char('R') => app.start_dupes_scan(),
+        KeyCode::Char('f') | KeyCode::Char('q') | KeyCode::Esc => {
+            app.cancel_dupes_scan();
             app.active_view = app.previous_view;
         }
         _ => {}
@@ -916,6 +953,10 @@ fn handle_filesystem_keys(app: &mut App, key: KeyEvent) -> EventResult {
         }
         KeyCode::Char('U') => {
             app.open_trash_modal();
+            EventResult::Continue
+        }
+        KeyCode::Char('f') => {
+            app.open_dupes_modal();
             EventResult::Continue
         }
         KeyCode::Char('T') => {

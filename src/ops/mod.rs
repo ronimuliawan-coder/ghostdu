@@ -1,10 +1,16 @@
 pub mod delete;
+pub mod dupes;
 pub mod plan;
 pub mod stale;
 pub mod trash;
 pub mod trash_restore;
 
 pub use delete::{permanently_delete, permanently_delete_verified};
+pub use dupes::{
+    find_duplicates, format_duplicates_report, selected_groups_losing_all_copies,
+    trash_duplicate_files, DuplicateFile, DuplicateGroup, DuplicateProgress, DuplicateReport,
+    Sha256, DEFAULT_MIN_DUPE_BYTES,
+};
 pub use plan::{
     collect_cleanable_groups, collect_cleanable_groups_with_options, collect_delete_targets,
     collect_trash_targets, unattended_skip_reason, CleanableGroup, CleanableItem, PlanCategory,
