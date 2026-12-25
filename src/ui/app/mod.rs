@@ -377,6 +377,13 @@ pub struct App {
     pub trash_cursor: usize,
     pub trash_scroll: Cell<usize>,
     pub trash_confirm_delete: bool,
+    /// Opt-in mouse capture (`--mouse` or `config.toml` `mouse = true`). Default off
+    /// so terminal drag-to-select stays unmodified.
+    pub mouse_enabled: bool,
+    /// Tracked data-row region from the last filesystem render for accurate hit-testing.
+    pub last_table_rect: Cell<ratatui::layout::Rect>,
+    /// Tracks the previous left click `(row_idx, timestamp)` for double-click enter.
+    pub last_click: Option<(usize, std::time::Instant)>,
     /// Opt-in duplicate file finder (`f` key) state; never runs at startup.
     pub dupes_report: Option<crate::ops::DuplicateReport>,
     pub dupes_loading: bool,
@@ -574,6 +581,9 @@ impl App {
             trash_cursor: 0,
             trash_scroll: Cell::new(0),
             trash_confirm_delete: false,
+            mouse_enabled: false,
+            last_table_rect: Cell::new(ratatui::layout::Rect::default()),
+            last_click: None,
             dupes_report: None,
             dupes_loading: false,
             dupes_cursor: 0,

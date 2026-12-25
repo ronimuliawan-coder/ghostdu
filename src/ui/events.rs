@@ -404,6 +404,70 @@ pub enum EventResult {
     Subshell(PathBuf),
 }
 
+pub const DOUBLE_CLICK_WINDOW: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Maps terminal cell `(col, row)` inside `rect` (the rendered data-row area,
+/// excluding borders and header) to a visible row index, or `None` outside bounds.
+pub fn hit_test_table_row(
+    rect: ratatui::layout::Rect,
+    scroll_offset: usize,
+    total_items: usize,
+    col: u16,
+    row: u16,
+) -> Option<usize> {
+    if col < rect.x
+        || col >= rect.x.saturating_add(rect.width)
+        || row < rect.y
+        || row >= rect.y.saturating_add(rect.height)
+    {
+        return None;
+    }
+    let idx = scroll_offset.saturating_add((row - rect.y) as usize);
+    (idx < total_items).then_some(idx)
+}
+
+/// Safe opt-in mouse handler: wheel scrolls cursor, single left-click selects a
+/// row, and double left-click on a directory enters it. Destructive actions are
+/// never triggered by mouse clicks. Returns `true` when state changed.
+pub fn handle_mouse_event(app: &mut App, mouse: crossterm::event::MouseEvent) -> bool {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    match mouse.kind {
+        MouseEventKind::ScrollDown => {
+            app.cursor_down();
+            true
+        }
+        MouseEventKind::ScrollUp => {
+            app.cursor_up();
+            true
+        }
+        MouseEventKind::Down(MouseButton::Left) if app.active_view == ActiveView::Filesystem => {
+            let total = app.visible_children().len();
+            let Some(idx) = hit_test_table_row(
+                app.last_table_rect.get(),
+                app.scroll_offset.get(),
+                total,
+                mouse.column,
+                mouse.row,
+            ) else {
+                return false;
+            };
+            let is_double = app
+                .last_click
+                .is_some_and(|(prev, at)| prev == idx && at.elapsed() <= DOUBLE_CLICK_WINDOW);
+            if is_double {
+                app.last_click = None;
+                app.cursor_index = idx;
+                app.enter_selected();
+            } else {
+                app.cursor_index = idx;
+                app.last_click = Some((idx, std::time::Instant::now()));
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 pub fn handle_key_event(app: &mut App, key: KeyEvent) -> EventResult {
     // Global interrupt: Ctrl+C always quits
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {

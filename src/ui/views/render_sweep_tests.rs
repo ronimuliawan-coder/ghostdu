@@ -1875,3 +1875,77 @@ fn ghost_inspector_hogs_tab_renders_empty_populated_and_navigation() {
     assert_eq!(app.ghost_cursor_index, 1);
     let _ = render(app, 80, 24);
 }
+
+#[test]
+fn mouse_hit_testing_scroll_single_and_double_click() {
+    use crate::ui::events::{handle_mouse_event, hit_test_table_row};
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("folder");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("inside.txt"), vec![1u8; 16384]).unwrap();
+    std::fs::write(dir.path().join("file.txt"), vec![2u8; 1024]).unwrap();
+    let scanned = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+    let mut app = App::new(scanned.root_path, scanned.root);
+
+    // Render populates tracked data-row Rect.
+    let _ = render(&app, 80, 24);
+    let rect = app.last_table_rect.get();
+    assert!(rect.height > 0);
+    assert_eq!(hit_test_table_row(rect, 0, 2, rect.x, rect.y), Some(0));
+    assert_eq!(hit_test_table_row(rect, 0, 2, rect.x, rect.y + 1), Some(1));
+    assert_eq!(hit_test_table_row(rect, 0, 2, rect.x, rect.y + 5), None);
+    assert_eq!(
+        hit_test_table_row(rect, 0, 2, rect.x + rect.width, rect.y),
+        None
+    );
+    assert_eq!(hit_test_table_row(rect, 0, 2, rect.x, rect.y - 1), None);
+
+    let ev = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    // Wheel scrolls cursor down/up safely.
+    assert!(handle_mouse_event(
+        &mut app,
+        ev(MouseEventKind::ScrollDown, rect.x, rect.y)
+    ));
+    assert_eq!(app.cursor_index, 1);
+    assert!(handle_mouse_event(
+        &mut app,
+        ev(MouseEventKind::ScrollUp, rect.x, rect.y)
+    ));
+    assert_eq!(app.cursor_index, 0);
+
+    // Outside click and right-click are ignored (never destructive).
+    assert!(!handle_mouse_event(
+        &mut app,
+        ev(MouseEventKind::Down(MouseButton::Left), rect.x, rect.y + 9)
+    ));
+    assert!(!handle_mouse_event(
+        &mut app,
+        ev(MouseEventKind::Down(MouseButton::Right), rect.x, rect.y)
+    ));
+
+    // Single-click selects row 1 (never deletes), then double-click enters row 0 ("folder").
+    assert!(handle_mouse_event(
+        &mut app,
+        ev(MouseEventKind::Down(MouseButton::Left), rect.x, rect.y + 1)
+    ));
+    assert_eq!(app.cursor_index, 1);
+    assert!(dir.path().join("file.txt").exists());
+    assert!(handle_mouse_event(
+        &mut app,
+        ev(MouseEventKind::Down(MouseButton::Left), rect.x, rect.y)
+    ));
+    assert_eq!(app.cursor_index, 0);
+    assert!(handle_mouse_event(
+        &mut app,
+        ev(MouseEventKind::Down(MouseButton::Left), rect.x, rect.y)
+    ));
+    assert_eq!(app.path_stack.len(), 1);
+}

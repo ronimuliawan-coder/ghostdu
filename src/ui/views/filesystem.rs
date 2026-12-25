@@ -67,6 +67,16 @@ pub(super) fn render_filesystem_view(f: &mut Frame, app: &App, area: Rect) {
         total_items,
     );
     app.scroll_offset.set(scroll_offset);
+    let top_skip = if has_border { 2 } else { 1 };
+    let data_rect = Rect {
+        x: table_area.x,
+        y: table_area.y.saturating_add(top_skip),
+        width: table_area.width,
+        height: table_area
+            .height
+            .saturating_sub(top_skip + u16::from(has_border)),
+    };
+    app.last_table_rect.set(data_rect);
 
     // Dynamic column layout based on available width
     let col_mode = if table_area.width >= 100 {

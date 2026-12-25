@@ -17,6 +17,10 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ### Added
 
+- Opt-in mouse support (`--mouse` or `mouse = true` in `config.toml`; default off so terminal drag
+  selection stays unmodified). Scroll wheel moves the cursor, single left-click selects a row inside
+  the tracked table `Rect`, and double left-click enters directories; mouse capture is guarded by
+  `TerminalSetupGuard` and panic hook teardown, and single clicks never trigger destructive actions.
 - Low-space watch / alert mode (`--check-usage <PCT> [PATH]` with optional `--notify` via
   bounded-timeout `notify-send`). Short-circuits with exit `0` and no scan below threshold, prints
   top 3 safe cleanup candidates (`ops::plan`) and exits `1` at/above threshold (strictly
