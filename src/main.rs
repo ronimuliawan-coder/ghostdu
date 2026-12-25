@@ -51,7 +51,7 @@ struct Cli {
     #[arg(long, visible_alias = "cm")]
     cross_mounts: bool,
 
-    /// Skip any path containing this substring (repeatable)
+    /// Skip paths matching PATTERN (substring, glob `*`/`?`/`**`/`[...]`, or `!` negation; repeatable, last match wins)
     #[arg(long, value_name = "PATTERN")]
     exclude: Vec<String>,
 
@@ -190,6 +190,10 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
         let man = clap_mangen::Man::new(command);
         man.render(&mut io::stdout())?;
         return Ok(0);
+    }
+
+    if let Err(err) = fs::validate_exclude_patterns(&cli.exclude) {
+        return Ok(emit_cli_error(cli.json, cli_mode(&cli), 2, &err));
     }
 
     let target_path = cli.path.clone();
@@ -2460,6 +2464,10 @@ mod cli_tests {
         ]);
         assert_eq!(cli.exclude, vec!["a".to_string(), "b".to_string()]);
         assert_eq!(cli.depth, Some(3));
+        assert_eq!(
+            run(parse(&["ghostdu", "--exclude", "[bad", "--json"])).unwrap(),
+            2
+        );
 
         let cli = parse(&[
             "ghostdu",

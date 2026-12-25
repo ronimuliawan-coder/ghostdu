@@ -15,6 +15,12 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ## [Unreleased]
 
+### Added
+
+- Glob (`*`, `?`, `**`, `[...]`, `\x`) and ordered negation (`!PATTERN`, last match wins) support
+  for `--exclude`, preserving substring matching for plain patterns without glob metacharacters and
+  failing with exit code `2` on malformed globs.
+
 ---
 
 ## [0.3.0] — 2026-12-25
