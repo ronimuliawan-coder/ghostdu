@@ -71,6 +71,8 @@ pub struct CleanableItem {
     pub size: u64,
     /// Trash contents cannot be moved into Trash again; permanent delete only.
     pub trash_only_delete: bool,
+    /// False when the item or any constituent file was only partially scanned.
+    pub is_complete: bool,
 }
 
 /// All cleanable units in one category, sorted largest-first.
@@ -83,30 +85,53 @@ pub struct CleanableGroup {
 }
 
 /// Collect cleanable `DeleteSafety::Safe` units under `scope`, grouped by
-/// [`PlanCategory`]. Generic container directories (`.cache`, `Trash`) are
-/// descended rather than emitted whole so per-app caches and trash entries
-/// stay independently selectable.
+/// [`PlanCategory`]. Generic container directories (`.cache`, `Trash`) and
+/// directories containing `--exclude`d descendants are descended rather than
+/// emitted whole so per-app caches remain selectable and excluded files are
+/// never swept inside a parent target.
 pub fn collect_cleanable_groups(scope_path: &Path, scope: &FileEntry) -> Vec<CleanableGroup> {
+    collect_cleanable_groups_with_options(scope_path, scope, false)
+}
+
+/// Same as [`collect_cleanable_groups`], with `include_root` controlling
+/// whether `scope` itself may be emitted as a cleanup unit (used by CLI
+/// `--plan` when pointed directly at a cache directory such as `target/`).
+pub fn collect_cleanable_groups_with_options(
+    scope_path: &Path,
+    scope: &FileEntry,
+    include_root: bool,
+) -> Vec<CleanableGroup> {
+    struct LooseBucket {
+        files: Vec<PathBuf>,
+        size: u64,
+        trash_only: bool,
+        all_complete: bool,
+    }
+
     let mut groups: [Vec<CleanableItem>; 4] = Default::default();
-    // (parent, category slot) -> (files, bytes, trash_only).
-    let mut loose: HashMap<(PathBuf, usize), (Vec<PathBuf>, u64, bool)> = HashMap::new();
+    let mut loose: HashMap<(PathBuf, usize), LooseBucket> = HashMap::new();
 
     fn walk(
         node: &FileEntry,
         cursor: &mut PathCursor,
-        is_scope_root: bool,
+        allow_self: bool,
         groups: &mut [Vec<CleanableItem>; 4],
-        loose: &mut HashMap<(PathBuf, usize), (Vec<PathBuf>, u64, bool)>,
+        loose: &mut HashMap<(PathBuf, usize), LooseBucket>,
     ) {
-        if !is_scope_root && node.delete_safety == DeleteSafety::Safe {
+        if allow_self && node.delete_safety == DeleteSafety::Safe {
             if let Some(category) = PlanCategory::classify(node.ghost_kind) {
                 let slot = category.slot();
                 let trash_only = node.ghost_kind == GhostKind::Trash;
                 // Generic containers group distinct apps (per-app rows under
-                // ~/.cache, files/ + info/ under Trash); everything else is
-                // one unit covering its subtree.
+                // ~/.cache, files/ + info/ under Trash). Directories with
+                // excluded descendants must also descend so excluded files are
+                // never bundled inside a parent cleanup target.
                 let is_container = node.name == ".cache" || node.name == "Trash";
-                if node.is_dir && !node.is_symlink && !is_container {
+                if node.is_dir
+                    && !node.is_symlink
+                    && !is_container
+                    && !node.has_excluded_descendant()
+                {
                     let node_path = cursor.as_path().to_path_buf();
                     groups[slot].push(CleanableItem {
                         category,
@@ -114,6 +139,7 @@ pub fn collect_cleanable_groups(scope_path: &Path, scope: &FileEntry) -> Vec<Cle
                         targets: vec![node_path],
                         size: node.disk_usage,
                         trash_only_delete: trash_only,
+                        is_complete: node.is_complete,
                     });
                     return; // Unit covers its subtree; do not descend.
                 }
@@ -123,34 +149,39 @@ pub fn collect_cleanable_groups(scope_path: &Path, scope: &FileEntry) -> Vec<Cle
                         .parent()
                         .map(|p| p.to_path_buf())
                         .unwrap_or_else(|| node_path.to_path_buf());
-                    let entry = loose
-                        .entry((parent, slot))
-                        .or_insert((Vec::new(), 0, false));
-                    entry.0.push(node_path.to_path_buf());
-                    entry.1 = entry.1.saturating_add(node.disk_usage);
-                    entry.2 |= trash_only;
+                    let entry = loose.entry((parent, slot)).or_insert(LooseBucket {
+                        files: Vec::new(),
+                        size: 0,
+                        trash_only: false,
+                        all_complete: true,
+                    });
+                    entry.files.push(node_path.to_path_buf());
+                    entry.size = entry.size.saturating_add(node.disk_usage);
+                    entry.trash_only |= trash_only;
+                    entry.all_complete &= node.is_complete;
                     return;
                 }
             }
         }
         for child in &node.children {
             let saved = cursor.push_entry_name(&child.name);
-            walk(child, cursor, false, groups, loose);
+            walk(child, cursor, true, groups, loose);
             cursor.pop_to(saved);
         }
     }
 
     let mut cursor = PathCursor::new(scope_path);
-    walk(scope, &mut cursor, true, &mut groups, &mut loose);
-    for ((parent, slot), (mut files, bytes, trash_only)) in loose {
-        files.sort();
+    walk(scope, &mut cursor, include_root, &mut groups, &mut loose);
+    for ((parent, slot), mut bucket) in loose {
+        bucket.files.sort();
         let category = PlanCategory::ALL[slot];
         groups[slot].push(CleanableItem {
             category,
-            display: format!("{} ({} files)", parent.display(), files.len()),
-            targets: files,
-            size: bytes,
-            trash_only_delete: trash_only,
+            display: format!("{} ({} files)", parent.display(), bucket.files.len()),
+            targets: bucket.files,
+            size: bucket.size,
+            trash_only_delete: bucket.trash_only,
+            is_complete: bucket.all_complete,
         });
     }
 
@@ -393,6 +424,7 @@ mod tests {
             ]
         );
         assert_eq!(groups[3].items[0].size, 50);
+        assert!(groups[3].items[0].is_complete);
 
         // Partition trashable targets (with scanned identities) vs skipped trash-only items.
         let (targets, skipped) = collect_trash_targets(Path::new("/home/alice"), &root, &groups);
@@ -406,9 +438,77 @@ mod tests {
             (1, 3, true)
         );
         assert_eq!(skipped.len(), 1);
-        assert!(skipped[0].trash_only_delete);
+        assert!(skipped[0].item.trash_only_delete);
         // Empty wanted set skips walking the tree cleanly.
         let (no_targets, no_skipped) = collect_trash_targets(Path::new("/home/alice"), &root, &[]);
         assert!(no_targets.is_empty() && no_skipped.is_empty());
+    }
+
+    #[test]
+    fn planner_respects_include_root_excludes_and_completeness() {
+        let mut target =
+            FileEntry::new_dir("target", 1, 1, GhostKind::BuildCache, DeleteSafety::Safe);
+        target.disk_usage = 4096;
+        target.is_complete = false;
+        // Root excluded when include_root is false, emitted when true.
+        let excluded_root = collect_cleanable_groups(Path::new("/proj/target"), &target);
+        assert!(excluded_root.iter().all(|g| g.items.is_empty()));
+        let included_root =
+            collect_cleanable_groups_with_options(Path::new("/proj/target"), &target, true);
+        assert_eq!(included_root[1].items.len(), 1);
+        assert_eq!(
+            included_root[1].items[0].targets,
+            vec![PathBuf::from("/proj/target")]
+        );
+        assert!(!included_root[1].items[0].is_complete);
+
+        // Directory with an excluded descendant must descend rather than emit whole.
+        target.is_complete = true;
+        target.set_has_excluded_descendant(true);
+        let inner_log = FileEntry::new_file(
+            "build.log",
+            128,
+            128,
+            false,
+            1,
+            2,
+            GhostKind::LogFiles,
+            DeleteSafety::Safe,
+        );
+        target.children.push(inner_log);
+        let descended =
+            collect_cleanable_groups_with_options(Path::new("/proj/target"), &target, true);
+        assert!(descended[1].items.is_empty(), "excluded parent not emitted");
+        assert_eq!(descended[3].items.len(), 1);
+        assert_eq!(
+            descended[3].items[0].targets,
+            vec![PathBuf::from("/proj/target/build.log")]
+        );
+
+        // Real scan propagates --exclude upward so planned targets skip excluded parents.
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("target");
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::write(cache.join("keep-me"), "personal").unwrap();
+        std::fs::write(cache.join("build.log"), "log").unwrap();
+        let scanned = crate::fs::scanner::scan_directory_with_options(
+            dir.path(),
+            None,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            crate::fs::scanner::ScannerOptions {
+                excludes: vec!["keep-me".to_string()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(scanned.root.has_excluded_descendant());
+        let groups = collect_cleanable_groups_with_options(&scanned.root_path, &scanned.root, true);
+        assert!(
+            groups[1].items.is_empty(),
+            "target containing excluded file must not be planned whole"
+        );
+        assert_eq!(groups[3].items.len(), 1);
+        // Keeping FileEntry compact inside the existing 128-byte footprint.
+        assert_eq!(std::mem::size_of::<FileEntry>(), 128);
     }
 }

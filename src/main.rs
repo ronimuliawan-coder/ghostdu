@@ -1053,10 +1053,31 @@ struct FsInfoJson {
     use_percent: f64,
 }
 
+fn non_utf8_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    std::str::from_utf8(bytes).is_err().then(|| bytes.to_vec())
+}
+
+fn targets_bytes_if_any(targets: &[PathBuf]) -> Option<Vec<Vec<u8>>> {
+    use std::os::unix::ffi::OsStrExt;
+    let has_non_utf8 = targets
+        .iter()
+        .any(|path| std::str::from_utf8(path.as_os_str().as_bytes()).is_err());
+    has_non_utf8.then(|| {
+        targets
+            .iter()
+            .map(|path| path.as_os_str().as_bytes().to_vec())
+            .collect()
+    })
+}
+
 #[derive(serde::Serialize)]
 struct SummaryChildJson {
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name_bytes: Option<Vec<u8>>,
     path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path_bytes: Option<Vec<u8>>,
     is_dir: bool,
     is_symlink: bool,
     disk_usage: u64,
@@ -1110,6 +1131,8 @@ struct SummaryReportJson {
     mode: &'static str,
     live: bool,
     root_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_path_bytes: Option<Vec<u8>>,
     is_complete: bool,
     disk_usage: u64,
     apparent_size: u64,
@@ -1130,8 +1153,11 @@ struct SummaryReportJson {
 struct PlanItemJson {
     display: String,
     targets: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    targets_bytes: Option<Vec<Vec<u8>>>,
     size: u64,
     trash_only_delete: bool,
+    is_complete: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -1149,6 +1175,8 @@ struct PlanReportJson {
     mode: &'static str,
     dry_run: bool,
     root_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_path_bytes: Option<Vec<u8>>,
     is_complete: bool,
     total_items: usize,
     total_targets: usize,
@@ -1208,24 +1236,27 @@ fn build_summary_json(
     let children = root_entry
         .children
         .iter()
-        .map(|entry| SummaryChildJson {
-            name: entry.name.to_string(),
-            path: root_path
-                .join(entry.name.as_os_str())
-                .to_string_lossy()
-                .into_owned(),
-            is_dir: entry.is_dir,
-            is_symlink: entry.is_symlink,
-            disk_usage: entry.disk_usage,
-            apparent_size: entry.size,
-            reclaimable: entry.reclaimable,
-            safe_reclaimable: entry.safe_reclaimable_bytes(),
-            items_count: entry.items_count,
-            safe_items: entry.safe_items_count(),
-            is_complete: entry.is_complete,
-            mtime_secs: entry.mtime_secs,
-            ghost_kind: entry.ghost_kind,
-            delete_safety: entry.delete_safety,
+        .map(|entry| {
+            use std::os::unix::ffi::OsStrExt;
+            let full_path = root_path.join(entry.name.as_os_str());
+            SummaryChildJson {
+                name: entry.name.to_string(),
+                name_bytes: non_utf8_bytes(entry.name.as_os_bytes()),
+                path: full_path.to_string_lossy().into_owned(),
+                path_bytes: non_utf8_bytes(full_path.as_os_str().as_bytes()),
+                is_dir: entry.is_dir,
+                is_symlink: entry.is_symlink,
+                disk_usage: entry.disk_usage,
+                apparent_size: entry.size,
+                reclaimable: entry.reclaimable,
+                safe_reclaimable: entry.safe_reclaimable_bytes(),
+                items_count: entry.items_count,
+                safe_items: entry.safe_items_count(),
+                is_complete: entry.is_complete,
+                mtime_secs: entry.mtime_secs,
+                ghost_kind: entry.ghost_kind,
+                delete_safety: entry.delete_safety,
+            }
         })
         .collect();
     let docker = docker_info.map(|info| DockerJson {
@@ -1261,6 +1292,10 @@ fn build_summary_json(
         mode: "summary",
         live,
         root_path: root_path.to_string_lossy().into_owned(),
+        root_path_bytes: {
+            use std::os::unix::ffi::OsStrExt;
+            non_utf8_bytes(root_path.as_os_str().as_bytes())
+        },
         is_complete: root_entry.is_complete,
         disk_usage: root_entry.disk_usage,
         apparent_size: root_entry.size,
@@ -1300,8 +1335,10 @@ fn build_plan_json(
                         .iter()
                         .map(|path| path.to_string_lossy().into_owned())
                         .collect(),
+                    targets_bytes: targets_bytes_if_any(&item.targets),
                     size: item.size,
                     trash_only_delete: item.trash_only_delete,
+                    is_complete: item.is_complete,
                 })
                 .collect(),
         })
@@ -1312,6 +1349,10 @@ fn build_plan_json(
         mode: "plan",
         dry_run: true,
         root_path: root_path.to_string_lossy().into_owned(),
+        root_path_bytes: {
+            use std::os::unix::ffi::OsStrExt;
+            non_utf8_bytes(root_path.as_os_str().as_bytes())
+        },
         is_complete,
         total_items,
         total_targets,
@@ -1362,11 +1403,17 @@ fn format_plan_text(
                 } else {
                     ""
                 };
+                let partial = if item.is_complete {
+                    ""
+                } else {
+                    " [partial scan]"
+                };
                 out.push_str(&format!(
-                    "    {:<12} {}{}\n",
+                    "    {:<12} {}{}{}\n",
                     format_size(item.size),
                     sanitize_control_chars(&item.display),
-                    marker
+                    marker,
+                    partial,
                 ));
             }
         }
@@ -1588,7 +1635,11 @@ fn run_plan(
     let stop_signal = Arc::new(AtomicBool::new(false));
     let scanned =
         scan_directory_with_options(&target_path, None, stop_signal, scan_options.clone())?;
-    let groups = ghostdu::ops::collect_cleanable_groups(&scanned.root_path, &scanned.root);
+    let groups = ghostdu::ops::collect_cleanable_groups_with_options(
+        &scanned.root_path,
+        &scanned.root,
+        true,
+    );
     if as_json {
         println!(
             "{}",
@@ -1982,6 +2033,7 @@ mod cli_tests {
         assert!(empty_text.contains("(0 items, 0 targets)"));
 
         let non_utf8 = PathBuf::from(OsStr::from_bytes(b"/r/.cache/\xffbad"));
+        let replacement = PathBuf::from("/r/.cache/\u{fffd}bad");
         let groups = vec![
             ghostdu::ops::CleanableGroup {
                 category: ghostdu::ops::PlanCategory::PackageAndBuildCache,
@@ -1990,9 +2042,10 @@ mod cli_tests {
                 items: vec![ghostdu::ops::CleanableItem {
                     category: ghostdu::ops::PlanCategory::PackageAndBuildCache,
                     display: "/r/.cache/pip\u{1b}x".to_string(),
-                    targets: vec![non_utf8],
+                    targets: vec![non_utf8, replacement],
                     size: 4096,
                     trash_only_delete: false,
+                    is_complete: false,
                 }],
             },
             ghostdu::ops::CleanableGroup {
@@ -2005,6 +2058,7 @@ mod cli_tests {
                     targets: vec![PathBuf::from("/r/.local/share/Trash/files")],
                     size: 1024,
                     trash_only_delete: true,
+                    is_complete: true,
                 }],
             },
         ];
@@ -2012,9 +2066,17 @@ mod cli_tests {
         assert!(!plan_text.contains('\u{1b}'));
         assert!(plan_text.contains("\u{241b}x"));
         assert!(plan_text.contains("[permanent delete only]"));
-        assert!(plan_text.contains("(2 items, 2 targets)"));
+        assert!(plan_text.contains("[partial scan]"));
+        assert!(plan_text.contains("(2 items, 3 targets)"));
         assert!(plan_text.contains("No changes made (dry run)."));
-        let single_text = format_plan_text(std::path::Path::new("/r"), true, &groups[..1]);
+        let single_text = format_plan_text(
+            std::path::Path::new("/r"),
+            true,
+            &[ghostdu::ops::CleanableGroup {
+                items: vec![groups[1].items[0].clone()],
+                ..groups[1].clone()
+            }],
+        );
         assert!(single_text.contains("(1 item, 1 target)"));
 
         let plan_json = build_plan_json(std::path::Path::new("/r"), true, &groups);
@@ -2023,15 +2085,24 @@ mod cli_tests {
         assert_eq!(plan_val["mode"], "plan");
         assert_eq!(plan_val["dry_run"], true);
         assert_eq!(plan_val["total_items"], 2);
-        assert_eq!(plan_val["total_targets"], 2);
+        assert_eq!(plan_val["total_targets"], 3);
         assert_eq!(plan_val["total_bytes"], 5120);
         assert_eq!(plan_val["trashable_bytes"], 4096);
         assert_eq!(plan_val["trash_only_bytes"], 1024);
         assert_eq!(plan_val["categories"][0]["id"], "package_and_build_cache");
-        assert!(plan_val["categories"][0]["items"][0]["targets"][0]
-            .as_str()
-            .unwrap()
-            .contains("bad"));
+        assert_eq!(plan_val["categories"][0]["items"][0]["is_complete"], false);
+        assert_eq!(plan_val["categories"][1]["items"][0]["is_complete"], true);
+        assert!(plan_val["categories"][0]["items"][0]
+            .get("targets_bytes")
+            .is_some());
+        assert_ne!(
+            plan_val["categories"][0]["items"][0]["targets_bytes"][0],
+            plan_val["categories"][0]["items"][0]["targets_bytes"][1],
+            "invalid UTF-8 and literal U+FFFD must remain distinguishable in JSON"
+        );
+        assert!(plan_val["categories"][1]["items"][0]
+            .get("targets_bytes")
+            .is_none());
     }
 
     #[test]

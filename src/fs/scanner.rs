@@ -124,6 +124,7 @@ fn apply_aggregates(parent_entry: &mut FileEntry, mut sub_entries: Vec<FileEntry
     let mut total_safe_reclaimable = 0u64;
     let mut total_safe_items = 0usize;
     let mut all_complete = parent_entry.is_complete;
+    let mut any_excluded = parent_entry.own_has_excluded();
     let mut newest_child = 0i64;
 
     for child in &sub_entries {
@@ -135,6 +136,7 @@ fn apply_aggregates(parent_entry: &mut FileEntry, mut sub_entries: Vec<FileEntry
             total_safe_reclaimable.saturating_add(child.safe_reclaimable_bytes());
         total_safe_items = total_safe_items.saturating_add(child.safe_items_count());
         all_complete &= child.is_complete;
+        any_excluded |= child.has_excluded_descendant();
         newest_child = newest_child.max(child.mtime_secs);
     }
 
@@ -145,6 +147,7 @@ fn apply_aggregates(parent_entry: &mut FileEntry, mut sub_entries: Vec<FileEntry
     // Reseed from the directory's own mtime so full rescans recompute identically.
     parent_entry.mtime_secs = parent_entry.own_mtime_secs.max(newest_child);
     parent_entry.is_complete = all_complete;
+    parent_entry.set_has_excluded_descendant(any_excluded);
     if parent_entry.delete_safety == DeleteSafety::Safe {
         parent_entry.safe_reclaimable = total_reclaimable;
         parent_entry.safe_items = 1;
@@ -247,6 +250,7 @@ struct ScannedEntries {
     has_err: bool,
     is_complete: bool,
     own_incomplete: bool,
+    own_has_excluded: bool,
 }
 
 impl ScannedEntries {
@@ -262,6 +266,7 @@ impl ScannedEntries {
             has_err: false,
             is_complete: false,
             own_incomplete: true,
+            own_has_excluded: false,
         }
     }
 
@@ -273,6 +278,7 @@ impl ScannedEntries {
             has_err: true,
             is_complete: false,
             own_incomplete: true,
+            own_has_excluded: false,
         }
     }
 }
@@ -284,6 +290,7 @@ struct RawDir {
     has_err: bool,
     is_complete: bool,
     own_incomplete: bool,
+    own_has_excluded: bool,
 }
 
 struct ParallelScanCtx<'a> {
@@ -373,6 +380,7 @@ fn scan_one_dir_with_hook(
     let mut pending_dirs = Vec::new();
     let mut child_path = PathCursor::new(dir_path);
 
+    let mut has_excluded = false;
     for entry_res in entries {
         if ctx.stop_signal.load(Ordering::Relaxed) {
             return ScannedEntries::stopped(files, multi_nlinks, pending_dirs);
@@ -390,6 +398,7 @@ fn scan_one_dir_with_hook(
                     has_err: true,
                     is_complete: false,
                     own_incomplete: true,
+                    own_has_excluded: has_excluded,
                 };
             }
         };
@@ -397,28 +406,32 @@ fn scan_one_dir_with_hook(
         let raw_name = entry.file_name();
         let saved = child_path.push_bytes(raw_name.as_os_str().as_encoded_bytes());
         let path = child_path.as_path();
-        if !is_virtual_fs_path(path) && !is_excluded(path, &ctx.options.excludes) {
-            before_stat(&entry);
-            let name = EntryName::from(raw_name.as_os_str());
-            match entry.metadata() {
-                Err(_) => {
-                    files.push(make_err_entry(name, path));
-                }
-                Ok(meta) => {
-                    let dev = meta.dev();
-                    let is_dir = meta.is_dir() && !meta.is_symlink();
-                    record_scanned_item(ctx, meta.blocks() * 512, path);
+        if !is_virtual_fs_path(path) {
+            if is_excluded(path, &ctx.options.excludes) {
+                has_excluded = true;
+            } else {
+                before_stat(&entry);
+                let name = EntryName::from(raw_name.as_os_str());
+                match entry.metadata() {
+                    Err(_) => {
+                        files.push(make_err_entry(name, path));
+                    }
+                    Ok(meta) => {
+                        let dev = meta.dev();
+                        let is_dir = meta.is_dir() && !meta.is_symlink();
+                        record_scanned_item(ctx, meta.blocks() * 512, path);
 
-                    if is_dir {
-                        let dir_node = make_dir_node(name, path, &meta);
-                        let descend_path =
-                            should_descend_dir(ctx, path, dev, depth).then(|| path.to_path_buf());
-                        pending_dirs.push((descend_path, dir_node));
-                    } else {
-                        if meta.nlink() > 1 {
-                            multi_nlinks.push(files.len());
+                        if is_dir {
+                            let dir_node = make_dir_node(name, path, &meta);
+                            let descend_path = should_descend_dir(ctx, path, dev, depth)
+                                .then(|| path.to_path_buf());
+                            pending_dirs.push((descend_path, dir_node));
+                        } else {
+                            if meta.nlink() > 1 {
+                                multi_nlinks.push(files.len());
+                            }
+                            files.push(build_file_entry(name, path, &meta));
                         }
-                        files.push(build_file_entry(name, path, &meta));
                     }
                 }
             }
@@ -433,6 +446,7 @@ fn scan_one_dir_with_hook(
         has_err: false,
         is_complete: true,
         own_incomplete: false,
+        own_has_excluded: has_excluded,
     }
 }
 
@@ -489,6 +503,7 @@ fn scan_dir_parallel<F: FnMut(DirJob)>(
         has_err: scanned.has_err,
         is_complete: scanned.is_complete,
         own_incomplete: scanned.own_incomplete,
+        own_has_excluded: scanned.own_has_excluded,
     }
 }
 
@@ -573,7 +588,8 @@ fn assemble_tree(
     };
     entry.has_err |= raw.has_err;
     entry.is_complete &= raw.is_complete;
-    entry.own_incomplete |= raw.own_incomplete;
+    entry.set_own_incomplete(entry.own_incomplete() || raw.own_incomplete);
+    entry.set_own_has_excluded(entry.own_has_excluded() || raw.own_has_excluded);
 
     if !raw.multi_nlinks.is_empty() {
         if let Some(ref mut seen) = seen_hardlinks {
@@ -833,7 +849,8 @@ fn scan_dir_recursive(
     let mut scanned = scan_one_dir(dir_path, depth, dir_ctx);
     parent_entry.has_err |= scanned.has_err;
     parent_entry.is_complete &= scanned.is_complete;
-    parent_entry.own_incomplete |= scanned.own_incomplete;
+    parent_entry.set_own_incomplete(parent_entry.own_incomplete() || scanned.own_incomplete);
+    parent_entry.set_own_has_excluded(parent_entry.own_has_excluded() || scanned.own_has_excluded);
 
     if !scanned.multi_nlinks.is_empty() {
         let files = &scanned.files;
@@ -1392,12 +1409,12 @@ mod coverage_tests {
         assert!(locked.has_err);
         assert!(!locked.is_complete, "an unreadable subtree is truncated");
         assert!(
-            locked.own_incomplete,
+            locked.own_incomplete(),
             "the failure is the directory's own listing"
         );
         assert!(!root.is_complete, "truncation propagates to the root");
         assert!(
-            !root.own_incomplete,
+            !root.own_incomplete(),
             "the root listed fine; only its child is truncated"
         );
     }
@@ -1474,7 +1491,7 @@ mod coverage_tests {
         let outer = one.children.iter().find(|e| e.name == "outer").unwrap();
         assert!(!outer.is_complete);
         assert!(
-            !outer.own_incomplete,
+            !outer.own_incomplete(),
             "a depth cap is not the node's own listing failure"
         );
         assert!(outer.children.is_empty());
@@ -1746,6 +1763,7 @@ mod race_tests {
                     has_err: false,
                     is_complete: true,
                     own_incomplete: false,
+                    own_has_excluded: false,
                 }
             })
         }));
