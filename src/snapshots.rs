@@ -327,23 +327,24 @@ pub fn render_diff_tui(f: &mut Frame, state: &DiffTuiState) {
         ])
         .split(area);
 
+    let filter_label = format!("Filter: {}", state.filter.label());
+    let sort_label = format!("Sort: {}", state.sort.label());
+    let title_budget = (area.width as usize)
+        .saturating_sub(filter_label.len() + sort_label.len() + 9)
+        .max(8);
+    let sanitized_title = sanitize_control_chars(&state.title);
+    let title_display = truncate_start_by_width(&sanitized_title, title_budget);
     let mut header_lines = vec![Line::from(vec![
         Span::styled(
-            format!(" {} ", sanitize_control_chars(&state.title)),
+            format!(" {title_display} "),
             Style::default()
                 .fg(Color::LightCyan)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw("│ "),
-        Span::styled(
-            format!("Filter: {}", state.filter.label()),
-            Style::default().fg(Color::Yellow),
-        ),
+        Span::styled(filter_label, Style::default().fg(Color::Yellow)),
         Span::raw(" │ "),
-        Span::styled(
-            format!("Sort: {}", state.sort.label()),
-            Style::default().fg(Color::Green),
-        ),
+        Span::styled(sort_label, Style::default().fg(Color::Green)),
     ])];
     if state.partial_warning {
         header_lines.push(Line::from(Span::styled(
@@ -570,8 +571,15 @@ mod tests {
         }
         assert!(state.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)));
 
-        // Empty filter view.
-        let empty = DiffTuiState::from_report(&DiffReport::default(), "empty".to_string());
-        assert!(draw(&empty, 80, 12).contains("No matching changes"));
+        // Empty filter view with long title keeps Filter/Sort visible at 80 cols.
+        let empty = DiffTuiState::from_report(
+            &DiffReport::default(),
+            "/very/long/path/before-snapshot.json -> /very/long/path/after-snapshot.json"
+                .to_string(),
+        );
+        let empty_out = draw(&empty, 80, 12);
+        assert!(empty_out.contains("No matching changes"));
+        assert!(empty_out.contains("Filter: All"));
+        assert!(empty_out.contains("Sort: |Delta| desc"));
     }
 }
