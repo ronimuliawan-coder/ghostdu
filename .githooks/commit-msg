@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Commit-message law for ghostdu.
 #
-# Enforced rules (see docs/GIT_WORKFLOW.md "Commit messages"):
+# Enforced rules (see CONTRIBUTING.md "Commit messages"):
 #   1. Conventional Commits 1.0.0 format.
 #   2. No review-round or review-process references.
 #   3. No third-party review tool or service names.
@@ -23,7 +23,7 @@ esac
 fail() {
   printf '\ncommit-msg rejected: %s\n\n' "$1" >&2
   printf 'Subject: %s\n\n' "$subject" >&2
-  printf 'See docs/GIT_WORKFLOW.md -> "Commit messages" for the full law.\n' >&2
+  printf 'See CONTRIBUTING.md -> "Commit messages" for the full law.\n' >&2
   exit 1
 }
 
