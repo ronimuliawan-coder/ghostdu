@@ -414,6 +414,7 @@ pub fn handle_key_event(app: &mut App, key: KeyEvent) -> EventResult {
         ActiveView::ConfirmModal => handle_confirm_keys(app, key),
         ActiveView::HelpModal => handle_help_keys(app, key),
         ActiveView::ItemInfoModal => handle_item_info_keys(app, key),
+        ActiveView::BtrfsModal => handle_btrfs_keys(app, key),
         ActiveView::GhostInspector => handle_ghost_keys(app, key),
         ActiveView::TopFiles => handle_top_files_keys(app, key),
         ActiveView::Janitor => handle_janitor_keys(app, key),
@@ -528,6 +529,24 @@ fn handle_item_info_keys(app: &mut App, key: KeyEvent) -> EventResult {
         }
         KeyCode::Char('i')
         | KeyCode::Char('I')
+        | KeyCode::Char('q')
+        | KeyCode::Esc
+        | KeyCode::Enter => {
+            app.active_view = app.previous_view;
+        }
+        _ => {}
+    }
+    EventResult::Continue
+}
+
+fn handle_btrfs_keys(app: &mut App, key: KeyEvent) -> EventResult {
+    match key.code {
+        KeyCode::Char('r') | KeyCode::Char('R') => {
+            app.refresh_btrfs_summary();
+            app.set_status("Refreshing Btrfs summary");
+        }
+        KeyCode::Char('b')
+        | KeyCode::Char('B')
         | KeyCode::Char('q')
         | KeyCode::Esc
         | KeyCode::Enter => {
@@ -826,6 +845,10 @@ fn handle_filesystem_keys(app: &mut App, key: KeyEvent) -> EventResult {
         // Utilities
         KeyCode::Char('i') | KeyCode::Char('I') => {
             app.open_item_info();
+            EventResult::Continue
+        }
+        KeyCode::Char('b') | KeyCode::Char('B') => {
+            app.open_btrfs_summary();
             EventResult::Continue
         }
         KeyCode::Char('T') => {
@@ -2289,5 +2312,28 @@ mod key_jump_tests {
         }
         assert!(fx.app.current_status().unwrap_or("").starts_with("Copied:"));
         assert!(fallback_marker.exists());
+    }
+
+    #[test]
+    fn btrfs_modal_key_flow() {
+        use crate::fs::entry::{DeleteSafety, FileEntry, GhostKind};
+        let dir = tempfile::tempdir().unwrap();
+        let root = FileEntry::new_dir("root", 1, 1, GhostKind::None, DeleteSafety::UserData);
+        let mut app = App::new(dir.path().to_path_buf(), root);
+        app.imported = true;
+
+        handle_key_event(&mut app, key(KeyCode::Char('b')));
+        assert_eq!(app.active_view, ActiveView::BtrfsModal);
+        handle_key_event(&mut app, key(KeyCode::Char('r')));
+        assert_eq!(app.current_status(), Some("Refreshing Btrfs summary"));
+        handle_key_event(&mut app, key(KeyCode::Char('x')));
+        assert_eq!(app.active_view, ActiveView::BtrfsModal);
+        handle_key_event(&mut app, key(KeyCode::Esc));
+        assert_eq!(app.active_view, ActiveView::Filesystem);
+
+        handle_key_event(&mut app, key(KeyCode::Char('B')));
+        assert_eq!(app.active_view, ActiveView::BtrfsModal);
+        handle_key_event(&mut app, key(KeyCode::Char('q')));
+        assert_eq!(app.active_view, ActiveView::Filesystem);
     }
 }

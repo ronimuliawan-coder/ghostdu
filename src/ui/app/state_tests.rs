@@ -881,4 +881,76 @@ mod imported_snapshot_tests {
         fresh.children.push(entry);
         fresh
     }
+
+    #[test]
+    fn btrfs_summary_handles_imported_loading_and_stale_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let mut root = FileEntry::new_dir(
+            "root",
+            1,
+            1,
+            crate::fs::entry::GhostKind::None,
+            DeleteSafety::UserData,
+        );
+        root.children.push(FileEntry::new_dir(
+            "sub",
+            1,
+            2,
+            crate::fs::entry::GhostKind::None,
+            DeleteSafety::UserData,
+        ));
+        let mut app = App::new(dir.path().to_path_buf(), root);
+
+        app.imported = true;
+        app.open_btrfs_summary();
+        assert_eq!(app.active_view, ActiveView::BtrfsModal);
+        assert!(app
+            .btrfs_summary
+            .as_ref()
+            .and_then(|s| s.note.as_deref())
+            .unwrap_or("")
+            .contains("Imported snapshot"));
+
+        app.imported = false;
+        // Pre-mark in-flight so no real background thread races poll_btrfs under ptrace.
+        app.btrfs_in_flight.store(true, Ordering::Release);
+        app.refresh_btrfs_summary();
+        assert_eq!(app.current_status(), Some("Btrfs query already running"));
+        app.btrfs_in_flight.store(false, Ordering::Release);
+        app.btrfs_seq = app.btrfs_seq.wrapping_add(1);
+        app.btrfs_summary = Some(BtrfsSummary::loading(dir.path().to_path_buf()));
+        let stale_seq = app.btrfs_seq.wrapping_sub(1);
+        let cur_seq = app.btrfs_seq;
+        app.btrfs_tx
+            .send((
+                stale_seq,
+                BtrfsSummary::from_results(
+                    dir.path().to_path_buf(),
+                    Err("stale".to_string()),
+                    Err("stale".to_string()),
+                ),
+            ))
+            .unwrap();
+        assert!(!app.poll_btrfs());
+        assert!(app.btrfs_summary.as_ref().unwrap().loading);
+
+        app.btrfs_tx
+            .send((
+                cur_seq,
+                BtrfsSummary::from_results(
+                    sub.clone(),
+                    Err("perm".to_string()),
+                    Err("perm".to_string()),
+                ),
+            ))
+            .unwrap();
+        assert!(app.poll_btrfs());
+        assert!(!app.btrfs_summary.as_ref().unwrap().loading);
+        assert_eq!(app.btrfs_summary.as_ref().unwrap().target, sub);
+        // Also cover the live spawn arm cleanly (non-blocking).
+        app.refresh_btrfs_summary();
+        assert!(app.btrfs_summary.as_ref().unwrap().loading);
+    }
 }

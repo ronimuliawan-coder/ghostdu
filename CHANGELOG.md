@@ -17,6 +17,9 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ### Added
 
+- Opt-in on-demand `b` / `B` Btrfs summary modal in the TUI querying subvolume qgroups and
+  filesystem-wide extent-tree accounting in a background thread (never run on startup or scan;
+  degrades explicitly on non-Btrfs, unprivileged, disabled-quota, or imported views).
 - Glob (`*`, `?`, `**`, `[...]`, `\x`) and ordered negation (`!PATTERN`, last match wins) support
   for `--exclude`, preserving substring matching for plain patterns without glob metacharacters and
   failing with exit code `2` on malformed globs. Parent directories matched by an exclude rule are

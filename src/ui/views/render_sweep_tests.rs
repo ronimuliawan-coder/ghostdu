@@ -940,3 +940,201 @@ fn footer_chips_fit_without_clipping() {
         );
     }
 }
+
+#[test]
+fn btrfs_modal_renders_all_states() {
+    use crate::fs::btrfs::{ExtentReport, QgroupEntry, QgroupReport, QgroupStatus, SubvolInfo};
+    use crate::ui::app::BtrfsSummary;
+
+    let mut fx = fixture();
+    fx.app.active_view = ActiveView::BtrfsModal;
+    // None state returns early without panicking.
+    let _ = render(&fx.app, 90, 26);
+
+    // Imported snapshot note.
+    fx.app.imported = true;
+    fx.app.open_btrfs_summary();
+    let note_out = render(&fx.app, 90, 26);
+    assert!(note_out.contains("Imported snapshot"));
+    assert!(note_out.contains("[b / q / Esc] Close Btrfs"));
+
+    // Loading state.
+    fx.app.btrfs_summary = Some(BtrfsSummary::loading(fx.app.root_path.clone()));
+    assert!(render(&fx.app, 90, 26).contains("Querying Btrfs"));
+
+    // Empty qgroups + error extents.
+    fx.app.btrfs_summary = Some(BtrfsSummary::from_results(
+        fx.app.root_path.clone(),
+        Ok(QgroupReport {
+            subvol: SubvolInfo {
+                treeid: 256,
+                name: "@home".to_string(),
+                parent_id: 5,
+                generation: 10,
+            },
+            status: QgroupStatus {
+                is_enabled: true,
+                is_inconsistent: false,
+                is_simple_mode: false,
+            },
+            entries: Vec::new(),
+        }),
+        Err("CAP_SYS_ADMIN required".to_string()),
+    ));
+    let empty_out = render(&fx.app, 90, 26);
+    assert!(empty_out.contains("No qgroup entries reported."));
+    assert!(empty_out.contains("CAP_SYS_ADMIN required"));
+
+    // Single entry fits without truncation (exercises `entries.len() <= max_rows`).
+    fx.app.btrfs_summary = Some(BtrfsSummary::from_results(
+        fx.app.root_path.clone(),
+        Ok(QgroupReport {
+            subvol: SubvolInfo {
+                treeid: 256,
+                name: "@home".to_string(),
+                parent_id: 5,
+                generation: 10,
+            },
+            status: QgroupStatus {
+                is_enabled: true,
+                is_inconsistent: false,
+                is_simple_mode: false,
+            },
+            entries: vec![QgroupEntry {
+                qgroupid: 256,
+                level: 0,
+                subvol_id: Some(256),
+                referenced_bytes: 4096,
+                exclusive_bytes: 1024,
+                shared_bytes: Some(3072),
+            }],
+        }),
+        Err("CAP_SYS_ADMIN required".to_string()),
+    ));
+    let single_out = render(&fx.app, 90, 26);
+    assert!(
+        single_out.contains("0/256    rfer   4.0 KiB │ excl   1.0 KiB │ shared   3.0 KiB *"),
+        "expected full selected qgroup row with marker:\n{single_out}"
+    );
+    assert!(!single_out.contains("more qgroups"));
+
+    // Populated (>6 rows, inconsistent + squota + level > 0) + extents + error qgroups.
+    let mut entries = vec![QgroupEntry {
+        qgroupid: 256,
+        level: 0,
+        subvol_id: Some(256),
+        referenced_bytes: 4096,
+        exclusive_bytes: 1024,
+        shared_bytes: Some(3072),
+    }];
+    for i in 1..=6u64 {
+        entries.push(QgroupEntry {
+            qgroupid: (1u64 << 48) | i,
+            level: 1,
+            subvol_id: None,
+            referenced_bytes: 8192,
+            exclusive_bytes: 2048,
+            shared_bytes: None,
+        });
+    }
+    fx.app.btrfs_summary = Some(BtrfsSummary::from_results(
+        fx.app.root_path.clone(),
+        Ok(QgroupReport {
+            subvol: SubvolInfo {
+                treeid: 256,
+                name: "@home".to_string(),
+                parent_id: 5,
+                generation: 10,
+            },
+            status: QgroupStatus {
+                is_enabled: true,
+                is_inconsistent: true,
+                is_simple_mode: true,
+            },
+            entries,
+        }),
+        Ok(ExtentReport {
+            fs_nodesize: 16384,
+            data_extents: 10,
+            data_total_bytes: 40960,
+            data_exclusive_bytes: 20480,
+            data_shared_bytes: 20480,
+            metadata_extents: 4,
+            metadata_total_bytes: 65536,
+            metadata_exclusive_bytes: 65536,
+            metadata_shared_bytes: 0,
+            max_refs: 3,
+        }),
+    ));
+    let full_out = render(&fx.app, 90, 26);
+    assert!(full_out.contains("inconsistent, squota"));
+    assert!(full_out.contains("0/256"));
+    assert!(full_out.contains("(+1 more qgroups)"));
+    assert!(full_out.contains("Data: 10 extents"));
+    assert!(full_out.contains("Max refs: 3"));
+
+    // 7 level-0 qgroups where selected subvol (treeid=306) is 7th: still rendered with `*`.
+    let many_l0: Vec<_> = (300..=306u64)
+        .map(|id| QgroupEntry {
+            qgroupid: id,
+            level: 0,
+            subvol_id: Some(id),
+            referenced_bytes: 1024,
+            exclusive_bytes: 512,
+            shared_bytes: Some(512),
+        })
+        .collect();
+    fx.app.btrfs_summary = Some(BtrfsSummary::from_results(
+        fx.app.root_path.clone(),
+        Ok(QgroupReport {
+            subvol: SubvolInfo {
+                treeid: 306,
+                name: "subvol-306".to_string(),
+                parent_id: 5,
+                generation: 10,
+            },
+            status: QgroupStatus {
+                is_enabled: true,
+                is_inconsistent: false,
+                is_simple_mode: false,
+            },
+            entries: many_l0,
+        }),
+        Ok(ExtentReport {
+            fs_nodesize: 16384,
+            data_extents: 2,
+            data_total_bytes: 8192,
+            data_exclusive_bytes: 4096,
+            data_shared_bytes: 4096,
+            metadata_extents: 1,
+            metadata_total_bytes: 16384,
+            metadata_exclusive_bytes: 16384,
+            metadata_shared_bytes: 0,
+            max_refs: 2,
+        }),
+    ));
+    let short_out = render(&fx.app, 80, 20);
+    assert!(short_out.contains("0/306"));
+    assert!(short_out.contains("Data: 2 extents"));
+
+    // Wide help modal at 80x24 keeps `m` and `q` visible.
+    fx.app.active_view = ActiveView::HelpModal;
+    let help_out = render(&fx.app, 80, 24);
+    assert!(
+        help_out.contains("Toggle Stale-only"),
+        "missing stale filter row in help modal:\n{help_out}"
+    );
+    assert!(
+        help_out.contains("q / Ctrl+C"),
+        "missing quit row in help modal:\n{help_out}"
+    );
+    assert!(help_out.contains("i / b"));
+    fx.app.active_view = ActiveView::BtrfsModal;
+
+    fx.app.btrfs_summary = Some(BtrfsSummary::from_results(
+        fx.app.root_path.clone(),
+        Err("quotas disabled".to_string()),
+        Err("not btrfs".to_string()),
+    ));
+    assert!(render(&fx.app, 90, 26).contains("quotas disabled"));
+}
