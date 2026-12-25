@@ -3,9 +3,9 @@
 //! - Subvolume-level exclusive vs shared space accounting via
 //!   `BTRFS_IOC_GET_SUBVOL_INFO` and `BTRFS_IOC_TREE_SEARCH` on the quota tree
 //!   (`CAP_SYS_ADMIN`-gated, `--btrfs-qgroups`).
-//!
-//! Full extent-tree backref walking (`BTRFS_EXTENT_TREE_OBJECTID`) is
-//! deliberately out of scope.
+//! - Filesystem-wide extent-tree accounting without qgroups via
+//!   `BTRFS_IOC_FS_INFO`, `BTRFS_IOC_GET_FEATURES`, and `BTRFS_IOC_TREE_SEARCH_V2`
+//!   on `BTRFS_EXTENT_TREE_OBJECTID` (`CAP_SYS_ADMIN`-gated, `--btrfs-extents`).
 
 use std::fmt;
 use std::io;
@@ -704,6 +704,378 @@ pub fn query_btrfs_qgroups(path: &Path) -> Result<QgroupReport, BtrfsQgroupError
     })
 }
 
+/// `BTRFS_IOC_TREE_SEARCH_V2`: `_IOWR('B', 17, struct btrfs_ioctl_search_args_v2)`.
+const BTRFS_IOC_TREE_SEARCH_V2: libc::c_ulong = 0xC070_9411;
+/// `BTRFS_IOC_FS_INFO`: `_IOR('B', 31, struct btrfs_ioctl_fs_info_args)`.
+const BTRFS_IOC_FS_INFO: libc::c_ulong = 0x8400_941F;
+/// `BTRFS_IOC_GET_FEATURES`: `_IOR('B', 57, struct btrfs_ioctl_feature_flags)`.
+const BTRFS_IOC_GET_FEATURES: libc::c_ulong = 0x8018_9439;
+/// `BTRFS_EXTENT_TREE_OBJECTID` from `linux/btrfs_tree.h`.
+const BTRFS_EXTENT_TREE_OBJECTID: u64 = 2;
+/// `BTRFS_EXTENT_ITEM_KEY` from `linux/btrfs_tree.h`.
+const BTRFS_EXTENT_ITEM_KEY: u32 = 168;
+/// `BTRFS_METADATA_ITEM_KEY` from `linux/btrfs_tree.h` (skinny metadata).
+const BTRFS_METADATA_ITEM_KEY: u32 = 169;
+/// `BTRFS_EXTENT_FLAG_DATA` from `linux/btrfs_tree.h`.
+const BTRFS_EXTENT_FLAG_DATA: u64 = 1;
+/// `BTRFS_EXTENT_FLAG_TREE_BLOCK` from `linux/btrfs_tree.h`.
+const BTRFS_EXTENT_FLAG_TREE_BLOCK: u64 = 2;
+/// `BTRFS_FEATURE_INCOMPAT_EXTENT_TREE_V2` from `linux/btrfs.h`.
+const BTRFS_FEATURE_INCOMPAT_EXTENT_TREE_V2: u64 = 1 << 13;
+/// Initial buffer size for `BTRFS_IOC_TREE_SEARCH_V2` extent-tree pages.
+const EXTENT_SEARCH_INITIAL_BUF: usize = 64 * 1024;
+/// Maximum grown buffer size for a single oversized extent-tree item.
+const EXTENT_SEARCH_MAX_BUF: usize = 1024 * 1024;
+/// Upper bound on `BTRFS_IOC_TREE_SEARCH_V2` iterations per extent-tree walk.
+const MAX_EXTENT_SEARCH_BATCHES: usize = 8192;
+/// Size of `struct btrfs_ioctl_search_args_v2` header before `buf[]`.
+const SEARCH_ARGS_V2_HEADER_SIZE: usize = 112;
+
+/// Header matching `struct btrfs_ioctl_search_args_v2` (112 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct BtrfsSearchArgsV2Header {
+    key: BtrfsSearchKey,
+    buf_size: u64,
+}
+
+/// `struct btrfs_ioctl_fs_info_args` from `linux/btrfs.h` (1024 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct BtrfsFsInfoArgs {
+    max_id: u64,
+    num_devices: u64,
+    fsid: [u8; BTRFS_UUID_SIZE],
+    nodesize: u32,
+    sectorsize: u32,
+    clone_alignment: u32,
+    csum_type: u16,
+    csum_size: u16,
+    flags: u64,
+    generation: u64,
+    metadata_uuid: [u8; BTRFS_UUID_SIZE],
+    reserved: [u8; 944],
+}
+
+/// `struct btrfs_ioctl_feature_flags` from `linux/btrfs.h` (24 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct BtrfsFeatureFlags {
+    compat_flags: u64,
+    compat_ro_flags: u64,
+    incompat_flags: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<BtrfsSearchArgsV2Header>() == 112);
+const _: () = assert!(std::mem::offset_of!(BtrfsSearchArgsV2Header, buf_size) == 104);
+const _: () = assert!(std::mem::size_of::<BtrfsFsInfoArgs>() == 1024);
+const _: () = assert!(std::mem::offset_of!(BtrfsFsInfoArgs, nodesize) == 32);
+const _: () = assert!(std::mem::size_of::<BtrfsFeatureFlags>() == 24);
+const _: () = assert!(std::mem::offset_of!(BtrfsFeatureFlags, incompat_flags) == 16);
+
+/// Aggregated filesystem-wide CoW extent accounting from `BTRFS_EXTENT_TREE_OBJECTID`.
+/// `refs > 1` counts shared extents (including both cross-snapshot sharing and
+/// intra-subvolume reflinks), while `refs <= 1` counts exclusive extents.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExtentReport {
+    pub fs_nodesize: u32,
+    pub data_extents: u64,
+    pub data_total_bytes: u64,
+    pub data_exclusive_bytes: u64,
+    pub data_shared_bytes: u64,
+    pub metadata_extents: u64,
+    pub metadata_total_bytes: u64,
+    pub metadata_exclusive_bytes: u64,
+    pub metadata_shared_bytes: u64,
+    pub max_refs: u64,
+}
+
+/// Failure modes for privileged Btrfs extent-tree walks.
+#[derive(Debug)]
+pub enum BtrfsExtentError {
+    NotBtrfs,
+    PermissionDenied,
+    UnsupportedExtentTreeV2,
+    ExtentTreeTooLarge,
+    Io(io::Error),
+}
+
+impl fmt::Display for BtrfsExtentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotBtrfs => write!(f, "Path is not on a Btrfs filesystem"),
+            Self::PermissionDenied => write!(
+                f,
+                "Root or CAP_SYS_ADMIN privilege is required to walk the Btrfs extent tree"
+            ),
+            Self::UnsupportedExtentTreeV2 => write!(
+                f,
+                "Btrfs extent-tree v2 format is not supported by this walker"
+            ),
+            Self::ExtentTreeTooLarge => write!(
+                f,
+                "Btrfs extent tree exceeded {MAX_EXTENT_SEARCH_BATCHES} search batches or {EXTENT_SEARCH_MAX_BUF}-byte item buffer"
+            ),
+            Self::Io(err) => write!(f, "Btrfs extent-tree walk failed: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for BtrfsExtentError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtentKind {
+    Data,
+    Metadata,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExtentRecord {
+    kind: ExtentKind,
+    length: u64,
+    refs: u64,
+}
+
+/// Decodes one `BTRFS_EXTENT_ITEM_KEY` or `BTRFS_METADATA_ITEM_KEY` record.
+/// Skinny metadata stores tree level in `header.offset`, so `nodesize`
+/// supplies the actual byte length.
+fn decode_extent_item(header: SearchHeader, payload: &[u8], nodesize: u32) -> Option<ExtentRecord> {
+    if payload.len() < 24 {
+        return None;
+    }
+    let length = match header.item_type {
+        BTRFS_EXTENT_ITEM_KEY => header.offset,
+        BTRFS_METADATA_ITEM_KEY => u64::from(nodesize),
+        _ => return None,
+    };
+    let refs = read_u64_le(payload, 0)?;
+    let flags = read_u64_le(payload, 16)?;
+    let kind = if flags & BTRFS_EXTENT_FLAG_DATA != 0 {
+        ExtentKind::Data
+    } else if flags & BTRFS_EXTENT_FLAG_TREE_BLOCK != 0 {
+        ExtentKind::Metadata
+    } else {
+        return None;
+    };
+    Some(ExtentRecord { kind, length, refs })
+}
+
+/// Advances an extent-tree search key strictly past `last.objectid` while
+/// resetting `min_type`/`max_type` and `min_offset`/`max_offset`. Component-wise
+/// filtering in `BTRFS_IOC_TREE_SEARCH*` would otherwise skip subsequent
+/// extents whose length or skinny-metadata level is below `last.offset`.
+fn advance_extent_search_key(key: &mut BtrfsSearchKey, last: SearchHeader) -> bool {
+    if last.objectid == u64::MAX {
+        return false;
+    }
+    key.min_objectid = last.objectid + 1;
+    key.min_type = BTRFS_EXTENT_ITEM_KEY;
+    key.max_type = BTRFS_METADATA_ITEM_KEY;
+    key.min_offset = 0;
+    key.max_offset = u64::MAX;
+    true
+}
+
+fn next_search_v2_buf_size(current: usize, needed: u64) -> Result<usize, BtrfsExtentError> {
+    let needed = usize::try_from(needed).map_err(|_| BtrfsExtentError::ExtentTreeTooLarge)?;
+    if needed <= current || needed > EXTENT_SEARCH_MAX_BUF {
+        return Err(BtrfsExtentError::ExtentTreeTooLarge);
+    }
+    Ok(needed)
+}
+
+fn map_extent_path_error(err: io::Error) -> BtrfsExtentError {
+    match err.raw_os_error() {
+        Some(libc::EPERM | libc::EACCES) => BtrfsExtentError::PermissionDenied,
+        _ => BtrfsExtentError::Io(err),
+    }
+}
+
+fn map_extent_ioctl_error(err: io::Error) -> BtrfsExtentError {
+    match err.raw_os_error() {
+        Some(libc::EPERM | libc::EACCES) => BtrfsExtentError::PermissionDenied,
+        Some(libc::ENOTTY | libc::EOPNOTSUPP) => BtrfsExtentError::NotBtrfs,
+        Some(libc::EOVERFLOW) => BtrfsExtentError::ExtentTreeTooLarge,
+        _ => BtrfsExtentError::Io(err),
+    }
+}
+
+/// Walks `BTRFS_EXTENT_ITEM_KEY` and `BTRFS_METADATA_ITEM_KEY` pages up to
+/// `MAX_EXTENT_SEARCH_BATCHES`, failing closed with `ExtentTreeTooLarge` if
+/// items remain on the exhaustion probe batch.
+fn collect_extent_report(
+    nodesize: u32,
+    mut fetch_batch: impl FnMut(&mut BtrfsSearchKey) -> Result<SearchBatch, BtrfsExtentError>,
+) -> Result<ExtentReport, BtrfsExtentError> {
+    let mut key = BtrfsSearchKey {
+        tree_id: BTRFS_EXTENT_TREE_OBJECTID,
+        min_objectid: 0,
+        max_objectid: u64::MAX,
+        min_type: BTRFS_EXTENT_ITEM_KEY,
+        max_type: BTRFS_METADATA_ITEM_KEY,
+        min_offset: 0,
+        max_offset: u64::MAX,
+        min_transid: 0,
+        max_transid: u64::MAX,
+        nr_items: u32::MAX,
+        ..Default::default()
+    };
+    let mut report = ExtentReport {
+        fs_nodesize: nodesize,
+        ..Default::default()
+    };
+    let mut batch = 0usize;
+    loop {
+        let (items, last) = fetch_batch(&mut key)?;
+        if batch == MAX_EXTENT_SEARCH_BATCHES && !items.is_empty() {
+            return Err(BtrfsExtentError::ExtentTreeTooLarge);
+        }
+        let exhausted = items.is_empty()
+            || !last.is_some_and(|header| advance_extent_search_key(&mut key, header));
+        for (header, payload) in items {
+            if let Some(record) = decode_extent_item(header, &payload, nodesize) {
+                report.max_refs = report.max_refs.max(record.refs);
+                match record.kind {
+                    ExtentKind::Data => {
+                        report.data_extents = report.data_extents.saturating_add(1);
+                        report.data_total_bytes =
+                            report.data_total_bytes.saturating_add(record.length);
+                        let bucket = if record.refs > 1 {
+                            &mut report.data_shared_bytes
+                        } else {
+                            &mut report.data_exclusive_bytes
+                        };
+                        *bucket = bucket.saturating_add(record.length);
+                    }
+                    ExtentKind::Metadata => {
+                        report.metadata_extents = report.metadata_extents.saturating_add(1);
+                        report.metadata_total_bytes =
+                            report.metadata_total_bytes.saturating_add(record.length);
+                        let bucket = if record.refs > 1 {
+                            &mut report.metadata_shared_bytes
+                        } else {
+                            &mut report.metadata_exclusive_bytes
+                        };
+                        *bucket = bucket.saturating_add(record.length);
+                    }
+                }
+            }
+        }
+        if exhausted {
+            return Ok(report);
+        }
+        batch += 1;
+    }
+}
+
+#[cfg(not(tarpaulin_include))]
+fn query_fs_nodesize_fd(file: &std::fs::File) -> Result<u32, BtrfsExtentError> {
+    use std::os::unix::io::AsRawFd;
+    let mut info = std::mem::MaybeUninit::<BtrfsFsInfoArgs>::zeroed();
+    let ret = unsafe { libc::ioctl(file.as_raw_fd(), BTRFS_IOC_FS_INFO, info.as_mut_ptr()) };
+    if ret < 0 {
+        return Err(map_extent_ioctl_error(io::Error::last_os_error()));
+    }
+    // SAFETY: `BTRFS_IOC_FS_INFO` initializes all fields on success.
+    Ok(unsafe { info.assume_init() }.nodesize)
+}
+
+#[cfg(not(tarpaulin_include))]
+fn check_extent_tree_supported_fd(file: &std::fs::File) -> Result<(), BtrfsExtentError> {
+    use std::os::unix::io::AsRawFd;
+    let mut features = BtrfsFeatureFlags::default();
+    let ret = unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            BTRFS_IOC_GET_FEATURES,
+            &mut features as *mut BtrfsFeatureFlags,
+        )
+    };
+    if ret < 0 {
+        return Err(map_extent_ioctl_error(io::Error::last_os_error()));
+    }
+    if features.incompat_flags & BTRFS_FEATURE_INCOMPAT_EXTENT_TREE_V2 != 0 {
+        return Err(BtrfsExtentError::UnsupportedExtentTreeV2);
+    }
+    Ok(())
+}
+
+#[cfg(not(tarpaulin_include))]
+fn tree_search_v2_extent_fd(
+    file: &std::fs::File,
+    key: &mut BtrfsSearchKey,
+) -> Result<SearchBatch, BtrfsExtentError> {
+    use std::os::unix::io::AsRawFd;
+    let mut buf_size = EXTENT_SEARCH_INITIAL_BUF;
+    let mut retried = false;
+    loop {
+        let total_bytes = SEARCH_ARGS_V2_HEADER_SIZE + buf_size;
+        let mut backing = vec![0u64; total_bytes.div_ceil(8)];
+        let header = BtrfsSearchArgsV2Header {
+            key: *key,
+            buf_size: buf_size as u64,
+        };
+        let raw =
+            unsafe { std::slice::from_raw_parts_mut(backing.as_mut_ptr() as *mut u8, total_bytes) };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                &header as *const BtrfsSearchArgsV2Header as *const u8,
+                raw.as_mut_ptr(),
+                SEARCH_ARGS_V2_HEADER_SIZE,
+            );
+        }
+        let fd = file.as_raw_fd();
+        let ptr = backing.as_mut_ptr() as *mut libc::c_void;
+        let res = retry_on_interrupted(|| {
+            let ret = unsafe { libc::ioctl(fd, BTRFS_IOC_TREE_SEARCH_V2, ptr) };
+            if ret < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(ret)
+            }
+        });
+        let out_raw =
+            unsafe { std::slice::from_raw_parts(backing.as_ptr() as *const u8, total_bytes) };
+        let out_header =
+            unsafe { std::ptr::read_unaligned(out_raw.as_ptr() as *const BtrfsSearchArgsV2Header) };
+        match res {
+            Ok(_) => {
+                *key = out_header.key;
+                let (items, last) = parse_qgroup_search_buffer(
+                    &out_raw[SEARCH_ARGS_V2_HEADER_SIZE..],
+                    out_header.key.nr_items,
+                );
+                let owned = items
+                    .into_iter()
+                    .map(|(header, payload)| (header, payload.to_vec()))
+                    .collect();
+                return Ok((owned, last));
+            }
+            Err(err) if err.raw_os_error() == Some(libc::EOVERFLOW) && !retried => {
+                buf_size = next_search_v2_buf_size(buf_size, out_header.buf_size)?;
+                retried = true;
+            }
+            Err(err) => return Err(map_extent_ioctl_error(err)),
+        }
+    }
+}
+
+/// Walk the Btrfs extent tree (`BTRFS_EXTENT_TREE_OBJECTID`) to report
+/// filesystem-wide exclusive (`refs <= 1`) vs shared (`refs > 1`) data and
+/// metadata extents without requiring Btrfs quotas (qgroups). Requires
+/// `CAP_SYS_ADMIN` (typically root).
+#[cfg(not(tarpaulin_include))]
+pub fn query_btrfs_extents(path: &Path) -> Result<ExtentReport, BtrfsExtentError> {
+    let canonical = path.canonicalize().map_err(map_extent_path_error)?;
+    if !is_btrfs(&canonical) {
+        return Err(BtrfsExtentError::NotBtrfs);
+    }
+    let dir = open_btrfs_dir(&canonical).map_err(map_extent_path_error)?;
+    check_extent_tree_supported_fd(&dir)?;
+    let nodesize = query_fs_nodesize_fd(&dir)?;
+    collect_extent_report(nodesize, |key| tree_search_v2_extent_fd(&dir, key))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1211,6 +1583,248 @@ mod tests {
                 }
             }
             let _ = std::fs::remove_dir_all(&scratch);
+        }
+    }
+
+    #[test]
+    fn extent_decoders_key_advance_errors_and_collection() {
+        let make_extent = |refs: u64, flags: u64| {
+            let mut out = Vec::new();
+            push_le64(&mut out, refs);
+            push_le64(&mut out, 7); // generation
+            push_le64(&mut out, flags);
+            out
+        };
+        let data_excl = SearchHeader {
+            transid: 1,
+            objectid: 1000,
+            offset: 4096,
+            item_type: BTRFS_EXTENT_ITEM_KEY,
+            len: 24,
+        };
+        let data_shared = SearchHeader {
+            objectid: 6000,
+            offset: 8192,
+            ..data_excl
+        };
+        let skinny_meta = SearchHeader {
+            objectid: 16000,
+            offset: 0, // tree level, not byte length
+            item_type: BTRFS_METADATA_ITEM_KEY,
+            ..data_excl
+        };
+        let meta_shared = SearchHeader {
+            objectid: 32000,
+            offset: 1,
+            item_type: BTRFS_METADATA_ITEM_KEY,
+            ..data_excl
+        };
+        assert_eq!(
+            decode_extent_item(data_excl, &make_extent(1, BTRFS_EXTENT_FLAG_DATA), 16384),
+            Some(ExtentRecord {
+                kind: ExtentKind::Data,
+                length: 4096,
+                refs: 1,
+            })
+        );
+        assert_eq!(
+            decode_extent_item(
+                skinny_meta,
+                &make_extent(1, BTRFS_EXTENT_FLAG_TREE_BLOCK),
+                16384
+            ),
+            Some(ExtentRecord {
+                kind: ExtentKind::Metadata,
+                length: 16384,
+                refs: 1,
+            })
+        );
+        // Short payload, unknown item type, and unflagged payload return None.
+        assert_eq!(decode_extent_item(data_excl, &[0u8; 8], 16384), None);
+        assert_eq!(
+            decode_extent_item(
+                SearchHeader {
+                    item_type: 999,
+                    ..data_excl
+                },
+                &make_extent(1, BTRFS_EXTENT_FLAG_DATA),
+                16384
+            ),
+            None
+        );
+        assert_eq!(
+            decode_extent_item(data_excl, &make_extent(1, 0), 16384),
+            None
+        );
+
+        // Key advancement always resets type/offset bounds for component-wise kernel search.
+        let mut key = BtrfsSearchKey {
+            min_offset: 99999,
+            max_offset: 100,
+            ..Default::default()
+        };
+        assert!(advance_extent_search_key(&mut key, skinny_meta));
+        assert_eq!(
+            (
+                key.min_objectid,
+                key.min_type,
+                key.max_type,
+                key.min_offset,
+                key.max_offset
+            ),
+            (
+                16001,
+                BTRFS_EXTENT_ITEM_KEY,
+                BTRFS_METADATA_ITEM_KEY,
+                0,
+                u64::MAX
+            )
+        );
+        assert!(!advance_extent_search_key(
+            &mut key,
+            SearchHeader {
+                objectid: u64::MAX,
+                ..skinny_meta
+            }
+        ));
+
+        // EOVERFLOW buffer growth helper bounds.
+        assert_eq!(next_search_v2_buf_size(64, 128).unwrap(), 128);
+        assert!(matches!(
+            next_search_v2_buf_size(128, 64),
+            Err(BtrfsExtentError::ExtentTreeTooLarge)
+        ));
+        assert!(matches!(
+            next_search_v2_buf_size(64, (EXTENT_SEARCH_MAX_BUF as u64) + 1),
+            Err(BtrfsExtentError::ExtentTreeTooLarge)
+        ));
+
+        // Error mappings and Display output.
+        for (errno, expected) in [
+            (libc::EPERM, "CAP_SYS_ADMIN"),
+            (libc::EACCES, "CAP_SYS_ADMIN"),
+            (libc::ENOTTY, "not on a Btrfs"),
+            (libc::EOPNOTSUPP, "not on a Btrfs"),
+            (libc::EOVERFLOW, "exceeded"),
+            (libc::EIO, "walk failed"),
+        ] {
+            let err = map_extent_ioctl_error(io::Error::from_raw_os_error(errno));
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+        assert!(matches!(
+            map_extent_path_error(io::Error::from_raw_os_error(libc::EACCES)),
+            BtrfsExtentError::PermissionDenied
+        ));
+        assert!(matches!(
+            map_extent_path_error(io::Error::from_raw_os_error(libc::ENOENT)),
+            BtrfsExtentError::Io(_)
+        ));
+        assert!(BtrfsExtentError::UnsupportedExtentTreeV2
+            .to_string()
+            .contains("v2"));
+        assert!(BtrfsExtentError::NotBtrfs.to_string().contains("Btrfs"));
+
+        // Multi-batch collection aggregates data/metadata exclusive vs shared and ignores unknown items.
+        let mut step = 0;
+        let report = collect_extent_report(16384, |_| {
+            step += 1;
+            match step {
+                1 => Ok((
+                    vec![
+                        (data_excl, make_extent(1, BTRFS_EXTENT_FLAG_DATA)),
+                        (data_shared, make_extent(3, BTRFS_EXTENT_FLAG_DATA)),
+                        (
+                            SearchHeader {
+                                item_type: 999,
+                                ..data_excl
+                            },
+                            make_extent(9, BTRFS_EXTENT_FLAG_DATA),
+                        ),
+                    ],
+                    Some(data_shared),
+                )),
+                2 => Ok((
+                    vec![
+                        (skinny_meta, make_extent(1, BTRFS_EXTENT_FLAG_TREE_BLOCK)),
+                        (meta_shared, make_extent(2, BTRFS_EXTENT_FLAG_TREE_BLOCK)),
+                    ],
+                    Some(meta_shared),
+                )),
+                _ => Ok((Vec::new(), None)),
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            report,
+            ExtentReport {
+                fs_nodesize: 16384,
+                data_extents: 2,
+                data_total_bytes: 12288,
+                data_exclusive_bytes: 4096,
+                data_shared_bytes: 8192,
+                metadata_extents: 2,
+                metadata_total_bytes: 32768,
+                metadata_exclusive_bytes: 16384,
+                metadata_shared_bytes: 16384,
+                max_refs: 3,
+            }
+        );
+
+        // Exact batch limit succeeds when probe batch is empty; nonempty probe fails closed.
+        let mut exact_calls = 0usize;
+        let exact = collect_extent_report(16384, |_| {
+            let idx = exact_calls;
+            exact_calls += 1;
+            if idx == MAX_EXTENT_SEARCH_BATCHES {
+                return Ok((Vec::new(), None));
+            }
+            let h = SearchHeader {
+                objectid: idx as u64,
+                ..data_excl
+            };
+            Ok((vec![(h, make_extent(1, BTRFS_EXTENT_FLAG_DATA))], Some(h)))
+        })
+        .unwrap();
+        assert_eq!(exact.data_extents, MAX_EXTENT_SEARCH_BATCHES as u64);
+
+        let mut overflow_calls = 0u64;
+        let overflow = collect_extent_report(16384, |_| {
+            let idx = overflow_calls;
+            overflow_calls += 1;
+            let h = SearchHeader {
+                objectid: idx,
+                ..data_excl
+            };
+            Ok((vec![(h, make_extent(1, BTRFS_EXTENT_FLAG_DATA))], Some(h)))
+        });
+        assert!(matches!(
+            overflow,
+            Err(BtrfsExtentError::ExtentTreeTooLarge)
+        ));
+    }
+
+    #[cfg(not(tarpaulin_include))]
+    #[test]
+    fn query_btrfs_extents_rejects_non_btrfs_and_handles_unprivileged_btrfs() {
+        assert!(matches!(
+            query_btrfs_extents(Path::new("/nonexistent-ghostdu-btrfs-extents")),
+            Err(BtrfsExtentError::Io(_))
+        ));
+        assert!(matches!(
+            query_btrfs_extents(Path::new("/proc")),
+            Err(BtrfsExtentError::NotBtrfs)
+        ));
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        if is_btrfs(dir) {
+            let res = query_btrfs_extents(dir);
+            if unsafe { libc::geteuid() } != 0 {
+                assert!(matches!(res, Err(BtrfsExtentError::PermissionDenied)));
+            } else {
+                assert!(matches!(
+                    res,
+                    Ok(_) | Err(BtrfsExtentError::UnsupportedExtentTreeV2)
+                ));
+            }
         }
     }
 }

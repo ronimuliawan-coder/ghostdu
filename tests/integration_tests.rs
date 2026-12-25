@@ -2024,3 +2024,29 @@ fn cli_delete_enforces_yes_skips_trash_and_deletes_verified_targets() {
     assert!(bare_log.exists());
     assert!(recheck_dir.exists());
 }
+
+#[test]
+fn cli_btrfs_extents_conflicts_and_json_errors() {
+    use std::process::Command;
+    let bin = env!("CARGO_BIN_EXE_ghostdu");
+
+    for args in [
+        &["--btrfs-extents", "--btrfs-qgroups", "/proc"][..],
+        &["--btrfs-extents", "--plan", "/proc"][..],
+        &["--btrfs-extents", "--delete", "--yes", "/proc"][..],
+    ] {
+        let out = Command::new(bin).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+    }
+
+    let non_btrfs = Command::new(bin)
+        .args(["--btrfs-extents", "--json", "/proc"])
+        .output()
+        .unwrap();
+    assert_eq!(non_btrfs.status.code(), Some(1));
+    let parsed: serde_json::Value = serde_json::from_slice(&non_btrfs.stdout).unwrap();
+    assert_eq!(parsed["schema_version"], 1);
+    assert_eq!(parsed["mode"], "btrfs_extents");
+    assert_eq!(parsed["exit_code"], 1);
+    assert!(parsed["error"].as_str().unwrap().contains("Btrfs"));
+}

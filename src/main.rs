@@ -80,8 +80,12 @@ struct Cli {
     cow: bool,
 
     /// Query Btrfs subvolume and qgroup exclusive/shared space (requires CAP_SYS_ADMIN and enabled quotas)
-    #[arg(long, conflicts_with_all = ["export", "import", "plan", "trash", "delete", "yes"])]
+    #[arg(long, conflicts_with_all = ["export", "import", "plan", "trash", "delete", "yes", "btrfs_extents"])]
     btrfs_qgroups: bool,
+
+    /// Walk the Btrfs extent tree for filesystem-wide CoW accounting without qgroups (requires CAP_SYS_ADMIN)
+    #[arg(long, conflicts_with_all = ["export", "import", "plan", "trash", "delete", "yes", "btrfs_qgroups"])]
+    btrfs_extents: bool,
 
     /// Initial sort order
     #[arg(long, value_enum, value_name = "MODE")]
@@ -95,7 +99,7 @@ struct Cli {
     #[arg(long, value_name = "FILE", conflicts_with = "export")]
     import: Option<PathBuf>,
 
-    /// Emit machine-readable JSON to stdout (summary, --import, --plan, --trash, --delete, or --btrfs-qgroups)
+    /// Emit machine-readable JSON to stdout (summary, --import, --plan, --trash, --delete, --btrfs-qgroups, or --btrfs-extents)
     #[arg(long, conflicts_with = "export")]
     json: bool,
 
@@ -213,13 +217,14 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             || cli.trash
             || cli.delete
             || cli.yes
-            || cli.btrfs_qgroups)
+            || cli.btrfs_qgroups
+            || cli.btrfs_extents)
     {
         return Ok(emit_cli_error(
             cli.json,
             "diff",
             2,
-            "Cannot combine diff with --export, --import, --plan, --json, --trash, --delete, --yes, or --btrfs-qgroups",
+            "Cannot combine diff with --export, --import, --plan, --json, --trash, --delete, --yes, --btrfs-qgroups, or --btrfs-extents",
         ));
     }
 
@@ -270,6 +275,10 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
 
     if cli.btrfs_qgroups {
         return run_btrfs_qgroups(&target_path, cli.json);
+    }
+
+    if cli.btrfs_extents {
+        return run_btrfs_extents(&target_path, cli.json);
     }
 
     if cli.json {
@@ -1212,6 +1221,120 @@ fn build_btrfs_qgroups_json(
     serde_json::to_string(&payload).expect("btrfs qgroups JSON serialization cannot fail")
 }
 
+#[derive(serde::Serialize)]
+struct ExtentTotalsJson {
+    extents: u64,
+    total_bytes: u64,
+    exclusive_bytes: u64,
+    shared_bytes: u64,
+}
+
+#[derive(serde::Serialize)]
+struct BtrfsExtentsReportJson {
+    schema_version: u32,
+    tool_version: &'static str,
+    mode: &'static str,
+    scope: &'static str,
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path_bytes: Option<Vec<u8>>,
+    fs_nodesize: u32,
+    data: ExtentTotalsJson,
+    metadata: ExtentTotalsJson,
+    max_refs: u64,
+}
+
+fn format_btrfs_extents_text(
+    path: &std::path::Path,
+    report: &ghostdu::fs::btrfs::ExtentReport,
+) -> String {
+    let mut out = String::new();
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out.push_str(&format!(
+        "  ⛁ BTRFS EXTENT-TREE ACCOUNTING (filesystem-wide): {}\n",
+        sanitize_control_chars(&path.to_string_lossy())
+    ));
+    out.push_str(&format!(
+        "  Node size: {} | Max refs: {} | Note: refs > 1 includes snapshots and intra-subvolume reflinks\n",
+        format_size(u64::from(report.fs_nodesize)),
+        report.max_refs,
+    ));
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out.push_str(&format!(
+        "  {:<10} {:<10} {:<12} {:<12} {:<12}\n",
+        "KIND", "EXTENTS", "TOTAL", "EXCLUSIVE", "SHARED"
+    ));
+    out.push_str(&format!(
+        "  {:<10} {:<10} {:<12} {:<12} {:<12}\n",
+        "data",
+        report.data_extents,
+        format_size(report.data_total_bytes),
+        format_size(report.data_exclusive_bytes),
+        format_size(report.data_shared_bytes),
+    ));
+    out.push_str(&format!(
+        "  {:<10} {:<10} {:<12} {:<12} {:<12}\n",
+        "metadata",
+        report.metadata_extents,
+        format_size(report.metadata_total_bytes),
+        format_size(report.metadata_exclusive_bytes),
+        format_size(report.metadata_shared_bytes),
+    ));
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out
+}
+
+fn build_btrfs_extents_json(
+    path: &std::path::Path,
+    report: &ghostdu::fs::btrfs::ExtentReport,
+) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let payload = BtrfsExtentsReportJson {
+        schema_version: CLI_JSON_SCHEMA_VERSION,
+        tool_version: env!("CARGO_PKG_VERSION"),
+        mode: "btrfs_extents",
+        scope: "filesystem",
+        path: path.to_string_lossy().into_owned(),
+        path_bytes: non_utf8_bytes(path.as_os_str().as_bytes()),
+        fs_nodesize: report.fs_nodesize,
+        data: ExtentTotalsJson {
+            extents: report.data_extents,
+            total_bytes: report.data_total_bytes,
+            exclusive_bytes: report.data_exclusive_bytes,
+            shared_bytes: report.data_shared_bytes,
+        },
+        metadata: ExtentTotalsJson {
+            extents: report.metadata_extents,
+            total_bytes: report.metadata_total_bytes,
+            exclusive_bytes: report.metadata_exclusive_bytes,
+            shared_bytes: report.metadata_shared_bytes,
+        },
+        max_refs: report.max_refs,
+    };
+    serde_json::to_string(&payload).expect("btrfs extents JSON serialization cannot fail")
+}
+
+#[cfg(not(tarpaulin_include))]
+fn run_btrfs_extents(
+    path: &std::path::Path,
+    as_json: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    match ghostdu::fs::btrfs::query_btrfs_extents(path) {
+        Ok(report) => {
+            if as_json {
+                println!("{}", build_btrfs_extents_json(path, &report));
+            } else {
+                print!("{}", format_btrfs_extents_text(path, &report));
+            }
+            Ok(0)
+        }
+        Err(err) => report_or_err(as_json, "btrfs_extents", 1, err.to_string()),
+    }
+}
+
 #[cfg(not(tarpaulin_include))]
 fn run_btrfs_qgroups(
     path: &std::path::Path,
@@ -1361,6 +1484,8 @@ fn cli_mode(cli: &Cli) -> &'static str {
         "plan"
     } else if cli.btrfs_qgroups {
         "btrfs_qgroups"
+    } else if cli.btrfs_extents {
+        "btrfs_extents"
     } else {
         "summary"
     }
@@ -2907,6 +3032,51 @@ mod cli_tests {
             cli_mode(&parse(&["ghostdu", "--btrfs-qgroups", "--json", "/home"])),
             "btrfs_qgroups"
         );
+
+        let extent_report = ghostdu::fs::btrfs::ExtentReport {
+            fs_nodesize: 16384,
+            data_extents: 10,
+            data_total_bytes: 12288,
+            data_exclusive_bytes: 4096,
+            data_shared_bytes: 8192,
+            metadata_extents: 2,
+            metadata_total_bytes: 32768,
+            metadata_exclusive_bytes: 16384,
+            metadata_shared_bytes: 16384,
+            max_refs: 3,
+        };
+        let extent_text = format_btrfs_extents_text(raw_path, &extent_report);
+        assert!(extent_text.contains("BTRFS EXTENT-TREE ACCOUNTING"));
+        assert!(extent_text.contains("data"));
+        assert!(extent_text.contains("metadata"));
+        assert!(extent_text.contains("Max refs: 3"));
+        let extent_json = build_btrfs_extents_json(raw_path, &extent_report);
+        let extent_val: serde_json::Value = serde_json::from_str(&extent_json).unwrap();
+        assert_eq!(extent_val["schema_version"], 1);
+        assert_eq!(extent_val["mode"], "btrfs_extents");
+        assert_eq!(extent_val["scope"], "filesystem");
+        assert!(extent_val.get("path_bytes").is_some());
+        assert_eq!(extent_val["data"]["shared_bytes"], 8192);
+        assert_eq!(extent_val["metadata"]["total_bytes"], 32768);
+        assert_eq!(extent_val["max_refs"], 3);
+        assert_eq!(
+            cli_mode(&parse(&["ghostdu", "--btrfs-extents", "--json", "/home"])),
+            "btrfs_extents"
+        );
+        assert_eq!(
+            run(parse(&["ghostdu", "--btrfs-extents", "--json", "/proc"])).unwrap(),
+            1
+        );
+        for conflict in [
+            &["ghostdu", "--btrfs-extents", "--btrfs-qgroups", "/home"][..],
+            &["ghostdu", "--btrfs-extents", "--plan", "/home"][..],
+            &["ghostdu", "--btrfs-extents", "--delete", "--yes", "/home"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(conflict).is_err(),
+                "expected conflict for {conflict:?}"
+            );
+        }
     }
 
     #[test]
@@ -3424,6 +3594,7 @@ mod pty_session_tests {
                 apparent_size: false,
                 cow: false,
                 btrfs_qgroups: false,
+                btrfs_extents: false,
                 sort: None,
                 export: None,
                 import: None,
@@ -3536,6 +3707,7 @@ mod interactive_driver_tests {
                 apparent_size: false,
                 cow: false,
                 btrfs_qgroups: false,
+                btrfs_extents: false,
                 sort: None,
                 export: None,
                 import: None,
