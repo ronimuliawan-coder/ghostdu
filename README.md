@@ -7,7 +7,7 @@
 
 **Find out what's eating your Linux disk space — and clean it up without guessing what's safe to delete.**
 
-Most disk analyzers hand you a giant tree of folders and wish you luck. `ghostdu` runs in your terminal, points out the junk in plain view, flags the stuff you should double-check, and refuses to delete critical system files. It starts in one command, takes up about 2.2 MiB, and sends cleaned files to your normal Trash so you can undo mistakes.
+Most disk analyzers hand you a giant tree of folders and wish you luck. `ghostdu` runs in your terminal, points out the junk in plain view, flags the stuff you should double-check, and refuses to delete critical system files. It starts in one command, takes up about 2.2 MiB, and defaults to your normal Trash so you can undo mistakes (permanent delete is always opt-in via `d` or `--delete --yes`).
 
 ![ghostdu Explorer showing color-coded safety tiers, category badges, and proportional usage bars](assets/explorer.png)
 
@@ -17,7 +17,7 @@ Most disk analyzers hand you a giant tree of folders and wish you luck. `ghostdu
 
 - **No mystery folders:** Spot browser caches, old logs, package downloads, app runtimes, `node_modules`, AI models, VM images, and Docker bloat with simple labels.
 - **Safer by default:** Color-coded dots tell you what is usually safe to clear, what deserves a second look, what is personal, and what is hands-off.
-- **Trash instead of panic:** Send files straight to your desktop Wastebin (Dolphin, Nautilus, Thunar, or `trash-cli`) instead of deleting them forever.
+- **Trash instead of panic:** Send files straight to your desktop Wastebin (Dolphin, Nautilus, Thunar, or `trash-cli`) when you want to undo mistakes, or use permanent delete when you're sure.
 - **Finds hidden "ghost" space:** Shows files you already deleted that a running app is still holding open — plus Docker leftovers — in one side panel.
 - **Fast and tiny:** Scans a 56.33 GiB / 874.2k-item home folder in **0.54–0.57 s warm** (1.48 s cold) using 212.4 MiB RAM on NVMe Btrfs *(measured 2026-12-08 on v0.2.0)*.
 
@@ -90,7 +90,7 @@ ghostdu /          # scan your whole system
 | `Backspace` / `←` / `h` | Go back up |
 | `Space` | Select or unselect an item (`a` toggles all visible) |
 | `t` or `w` | Move to Trash / Wastebin |
-| `d` | Delete permanently (always asks first) |
+| `d` / `D` | Delete permanently (always asks first) |
 | `c` | Show only 🟢 **SAFE** items |
 | `J` | Open the System Janitor checklist |
 | `T` | Show the 50 largest files |
@@ -99,9 +99,28 @@ ghostdu /          # scan your whole system
 | `s` | Change sort order (size, name, items, age) |
 | `i` | Inspect full file details |
 | `?` | Show every keyboard shortcut |
-| `q` | Quit |
+| `q` / `Ctrl+C` | Quit |
 
-*Other handy keys:* `G` cycles ghost filter, `m` shows files untouched for 180+ days, `A` switches apparent vs disk size, `r`/`R` refreshes, `o` opens with your desktop app, `y` copies the path, `!` opens a shell here, `1`/`2`/`p`/`K` work inside the Ghost inspector.
+<details>
+<summary><b>More shortcuts</b></summary>
+
+| Key | Action |
+| :--- | :--- |
+| `PgDn` / `PgUp` | Page down / up |
+| `Home` / `End` | Jump to top / bottom |
+| `\` / `~` | Jump to `/` / home directory |
+| `G` | Cycle ghost filter (*All* → *Hide Ghost* → *Ghost ONLY*) |
+| `m` | Toggle stale-only filter (items untouched ≥ 180 days) |
+| `A` | Toggle apparent size vs disk usage |
+| `r` / `R` / `F5` | Refresh current folder / rescan entire tree |
+| `o` | Open highlighted path with desktop handler (`xdg-open`) |
+| `y` | Copy highlighted path to clipboard |
+| `!` | Open `$SHELL` in current directory, rescan on exit |
+| `1` / `2` | Switch Ghost Inspector tab (Docker vs Deleted-open files) |
+| `p` | Prune Docker dangling resources (Ghost Inspector) |
+| `K` | Terminate process holding deleted-open file (Ghost Inspector Tab 2) |
+
+</details>
 
 ---
 
@@ -114,7 +133,7 @@ ghostdu --summary ~                 # readable text report (auto-enabled when pi
 ghostdu --json ~                    # machine-readable summary (schema_version: 1)
 ghostdu --plan ~                    # preview safe cleanup items — changes nothing
 ghostdu --trash --yes ~             # move planned safe items to Trash
-ghostdu --delete --yes ~            # permanently delete planned safe items (skips Trash)
+ghostdu --delete --yes ~            # permanently delete planned safe items (skips Trash contents & partial scans)
 ```
 
 Snapshots and extra tools:
@@ -157,7 +176,7 @@ High-impact disk consumers across Linux desktop and developer setups are automat
 
 ## Development & Security
 
-- Run `cargo test` for the test suite (352 unit/integration tests + 2 environment-gated ignored tests; 100.00% line coverage via `cargo tarpaulin`).
+- Run `cargo test` for the test suite (unit and integration tests, plus environment-gated ignored tests; 100.00% line coverage enforced in CI via `cargo tarpaulin`).
 - Safety model, Linux kernel requirements, and Trash recovery: [SAFETY.md](SAFETY.md).
 - Reporting a security issue: [SECURITY.md](SECURITY.md).
 - Release history: [CHANGELOG.md](CHANGELOG.md).
