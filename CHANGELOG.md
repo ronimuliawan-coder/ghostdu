@@ -45,6 +45,11 @@ request as the change (and keep the local developer QA checklist in sync).
   `https://cyclonedx.org/bom` SBOM attestation for tagged release archives in
   `.github/workflows/release.yml`. (#51)
 
+### Fixed
+
+- Stabilized the clipboard cumulative UI-budget test by injecting a deterministic monotonic clock
+  instead of relying on wall-clock `sleep` timing under host load.
+
 ### Changed
 
 - Bare `target/` directories lacking a build-tool or cache marker (`Cargo.toml`, `pom.xml`,

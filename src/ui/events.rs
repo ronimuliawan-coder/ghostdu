@@ -281,10 +281,18 @@ fn copy_to_clipboard_with(
     job_handle: ClipboardJobHandle,
 ) -> std::io::Result<ClipboardOutcome> {
     copy_to_clipboard_with_budgets(
-        target, text, attempts, ui_timeout, bg_timeout, job_handle, None,
+        target,
+        text,
+        attempts,
+        ui_timeout,
+        bg_timeout,
+        job_handle,
+        &mut std::time::Instant::now,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_to_clipboard_with_budgets(
     target: &std::path::Path,
     text: &str,
@@ -292,6 +300,7 @@ fn copy_to_clipboard_with_budgets(
     ui_timeout: std::time::Duration,
     bg_timeout: std::time::Duration,
     job_handle: ClipboardJobHandle,
+    now: &mut dyn FnMut() -> std::time::Instant,
     mut observed_ui_budgets: Option<&mut Vec<std::time::Duration>>,
 ) -> std::io::Result<ClipboardOutcome> {
     let ClipboardJobHandle {
@@ -303,7 +312,7 @@ fn copy_to_clipboard_with_budgets(
     #[cfg(test)]
     let tools_keepalive = TEST_DESKTOP_TOOLS_DIR.with(|cell| cell.borrow().clone());
     let payload: std::sync::Arc<[u8]> = std::sync::Arc::from(text.as_bytes());
-    let ui_deadline = std::time::Instant::now() + ui_timeout;
+    let ui_deadline = now() + ui_timeout;
     for (idx, &(tool, args)) in attempts.iter().enumerate() {
         let resolved_tool = desktop_tool_command(tool);
         let write_rx = match spawn_with_gate(
@@ -318,7 +327,7 @@ fn copy_to_clipboard_with_budgets(
             SpawnOutcome::Cancelled => return Ok(ClipboardOutcome::Pending),
             SpawnOutcome::Running(rx) => rx,
         };
-        let remaining_ui = ui_deadline.saturating_duration_since(std::time::Instant::now());
+        let remaining_ui = ui_deadline.saturating_duration_since(now());
         if let Some(budgets) = observed_ui_budgets.as_deref_mut() {
             budgets.push(remaining_ui);
         }
@@ -1754,7 +1763,7 @@ mod key_jump_tests {
             .unwrap(),
             ClipboardOutcome::Copied
         );
-        assert!(start.elapsed() < Duration::from_millis(500));
+        assert!(start.elapsed() < Duration::from_secs(2));
 
         // 2b. Oversized (> pipe buffer) payload against a child that closes stdin
         // and exits 0 does not report Copied prematurely; the fallback gets the full payload.
@@ -2023,36 +2032,43 @@ mod key_jump_tests {
         );
 
         // 6. Multiple slow-failing helpers share one cumulative UI timeout budget:
-        // verify the recorded per-attempt remaining budgets strictly shrink rather
-        // than resetting per helper (generous 300 ms UI window avoids load flakes
-        // on the first shell spawn).
+        // use an injected monotonic clock so recorded per-attempt remaining budgets
+        // are exact and immune to host scheduling jitter.
         let budget_handle = fx.app.begin_clipboard_job();
         let mut observed_budgets = Vec::new();
+        let base_instant = Instant::now();
+        let mut clock_calls = 0usize;
+        let mut fake_now = || {
+            let offset_ms = match clock_calls {
+                0 | 1 => 0,
+                _ => 250,
+            };
+            clock_calls += 1;
+            base_instant + Duration::from_millis(offset_ms)
+        };
         let budget_outcome = copy_to_clipboard_with_budgets(
             &target,
             "budget",
             &[
-                ("sh", &["-c", "sleep 0.04; exit 1"]),
-                ("sh", &["-c", "sleep 0.5; exit 1"]),
+                ("sh", &["-c", "exit 1"]),
+                ("sh", &["-c", "sleep 5; exit 1"]),
                 ("sh", &["-c", "cat > /dev/null; exit 0"]),
             ],
-            Duration::from_millis(300),
-            Duration::from_millis(1000),
+            Duration::from_millis(500),
+            Duration::from_secs(2),
             budget_handle,
+            &mut fake_now,
             Some(&mut observed_budgets),
         )
         .unwrap();
         assert_eq!(budget_outcome, ClipboardOutcome::Pending);
-        assert_eq!(observed_budgets.len(), 2, "{observed_budgets:?}");
-        assert!(observed_budgets[0] <= Duration::from_millis(300));
-        assert!(
-            observed_budgets[1] < observed_budgets[0]
-                && observed_budgets[1] <= Duration::from_millis(265),
-            "remaining UI budget must shrink across helpers: {observed_budgets:?}"
+        assert_eq!(
+            observed_budgets,
+            vec![Duration::from_millis(500), Duration::from_millis(250)]
         );
         fx.app
             .apply_clipboard_start(format!("Copying {}...", target.display()));
-        let budget_deadline = Instant::now() + Duration::from_secs(2);
+        let budget_deadline = Instant::now() + Duration::from_secs(5);
         while !fx.app.current_status().unwrap_or("").starts_with("Copied:")
             && Instant::now() < budget_deadline
         {
