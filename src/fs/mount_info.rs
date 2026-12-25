@@ -226,10 +226,10 @@ pub fn get_detailed_item_info(
     let modified_str = meta
         .modified()
         .ok()
-        .map(|time| {
-            chrono::DateTime::<chrono::Utc>::from(time)
-                .with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M:%S")
+        .and_then(|time| jiff::Timestamp::try_from(time).ok())
+        .map(|ts| {
+            ts.to_zoned_datetime(jiff::tz::TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M:%S")
                 .to_string()
         })
         .unwrap_or("Unknown".to_string());
@@ -605,7 +605,7 @@ mod coverage_tests {
     fn pre_epoch_mtime_displays_exact_date() {
         // Noon UTC keeps the local date on 1960-01-01 in every inhabited
         // timezone. Set through libc (no GNU touch dependency); the expected
-        // date derives through chrono independently of the production path.
+        // date derives through jiff independently of the production path.
         const NOON_1960_UTC: i64 = -315576000;
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("old.txt");
@@ -625,13 +625,11 @@ mod coverage_tests {
             unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) },
             0
         );
-        let expected = chrono::DateTime::from_timestamp(NOON_1960_UTC, 0)
-            .map(|utc| {
-                utc.with_timezone(&chrono::Local)
-                    .format("%Y-%m-%d")
-                    .to_string()
-            })
-            .unwrap();
+        let expected = jiff::Timestamp::from_second(NOON_1960_UTC)
+            .unwrap()
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .strftime("%Y-%m-%d")
+            .to_string();
         let info = get_detailed_item_info(&file, 0, None, true).unwrap();
         assert!(
             info.modified_str.starts_with(&expected),

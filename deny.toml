@@ -10,9 +10,6 @@ all-features = true
 
 [advisories]
 yanked = "deny"
-ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained (not a CVE); track migration to jiff or time in a separate PR" },
-]
 
 [licenses]
 confidence-threshold = 0.8

@@ -641,7 +641,7 @@ fn move_prepared_with_hook(
     let moved: io::Result<()> = (|| {
         let mut metadata = File::from(metadata_fd);
         let encoded = encode_path(original);
-        let deletion_date = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S");
+        let deletion_date = jiff::ZonedDateTime::now().strftime("%Y-%m-%dT%H:%M:%S");
         let info_text = format!("[Trash Info]\nPath={encoded}\nDeletionDate={deletion_date}\n");
         metadata.write_all(info_text.as_bytes())?;
         metadata.sync_all()?;
@@ -925,7 +925,7 @@ mod tests {
             .lines()
             .find_map(|line| line.strip_prefix("DeletionDate="))
             .unwrap();
-        chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%dT%H:%M:%S").unwrap();
+        jiff::civil::DateTime::strptime("%Y-%m-%dT%H:%M:%S", date).unwrap();
     }
 
     #[test]
