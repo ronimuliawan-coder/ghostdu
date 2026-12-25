@@ -26,4 +26,4 @@ body:
     id: safety
     attributes:
       label: Safety / compatibility considerations
-      description: Does this affect deletion guardrails, Btrfs/Docker permissions, or `schema_version: 1` JSON output?
+      description: "Does this affect deletion guardrails, Btrfs/Docker permissions, or `schema_version: 1` JSON output?"
