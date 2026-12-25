@@ -34,6 +34,9 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ### Changed
 
+- `--plan` footer and JSON summary now break out `auto_trashable_bytes`, `manual_only_bytes`, and
+  `partial_bytes` alongside `trashable_bytes` and `trash_only_bytes`, matching what unattended
+  `--trash --yes` actually moves vs skips.
 - Updated `SECURITY.md` supported version table (`0.2.x`) and added CycloneDX SBOM and
   `gh attestation verify --predicate-type https://cyclonedx.org/bom` verification commands. (#51)
 
