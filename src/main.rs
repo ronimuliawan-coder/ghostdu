@@ -3080,6 +3080,215 @@ mod cli_tests {
     }
 
     #[test]
+    fn json_schema_v1_keys_are_frozen() {
+        use ghostdu::fs::btrfs::{
+            ExtentReport, QgroupEntry, QgroupReport, QgroupStatus, SubvolInfo,
+        };
+        use ghostdu::fs::{DeleteSafety, FileEntry, FsMountInfo, GhostKind};
+        use ghostdu::ghost::DockerDiskInfo;
+
+        fn keys(json: &str) -> Vec<String> {
+            let value: serde_json::Value = serde_json::from_str(json).unwrap();
+            assert_eq!(value["schema_version"], 1);
+            let mut out: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+            out.sort();
+            out
+        }
+
+        let root = FileEntry::new_dir("r", 1, 1, GhostKind::None, DeleteSafety::UserData);
+        let fs_info = FsMountInfo {
+            device: "/dev/sda1".to_string(),
+            mount_point: PathBuf::from("/"),
+            fs_type: "btrfs".to_string(),
+            total_bytes: 1,
+            used_bytes: 0,
+            free_bytes: 1,
+            avail_bytes: 1,
+            use_percent: 0.0,
+        };
+        let docker = DockerDiskInfo::default();
+        assert_eq!(
+            keys(&build_summary_json(
+                &root,
+                std::path::Path::new("/r"),
+                true,
+                Some(&fs_info),
+                Some(&docker),
+                Some(&[]),
+            )),
+            vec![
+                "apparent_size",
+                "children",
+                "deleted_open",
+                "disk_usage",
+                "docker",
+                "filesystem",
+                "is_complete",
+                "items_count",
+                "live",
+                "mode",
+                "reclaimable",
+                "root_path",
+                "safe_items",
+                "safe_reclaimable",
+                "schema_version",
+                "tool_version",
+            ]
+        );
+        assert_eq!(
+            keys(&build_summary_json(
+                &root,
+                std::path::Path::new("/r"),
+                false,
+                None,
+                None,
+                None,
+            )),
+            vec![
+                "apparent_size",
+                "children",
+                "disk_usage",
+                "is_complete",
+                "items_count",
+                "live",
+                "mode",
+                "reclaimable",
+                "root_path",
+                "safe_items",
+                "safe_reclaimable",
+                "schema_version",
+                "tool_version",
+            ]
+        );
+        assert_eq!(
+            keys(&build_plan_json(std::path::Path::new("/r"), true, &[])),
+            vec![
+                "auto_trashable_bytes",
+                "categories",
+                "dry_run",
+                "is_complete",
+                "manual_only_bytes",
+                "mode",
+                "partial_bytes",
+                "root_path",
+                "schema_version",
+                "tool_version",
+                "total_bytes",
+                "total_items",
+                "total_targets",
+                "trash_only_bytes",
+                "trashable_bytes",
+            ]
+        );
+        assert_eq!(
+            keys(&build_trash_json(
+                std::path::Path::new("/r"),
+                true,
+                &ghostdu::ops::trash::TrashResult::default(),
+                &[],
+                0,
+            )),
+            vec![
+                "dry_run",
+                "exit_code",
+                "failed",
+                "is_complete",
+                "mode",
+                "root_path",
+                "schema_version",
+                "skipped",
+                "succeeded",
+                "tool_version",
+                "warnings",
+            ]
+        );
+        assert_eq!(
+            keys(&build_delete_json(
+                std::path::Path::new("/r"),
+                true,
+                &ghostdu::ops::delete::DeleteResult::default(),
+                &[],
+                0,
+            )),
+            vec![
+                "dry_run",
+                "exit_code",
+                "failed",
+                "is_complete",
+                "mode",
+                "root_path",
+                "schema_version",
+                "skipped",
+                "succeeded",
+                "tool_version",
+            ]
+        );
+        let qreport = QgroupReport {
+            subvol: SubvolInfo {
+                treeid: 256,
+                name: "@home".to_string(),
+                parent_id: 5,
+                generation: 1,
+            },
+            status: QgroupStatus {
+                is_enabled: true,
+                is_inconsistent: false,
+                is_simple_mode: false,
+            },
+            entries: vec![QgroupEntry {
+                qgroupid: 256,
+                level: 0,
+                subvol_id: 256,
+                referenced_bytes: 0,
+                exclusive_bytes: 0,
+                shared_bytes: Some(0),
+            }],
+        };
+        assert_eq!(
+            keys(&build_btrfs_qgroups_json(
+                std::path::Path::new("/home"),
+                &qreport
+            )),
+            vec![
+                "entries",
+                "mode",
+                "path",
+                "schema_version",
+                "status",
+                "subvolume",
+                "tool_version",
+            ]
+        );
+        assert_eq!(
+            keys(&build_btrfs_extents_json(
+                std::path::Path::new("/home"),
+                &ExtentReport::default()
+            )),
+            vec![
+                "data",
+                "fs_nodesize",
+                "max_refs",
+                "metadata",
+                "mode",
+                "path",
+                "schema_version",
+                "scope",
+                "tool_version",
+            ]
+        );
+        assert_eq!(
+            keys(&build_error_json("diff", 2, "bad")),
+            vec![
+                "error",
+                "exit_code",
+                "mode",
+                "schema_version",
+                "tool_version",
+            ]
+        );
+    }
+
+    #[test]
     fn run_rejects_missing_path() {
         let cli = parse(&["ghostdu", "/definitely/not/here-12345"]);
         assert!(run(cli).is_err());

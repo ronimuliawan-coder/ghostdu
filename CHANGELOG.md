@@ -17,6 +17,9 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ### Added
 
+- Frozen `schema_version: 1` CLI JSON specification in `JSON_SCHEMA.md` covering `summary`, `plan`,
+  `trash`, `delete`, `btrfs_qgroups`, `btrfs_extents`, and error payloads, backed by key-set
+  contract tests.
 - Opt-in `--btrfs-extents` flag (text or `--json`, `mode: "btrfs_extents"`) walking
   `BTRFS_EXTENT_TREE_OBJECTID` via `BTRFS_IOC_TREE_SEARCH_V2`, `BTRFS_IOC_FS_INFO`, and
   `BTRFS_IOC_GET_FEATURES` for filesystem-wide exclusive vs shared data and metadata extent
