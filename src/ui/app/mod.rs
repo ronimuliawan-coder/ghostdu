@@ -366,6 +366,8 @@ pub struct App {
     pub types_scope_global: bool,
     /// Project inactivity threshold (days) for stale dev-artifact detection in Janitor.
     pub stale_days: u64,
+    /// Custom `[[rules]]` loaded from `config.toml` (never downgrade `System`).
+    pub config_rules: Vec<crate::config::CustomSafetyRule>,
     /// Snapshot imported from `--import`: browse-only. Every destructive or
     /// rescanning path refuses with a status message instead of touching the
     /// live filesystem (remote dev/ino can never verify locally, and a
@@ -541,6 +543,7 @@ impl App {
             show_preview: false,
             types_scope_global: false,
             stale_days: crate::ops::DEFAULT_STALE_DAYS,
+            config_rules: Vec::new(),
             imported: false,
             item_info: None,
             btrfs_summary: None,
@@ -590,7 +593,15 @@ impl App {
                 }
             }
         }
-        let info = get_detailed_item_info(path, 0, None, self.cow);
+        let mut info = get_detailed_item_info(path, 0, None, self.cow);
+        if let Some(ref mut det) = info {
+            if let Some(rule) =
+                crate::config::match_custom_rule(path, det.delete_safety, &self.config_rules)
+            {
+                det.delete_safety = rule.safety;
+                det.custom_safety_reason = Some(rule.display_reason());
+            }
+        }
         *self.preview_cache.borrow_mut() = Some(PreviewFileCache {
             path: path.to_path_buf(),
             cow: self.cow,

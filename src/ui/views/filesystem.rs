@@ -681,7 +681,7 @@ fn render_preview_pane(
                 Style::default().fg(Color::White),
             ),
         ]));
-        let reason = if let Some(ref info) = file_info {
+        let reason_text = if let Some(ref info) = file_info {
             lines.push(Line::from(vec![
                 Span::styled("Mode:     ", Style::default().fg(Color::Green)),
                 Span::styled(
@@ -709,7 +709,9 @@ fn render_preview_pane(
                     ),
                 ]));
             }
-            info.safety_reason
+            info.custom_safety_reason
+                .clone()
+                .unwrap_or_else(|| info.safety_reason.summary().to_string())
         } else {
             let status_note = if app.imported {
                 "Snapshot (read-only)"
@@ -720,7 +722,10 @@ fn render_preview_pane(
                 status_note,
                 Style::default().fg(Color::DarkGray),
             )));
-            classify_safety_with_reason(&entry_path, entry.ghost_kind).1
+            classify_safety_with_reason(&entry_path, entry.ghost_kind)
+                .1
+                .summary()
+                .to_string()
         };
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
@@ -730,7 +735,7 @@ fn render_preview_pane(
                     .fg(safety_color)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(reason.summary(), Style::default().fg(Color::White)),
+            Span::styled(reason_text, Style::default().fg(Color::White)),
         ]));
     }
 

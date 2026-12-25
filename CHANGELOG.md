@@ -17,6 +17,12 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ### Added
 
+- Configuration file support (`$XDG_CONFIG_HOME/ghostdu/config.toml` or
+  `~/.config/ghostdu/config.toml`, with `--config <PATH>` and `--no-config`) parsed strictly with
+  zero new dependencies (64 KiB cap; exit code `2` on malformed TOML, unknown keys including `yes`,
+  or invalid globs). Supports `apparent_size`, `cross_mounts`, `sort`, `stale_days`, `mouse`,
+  `exclude` (prepended before CLI `--exclude` so CLI overrides), and custom `[[rules]]` restricted
+  to `safe`/`recheck` (protected `System` paths can never be downgraded).
 - Stale dev-artifact finder (`--stale-artifacts` with `--stale-days <DAYS>`, default `90`, also
   supported with `--import`, plus a `Stale Dev Artifacts` section in System Janitor `J`). Ranks
   dormant `target/`, `node_modules/`, `.venv/`, `.gradle/`, `.next/`, `build/`, `dist/`, and

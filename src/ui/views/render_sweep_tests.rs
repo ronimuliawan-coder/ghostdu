@@ -1479,3 +1479,33 @@ fn types_modal_toggles_scope_size_mode_and_renders_empty_and_other() {
     empty_app.open_types_modal();
     assert!(render(&empty_app, 80, 24).contains("No regular files found."));
 }
+
+#[test]
+fn custom_config_rule_overrides_reason_in_info_and_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("custom.cache");
+    std::fs::write(&target, vec![1u8; 2048]).unwrap();
+    let cfg = crate::config::parse_config(
+        "[[rules]]\npattern = \"*.cache\"\nsafety = \"safe\"\nlabel = \"my temp\"\n",
+    )
+    .unwrap();
+    let scanned = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+    let mut app = App::new(scanned.root_path, scanned.root);
+    app.config_rules = cfg.rules;
+    app.cursor_index = 0;
+
+    app.open_item_info();
+    let info_out = render(&app, 80, 24);
+    assert!(
+        info_out.contains("config rule: my temp"),
+        "missing custom reason in info modal:\n{info_out}"
+    );
+    app.cancel_modal();
+
+    app.show_preview = true;
+    let preview_out = render(&app, 120, 24);
+    assert!(
+        preview_out.contains("config rule: my temp"),
+        "missing custom reason in preview pane:\n{preview_out}"
+    );
+}

@@ -128,8 +128,19 @@ struct Cli {
     stale_artifacts: bool,
 
     /// Project inactivity threshold in days for --stale-artifacts and Janitor (default: 90)
-    #[arg(long, value_name = "DAYS", default_value_t = ghostdu::ops::DEFAULT_STALE_DAYS, value_parser = clap::value_parser!(u64).range(1..))]
-    stale_days: u64,
+    #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u64).range(1..))]
+    stale_days: Option<u64>,
+
+    /// Path to a custom TOML configuration file (default: $XDG_CONFIG_HOME/ghostdu/config.toml)
+    #[arg(long, value_name = "FILE", conflicts_with = "no_config")]
+    config: Option<PathBuf>,
+
+    /// Ignore any configuration file and use built-in defaults plus CLI flags
+    #[arg(long)]
+    no_config: bool,
+
+    #[arg(skip)]
+    config_rules: Vec<ghostdu::config::CustomSafetyRule>,
 
     /// Snapshot subcommand (compare two exports)
     #[command(subcommand)]
@@ -203,6 +214,13 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
         man.render(&mut io::stdout())?;
         return Ok(0);
     }
+
+    let mut cli = cli;
+    let cfg = match ghostdu::config::load_config(cli.config.as_deref(), cli.no_config) {
+        Ok(cfg) => cfg,
+        Err(err) => return Ok(emit_cli_error(cli.json, cli_mode(&cli), 2, &err)),
+    };
+    apply_config_defaults(&mut cli, cfg);
 
     if let Err(err) = fs::validate_exclude_patterns(&cli.exclude) {
         return Ok(emit_cli_error(cli.json, cli_mode(&cli), 2, &err));
@@ -298,11 +316,22 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
         return run_btrfs_extents(&target_path, cli.json);
     }
 
+    let effective_stale_days = cli.stale_days.unwrap_or(ghostdu::ops::DEFAULT_STALE_DAYS);
     if cli.types {
-        return run_types(target_path, &scan_options, cli.apparent_size);
+        return run_types(
+            target_path,
+            &scan_options,
+            cli.apparent_size,
+            &cli.config_rules,
+        );
     }
     if cli.stale_artifacts {
-        return run_stale_artifacts(target_path, &scan_options, cli.stale_days);
+        return run_stale_artifacts(
+            target_path,
+            &scan_options,
+            effective_stale_days,
+            &cli.config_rules,
+        );
     }
     if cli.json {
         return run_headless_json(target_path, &scan_options);
@@ -891,16 +920,16 @@ fn run_imported(
         return Ok(0);
     }
     if cli.stale_artifacts {
-        let artifacts = fs::unix_now_secs();
+        let stale_days = cli.stale_days.unwrap_or(ghostdu::ops::DEFAULT_STALE_DAYS);
         let found = ghostdu::ops::collect_stale_dev_artifacts(
             &tree.root_path,
             &tree.root,
-            artifacts,
-            cli.stale_days,
+            fs::unix_now_secs(),
+            stale_days,
         );
         print!(
             "{}",
-            ghostdu::ops::format_stale_artifacts_report(&tree.root_path, &found, cli.stale_days)
+            ghostdu::ops::format_stale_artifacts_report(&tree.root_path, &found, stale_days)
         );
         return Ok(0);
     }
@@ -967,7 +996,16 @@ fn apply_cli_display(app: &mut App, cli: &Cli) {
     if cli.cow {
         app.cow = true;
     }
-    app.stale_days = cli.stale_days;
+    app.stale_days = cli.stale_days.unwrap_or(ghostdu::ops::DEFAULT_STALE_DAYS);
+    app.config_rules = cli.config_rules.clone();
+    if !cli.config_rules.is_empty() {
+        let root_path = app.root_path.clone();
+        ghostdu::config::apply_custom_rules_to_tree(
+            &root_path,
+            app.root_entry_mut(),
+            &cli.config_rules,
+        );
+    }
     if let Some(sort) = cli.sort {
         app.sort_mode = match sort {
             SortArg::Size => SortMode::BySizeDesc,
@@ -1524,13 +1562,43 @@ struct ErrorReportJson {
     error: String,
 }
 
+fn apply_config_defaults(cli: &mut Cli, cfg: ghostdu::config::Config) {
+    if !cli.apparent_size {
+        cli.apparent_size = cfg.apparent_size.unwrap_or(false);
+    }
+    if !cli.cross_mounts {
+        cli.cross_mounts = cfg.cross_mounts.unwrap_or(false);
+    }
+    if cli.stale_days.is_none() {
+        cli.stale_days = cfg.stale_days;
+    }
+    if cli.sort.is_none() {
+        cli.sort = cfg.sort.map(|s| match s {
+            ghostdu::config::ConfigSort::Size => SortArg::Size,
+            ghostdu::config::ConfigSort::SizeAsc => SortArg::SizeAsc,
+            ghostdu::config::ConfigSort::Name => SortArg::Name,
+            ghostdu::config::ConfigSort::Items => SortArg::Items,
+            ghostdu::config::ConfigSort::Age => SortArg::Age,
+            ghostdu::config::ConfigSort::AgeAsc => SortArg::AgeAsc,
+        });
+    }
+    if !cfg.exclude.is_empty() {
+        let mut combined = cfg.exclude;
+        combined.append(&mut cli.exclude);
+        cli.exclude = combined;
+    }
+    cli.config_rules = cfg.rules;
+}
+
 fn run_types(
     target_path: PathBuf,
     scan_options: &ScannerOptions,
     apparent_size: bool,
+    rules: &[ghostdu::config::CustomSafetyRule],
 ) -> Result<i32, Box<dyn std::error::Error>> {
     let stop = Arc::new(AtomicBool::new(false));
-    let scanned = scan_directory_with_options(&target_path, None, stop, scan_options.clone())?;
+    let mut scanned = scan_directory_with_options(&target_path, None, stop, scan_options.clone())?;
+    ghostdu::config::apply_custom_rules_to_tree(&scanned.root_path, &mut scanned.root, rules);
     let breakdown = fs::collect_extension_breakdown(&scanned.root, apparent_size, 20);
     print!(
         "{}",
@@ -1543,9 +1611,11 @@ fn run_stale_artifacts(
     target_path: PathBuf,
     scan_options: &ScannerOptions,
     stale_days: u64,
+    rules: &[ghostdu::config::CustomSafetyRule],
 ) -> Result<i32, Box<dyn std::error::Error>> {
     let stop = Arc::new(AtomicBool::new(false));
-    let scanned = scan_directory_with_options(&target_path, None, stop, scan_options.clone())?;
+    let mut scanned = scan_directory_with_options(&target_path, None, stop, scan_options.clone())?;
+    ghostdu::config::apply_custom_rules_to_tree(&scanned.root_path, &mut scanned.root, rules);
     let found = ghostdu::ops::collect_stale_dev_artifacts(
         &scanned.root_path,
         &scanned.root,
@@ -3958,6 +4028,55 @@ mod cli_tests {
             assert_eq!(app.ghost_filter, GhostFilterMode::HideGhost);
         }
         assert_eq!(app.sort_mode, SortMode::ByAgeAsc);
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let cfg_path = dir2.path().join("ghostdu.toml");
+        std::fs::write(
+            &cfg_path,
+            "apparent_size = true\ncross_mounts = true\nstale_days = 45\nsort = \"size\"\nexclude = [\"*.log\"]\n[[rules]]\npattern = \"*.tmp\"\nsafety = \"safe\"\n",
+        )
+        .unwrap();
+        let mut cli = parse(&[
+            "ghostdu",
+            "--exclude",
+            "!keep.log",
+            &dir2.path().to_string_lossy(),
+        ]);
+        let cfg = ghostdu::config::load_config(Some(&cfg_path), false).unwrap();
+        apply_config_defaults(&mut cli, cfg);
+        assert!(cli.apparent_size && cli.cross_mounts);
+        assert_eq!(cli.stale_days, Some(45));
+        assert_eq!(cli.exclude, vec!["*.log", "!keep.log"]);
+        apply_cli_display(&mut app, &cli);
+        assert_eq!(app.config_rules.len(), 1);
+        for s in [
+            ghostdu::config::ConfigSort::SizeAsc,
+            ghostdu::config::ConfigSort::Name,
+            ghostdu::config::ConfigSort::Items,
+            ghostdu::config::ConfigSort::Age,
+            ghostdu::config::ConfigSort::AgeAsc,
+        ] {
+            let mut c = parse(&["ghostdu"]);
+            apply_config_defaults(
+                &mut c,
+                ghostdu::config::Config {
+                    sort: Some(s),
+                    ..Default::default()
+                },
+            );
+            assert!(c.sort.is_some());
+        }
+        let missing = dir2.path().join("nope.toml");
+        assert_eq!(
+            run(parse(&[
+                "ghostdu",
+                "--config",
+                &missing.to_string_lossy(),
+                &dir2.path().to_string_lossy()
+            ]))
+            .unwrap(),
+            2
+        );
     }
 
     fn sort_name(sort: SortArg) -> &'static str {
@@ -4134,7 +4253,10 @@ mod pty_session_tests {
                 btrfs_extents: false,
                 types: false,
                 stale_artifacts: false,
-                stale_days: ghostdu::ops::DEFAULT_STALE_DAYS,
+                stale_days: None,
+                config: None,
+                no_config: true,
+                config_rules: Vec::new(),
                 sort: None,
                 export: None,
                 import: None,
@@ -4250,7 +4372,10 @@ mod interactive_driver_tests {
                 btrfs_extents: false,
                 types: false,
                 stale_artifacts: false,
-                stale_days: ghostdu::ops::DEFAULT_STALE_DAYS,
+                stale_days: None,
+                config: None,
+                no_config: true,
+                config_rules: Vec::new(),
                 sort: None,
                 export: None,
                 import: None,
