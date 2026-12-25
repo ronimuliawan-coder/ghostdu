@@ -1011,7 +1011,12 @@ fn btrfs_modal_renders_all_states() {
         }),
         Err("CAP_SYS_ADMIN required".to_string()),
     ));
-    assert!(render(&fx.app, 90, 26).contains("0/256"));
+    let single_out = render(&fx.app, 90, 26);
+    assert!(
+        single_out.contains("0/256    rfer   4.0 KiB │ excl   1.0 KiB │ shared   3.0 KiB *"),
+        "expected full selected qgroup row with marker:\n{single_out}"
+    );
+    assert!(!single_out.contains("more qgroups"));
 
     // Populated (>6 rows, inconsistent + squota + level > 0) + extents + error qgroups.
     let mut entries = vec![QgroupEntry {
