@@ -351,7 +351,9 @@ pub struct SubvolInfo {
 pub struct QgroupEntry {
     pub qgroupid: u64,
     pub level: u16,
-    pub subvol_id: u64,
+    /// Subvolume ID encoded in the low 48 bits for level-0 qgroups; `None` for
+    /// parent qgroups (`level > 0`), whose low bits identify a group, not a subvolume.
+    pub subvol_id: Option<u64>,
     pub referenced_bytes: u64,
     pub exclusive_bytes: u64,
     /// `None` in simple-quota (`squota`) mode, where Btrfs attributes extents
@@ -450,7 +452,7 @@ fn decode_qgroup_info(qgroupid: u64, payload: &[u8], is_simple_mode: bool) -> Op
     let referenced_bytes = read_u64_le(payload, 8)?;
     let exclusive_bytes = read_u64_le(payload, 24)?;
     let level = (qgroupid >> 48) as u16;
-    let subvol_id = qgroupid & ((1u64 << 48) - 1);
+    let subvol_id = (level == 0).then_some(qgroupid & ((1u64 << 48) - 1));
     let shared_bytes = if is_simple_mode {
         None
     } else {
@@ -623,7 +625,7 @@ fn collect_qgroup_entries(
             }
         }
         if exhausted {
-            entries.sort_by_key(|entry| (entry.level, entry.subvol_id));
+            entries.sort_by_key(|entry| (entry.level, entry.qgroupid));
             return Ok(entries);
         }
         batch += 1;
@@ -1343,11 +1345,15 @@ mod tests {
             Some(QgroupEntry {
                 qgroupid: (1u64 << 48) | 256,
                 level: 1,
-                subvol_id: 256,
+                subvol_id: None,
                 referenced_bytes: 1000,
                 exclusive_bytes: 600,
                 shared_bytes: Some(400),
             })
+        );
+        assert_eq!(
+            decode_qgroup_info(256, &info, false).unwrap().subvol_id,
+            Some(256)
         );
         // Simple-quota mode does not track shared vs exclusive extents.
         assert_eq!(
@@ -1511,7 +1517,7 @@ mod tests {
         });
         assert!(matches!(overflow, Err(BtrfsQgroupError::QuotaTreeTooLarge)));
 
-        // Pagination completes cleanly on an empty batch and sorts by (level, subvol_id).
+        // Pagination completes cleanly on an empty batch and sorts by (level, qgroupid).
         let mut step = 0;
         let entries = collect_qgroup_entries(false, |_| {
             step += 1;
@@ -1541,8 +1547,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!((entries[0].level, entries[0].subvol_id), (0, 256));
-        assert_eq!((entries[1].level, entries[1].subvol_id), (1, 5));
+        assert_eq!((entries[0].level, entries[0].subvol_id), (0, Some(256)));
+        assert_eq!((entries[1].level, entries[1].subvol_id), (1, None));
 
         // Reaching the end of the keyspace completes without another batch.
         let end_entries = collect_qgroup_entries(true, |_| {

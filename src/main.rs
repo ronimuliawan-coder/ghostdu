@@ -1122,7 +1122,7 @@ fn format_btrfs_qgroups_text(
         out.push_str("  No qgroup entries reported.\n");
     } else {
         for entry in &report.entries {
-            let marker = if entry.level == 0 && entry.subvol_id == report.subvol.treeid {
+            let marker = if entry.level == 0 && entry.subvol_id == Some(report.subvol.treeid) {
                 " *"
             } else {
                 ""
@@ -1165,7 +1165,7 @@ struct BtrfsQgroupEntryJson {
     qgroupid: u64,
     id: String,
     level: u16,
-    subvol_id: u64,
+    subvol_id: Option<u64>,
     referenced_bytes: u64,
     exclusive_bytes: u64,
     shared_bytes: Option<u64>,
@@ -2940,7 +2940,7 @@ mod cli_tests {
                 QgroupEntry {
                     qgroupid: 256,
                     level: 0,
-                    subvol_id: 256,
+                    subvol_id: Some(256),
                     referenced_bytes: 2048,
                     exclusive_bytes: 512,
                     shared_bytes: Some(1536),
@@ -2948,7 +2948,7 @@ mod cli_tests {
                 QgroupEntry {
                     qgroupid: (1u64 << 48) | 1,
                     level: 1,
-                    subvol_id: 1,
+                    subvol_id: None,
                     referenced_bytes: 4096,
                     exclusive_bytes: 1024,
                     shared_bytes: None,
@@ -3414,7 +3414,7 @@ mod cli_tests {
             entries: vec![QgroupEntry {
                 qgroupid: 256,
                 level: 0,
-                subvol_id: 256,
+                subvol_id: Some(256),
                 referenced_bytes: 0,
                 exclusive_bytes: 0,
                 shared_bytes: Some(0),
