@@ -80,7 +80,7 @@ struct Cli {
     cow: bool,
 
     /// Query Btrfs subvolume and qgroup exclusive/shared space (requires CAP_SYS_ADMIN and enabled quotas)
-    #[arg(long, conflicts_with_all = ["export", "import"])]
+    #[arg(long, conflicts_with_all = ["export", "import", "plan", "trash", "yes"])]
     btrfs_qgroups: bool,
 
     /// Initial sort order
@@ -95,7 +95,7 @@ struct Cli {
     #[arg(long, value_name = "FILE", conflicts_with = "export")]
     import: Option<PathBuf>,
 
-    /// Emit machine-readable JSON to stdout (summary, --import, or --plan)
+    /// Emit machine-readable JSON to stdout (summary, --import, --plan, --trash, or --btrfs-qgroups)
     #[arg(long, conflicts_with = "export")]
     json: bool,
 
@@ -250,12 +250,12 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
         return run_plan(target_path, &scan_options, cli.json);
     }
 
-    if cli.json {
-        return run_headless_json(target_path, &scan_options);
+    if cli.btrfs_qgroups {
+        return run_btrfs_qgroups(&target_path, cli.json);
     }
 
-    if cli.btrfs_qgroups {
-        return run_btrfs_qgroups(&target_path).map(|()| 0);
+    if cli.json {
+        return run_headless_json(target_path, &scan_options);
     }
 
     // Auto-detect non-interactive terminal (e.g. piped or redirected)
@@ -1116,11 +1116,100 @@ fn format_btrfs_qgroups_text(
     out
 }
 
+#[derive(serde::Serialize)]
+struct BtrfsSubvolJson {
+    treeid: u64,
+    name: String,
+    parent_id: u64,
+    generation: u64,
+}
+
+#[derive(serde::Serialize)]
+struct BtrfsQgroupStatusJson {
+    is_enabled: bool,
+    is_inconsistent: bool,
+    is_simple_mode: bool,
+}
+
+#[derive(serde::Serialize)]
+struct BtrfsQgroupEntryJson {
+    qgroupid: u64,
+    id: String,
+    level: u16,
+    subvol_id: u64,
+    referenced_bytes: u64,
+    exclusive_bytes: u64,
+    shared_bytes: Option<u64>,
+}
+
+#[derive(serde::Serialize)]
+struct BtrfsQgroupsReportJson {
+    schema_version: u32,
+    tool_version: &'static str,
+    mode: &'static str,
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path_bytes: Option<Vec<u8>>,
+    subvolume: BtrfsSubvolJson,
+    status: BtrfsQgroupStatusJson,
+    entries: Vec<BtrfsQgroupEntryJson>,
+}
+
+fn build_btrfs_qgroups_json(
+    path: &std::path::Path,
+    report: &ghostdu::fs::btrfs::QgroupReport,
+) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let payload = BtrfsQgroupsReportJson {
+        schema_version: CLI_JSON_SCHEMA_VERSION,
+        tool_version: env!("CARGO_PKG_VERSION"),
+        mode: "btrfs_qgroups",
+        path: path.to_string_lossy().into_owned(),
+        path_bytes: non_utf8_bytes(path.as_os_str().as_bytes()),
+        subvolume: BtrfsSubvolJson {
+            treeid: report.subvol.treeid,
+            name: report.subvol.name.clone(),
+            parent_id: report.subvol.parent_id,
+            generation: report.subvol.generation,
+        },
+        status: BtrfsQgroupStatusJson {
+            is_enabled: report.status.is_enabled,
+            is_inconsistent: report.status.is_inconsistent,
+            is_simple_mode: report.status.is_simple_mode,
+        },
+        entries: report
+            .entries
+            .iter()
+            .map(|entry| BtrfsQgroupEntryJson {
+                qgroupid: entry.qgroupid,
+                id: ghostdu::fs::btrfs::format_qgroup_id(entry.qgroupid),
+                level: entry.level,
+                subvol_id: entry.subvol_id,
+                referenced_bytes: entry.referenced_bytes,
+                exclusive_bytes: entry.exclusive_bytes,
+                shared_bytes: entry.shared_bytes,
+            })
+            .collect(),
+    };
+    serde_json::to_string(&payload).expect("btrfs qgroups JSON serialization cannot fail")
+}
+
 #[cfg(not(tarpaulin_include))]
-fn run_btrfs_qgroups(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
-    let report = ghostdu::fs::btrfs::query_btrfs_qgroups(path)?;
-    print!("{}", format_btrfs_qgroups_text(path, &report));
-    Ok(())
+fn run_btrfs_qgroups(
+    path: &std::path::Path,
+    as_json: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    match ghostdu::fs::btrfs::query_btrfs_qgroups(path) {
+        Ok(report) => {
+            if as_json {
+                println!("{}", build_btrfs_qgroups_json(path, &report));
+            } else {
+                print!("{}", format_btrfs_qgroups_text(path, &report));
+            }
+            Ok(0)
+        }
+        Err(err) => report_or_err(as_json, "btrfs_qgroups", 1, err.to_string()),
+    }
 }
 
 /// Schema version for `--json` summary and `--plan --json` stdout payloads.
@@ -1250,6 +1339,8 @@ fn cli_mode(cli: &Cli) -> &'static str {
         "trash"
     } else if cli.plan {
         "plan"
+    } else if cli.btrfs_qgroups {
+        "btrfs_qgroups"
     } else {
         "summary"
     }
@@ -2514,6 +2605,38 @@ mod cli_tests {
         assert!(text.contains(" *"));
         assert!(text.contains("n/a"));
         assert!(!text.contains("INCONSISTENT"));
+
+        use std::os::unix::ffi::OsStrExt;
+        let raw_path = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/mnt/\xffsubvol"));
+        let json = build_btrfs_qgroups_json(raw_path, &populated);
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["mode"], "btrfs_qgroups");
+        assert!(parsed.get("path_bytes").is_some());
+        assert_eq!(parsed["subvolume"]["treeid"], 256);
+        assert_eq!(parsed["status"]["is_enabled"], true);
+        assert_eq!(parsed["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["entries"][0]["id"], "0/256");
+        assert_eq!(parsed["entries"][0]["shared_bytes"], 1536);
+        assert!(parsed["entries"][1]["shared_bytes"].is_null());
+
+        use clap::Parser;
+        for conflict in [
+            &["ghostdu", "--btrfs-qgroups", "--plan", "/home"][..],
+            &["ghostdu", "--btrfs-qgroups", "--trash", "/home"][..],
+            &["ghostdu", "--btrfs-qgroups", "--yes", "/home"][..],
+            &["ghostdu", "--btrfs-qgroups", "--export", "a.json", "/home"][..],
+            &["ghostdu", "--btrfs-qgroups", "--import", "a.json"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(conflict).is_err(),
+                "expected conflict for {conflict:?}"
+            );
+        }
+        assert_eq!(
+            cli_mode(&parse(&["ghostdu", "--btrfs-qgroups", "--json", "/home"])),
+            "btrfs_qgroups"
+        );
     }
 
     #[test]
