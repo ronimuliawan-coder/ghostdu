@@ -365,28 +365,27 @@ fn is_critical_system_bytes(p: &[u8]) -> bool {
 }
 
 /// True when `path` lies inside a recognized system or application log location
-/// (`/var/log`, `.local/state/.../log(s)`, `.npm/_logs`, or `.../log/journal`).
-/// Name-only `*.log` files elsewhere remain visible as `LogFiles` but require
-/// manual `Recheck` rather than `Safe` classification.
+/// (`/var/log`, consecutive `.local/state/log(s)`, or consecutive `.npm/_logs`).
+/// Name-only `*.log` files and nested personal `log`/`journal` folders elsewhere
+/// remain visible as `LogFiles` but require manual `Recheck` rather than `Safe`.
 pub fn is_known_log_path(path: &Path) -> bool {
     if path.starts_with("/var/log") {
         return true;
     }
-    let mut saw_local_state = false;
+    let mut prev_prev: Option<&std::ffi::OsStr> = None;
     let mut prev: Option<&std::ffi::OsStr> = None;
     for comp in path.components() {
         let Component::Normal(seg) = comp else {
             continue;
         };
-        if prev == Some(std::ffi::OsStr::new(".local")) && seg == "state" {
-            saw_local_state = true;
-        }
         if (prev == Some(std::ffi::OsStr::new(".npm")) && seg == "_logs")
-            || (prev == Some(std::ffi::OsStr::new("log")) && seg == "journal")
-            || (saw_local_state && (seg == "log" || seg == "logs"))
+            || (prev_prev == Some(std::ffi::OsStr::new(".local"))
+                && prev == Some(std::ffi::OsStr::new("state"))
+                && (seg == "log" || seg == "logs"))
         {
             return true;
         }
+        prev_prev = prev;
         prev = Some(seg);
     }
     false
@@ -899,7 +898,7 @@ mod tests {
                 &PathBuf::from("/home/ron/.local/state/app/log"),
                 GhostKind::LogFiles
             ),
-            DeleteSafety::Safe
+            DeleteSafety::Recheck
         );
         assert_eq!(
             classify_safety(
@@ -911,6 +910,13 @@ mod tests {
         assert_eq!(
             classify_safety(
                 &PathBuf::from("/mnt/log/journal/sys.journal"),
+                GhostKind::LogFiles
+            ),
+            DeleteSafety::Recheck
+        );
+        assert_eq!(
+            classify_safety(
+                &PathBuf::from("/var/log/journal/sys.journal"),
                 GhostKind::LogFiles
             ),
             DeleteSafety::Safe
