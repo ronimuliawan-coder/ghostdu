@@ -17,6 +17,11 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ### Added
 
+- Toggleable right-hand preview pane (`v` key, default off, auto-hidden below `110` columns) in
+  the Explorer view. Directories show the top 8 entries from memory sorted by active size mode
+  with mini bars, percentages, and safety dots; files show disk/apparent size, age, mode/owner,
+  `SafetyReason`, and optional Btrfs `cow_sharing` (cached lazily per cursor path and epoch;
+  skipped on imported snapshots and never queried on startup or default scans).
 - `Reason:` line and `Safe Reclaim:` breakdown note in the `i` Item Info modal explaining the
   exact rule behind each `DeleteSafety` tier (shared with `classify_safety` via
   `classify_safety_with_reason`), why multiply-linked files report `0 B` reclaimable, and that

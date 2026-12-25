@@ -1,5 +1,5 @@
 use crate::fs::entry::{DeleteSafety, FileEntry};
-use crate::fs::mount_info::{query_fs_info, DetailedItemInfo, FsMountInfo};
+use crate::fs::mount_info::{get_detailed_item_info, query_fs_info, DetailedItemInfo, FsMountInfo};
 use crate::fs::scanner::ScannerOptions;
 use crate::ghost::{
     fetch_docker_disk_info, scan_deleted_open_files, DeletedOpenFile, DockerDiskInfo,
@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -359,6 +359,8 @@ pub struct App {
     pub btrfs_subvols: HashMap<PathBuf, String>,
     /// Show per-file CoW sharing in the item panel (`--cow` flag).
     pub cow: bool,
+    /// Toggleable right-hand preview pane on wide terminals (`v` key, >= 110 cols).
+    pub show_preview: bool,
     /// Snapshot imported from `--import`: browse-only. Every destructive or
     /// rescanning path refuses with a status message instead of touching the
     /// live filesystem (remote dev/ino can never verify locally, and a
@@ -378,6 +380,15 @@ pub struct App {
     tree_epoch: u64,
     visible_cache: RefCell<Option<VisibleChildrenCache>>,
     selection_cache: RefCell<Option<SelectionSummaryCache>>,
+    preview_cache: RefCell<Option<PreviewFileCache>>,
+}
+
+#[derive(Debug, Clone)]
+struct PreviewFileCache {
+    path: PathBuf,
+    cow: bool,
+    tree_epoch: u64,
+    info: Option<DetailedItemInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -522,6 +533,7 @@ impl App {
             fs_info,
             btrfs_subvols,
             cow: false,
+            show_preview: false,
             imported: false,
             item_info: None,
             btrfs_summary: None,
@@ -538,7 +550,57 @@ impl App {
             tree_epoch: 0,
             visible_cache: RefCell::new(None),
             selection_cache: RefCell::new(None),
+            preview_cache: RefCell::new(None),
         }
+    }
+
+    /// Toggle the opt-in wide-terminal preview pane (`v` key).
+    pub fn toggle_preview(&mut self) {
+        self.show_preview = !self.show_preview;
+        if self.show_preview {
+            self.set_status("Preview pane: ON (auto-hidden below 110 cols)");
+        } else {
+            self.preview_cache.borrow_mut().take();
+            self.set_status("Preview pane: OFF");
+        }
+    }
+
+    /// Lazily load and cache metadata for the single highlighted file while the
+    /// preview pane is visible. Never called during startup, default scans, or
+    /// directory previews, and skipped for imported snapshots.
+    pub(crate) fn preview_file_info(&self, path: &Path) -> Option<DetailedItemInfo> {
+        if self.imported {
+            return None;
+        }
+        {
+            let cache = self.preview_cache.borrow();
+            if let Some(entry) = cache.as_ref() {
+                if entry.path == path
+                    && entry.cow == self.cow
+                    && entry.tree_epoch == self.tree_epoch
+                {
+                    return entry.info.clone();
+                }
+            }
+        }
+        let info = get_detailed_item_info(path, 0, None, self.cow);
+        *self.preview_cache.borrow_mut() = Some(PreviewFileCache {
+            path: path.to_path_buf(),
+            cow: self.cow,
+            tree_epoch: self.tree_epoch,
+            info: info.clone(),
+        });
+        info
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_preview_file_info(&self, path: PathBuf, info: DetailedItemInfo) {
+        *self.preview_cache.borrow_mut() = Some(PreviewFileCache {
+            path,
+            cow: self.cow,
+            tree_epoch: self.tree_epoch,
+            info: Some(info),
+        });
     }
 
     /// Cancels any active background clipboard worker, terminates any in-flight

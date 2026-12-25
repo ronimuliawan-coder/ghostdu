@@ -1228,6 +1228,7 @@ fn wide_help_modal_fits_all_rows_without_clipping() {
         "⚪ User     Code, personal",
         "🔴 System   Protected (locked)",
         "Tab / g     Ghost / Docker",
+        "v           Preview pane (wide)",
         "?           Toggle this help",
     ];
     for width in [72, 80, 100] {
@@ -1243,4 +1244,182 @@ fn wide_help_modal_fits_all_rows_without_clipping() {
             );
         }
     }
+}
+
+#[test]
+fn preview_pane_renders_directory_file_and_breakpoints() {
+    use crate::fs::entry::{FileEntry, GhostKind};
+    use crate::ui::events::handle_key_event;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("alpha");
+    std::fs::create_dir_all(&sub).unwrap();
+    for i in 0..10 {
+        std::fs::write(sub.join(format!("f{i}.bin")), vec![0u8; (i + 1) * 512]).unwrap();
+    }
+    let empty_sub = dir.path().join("empty");
+    std::fs::create_dir_all(&empty_sub).unwrap();
+    let file_path = dir.path().join("notes.log");
+    std::fs::write(&file_path, vec![1u8; 4096]).unwrap();
+    std::os::unix::fs::symlink(&file_path, dir.path().join("notes.link")).unwrap();
+
+    let scanned = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+    let mut app = App::new(scanned.root_path, scanned.root);
+
+    // Default off at wide terminal.
+    assert!(!app.show_preview);
+    assert!(!render(&app, 120, 24).contains(" Preview ─"));
+
+    // Toggle on via `v` key; auto-hides below 110 cols.
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+    );
+    assert!(app.show_preview);
+    assert!(!render(&app, 109, 24).contains(" Preview ─"));
+
+    // Directory preview at exact threshold (110 cols): top 8 + overflow note.
+    let alpha_idx = app
+        .visible_children()
+        .iter()
+        .position(|e| e.name == "alpha")
+        .unwrap();
+    app.cursor_index = alpha_idx;
+    let dir_out = render(&app, 110, 24);
+    assert!(
+        dir_out.contains(" Preview ─"),
+        "missing preview:\n{dir_out}"
+    );
+    assert!(dir_out.contains("Top entries:"));
+    assert!(dir_out.contains("f9.bin"));
+    assert!(
+        dir_out.contains("(+2 more)"),
+        "missing overflow:\n{dir_out}"
+    );
+
+    // Empty subdirectory.
+    let empty_idx = app
+        .visible_children()
+        .iter()
+        .position(|e| e.name == "empty")
+        .unwrap();
+    app.cursor_index = empty_idx;
+    let empty_sub_out = render(&app, 120, 24);
+    assert!(empty_sub_out.contains("(empty directory)"));
+
+    // File preview (live + cache hit + CoW line seeded on non-Btrfs CI).
+    let file_idx = app
+        .visible_children()
+        .iter()
+        .position(|e| e.name == "notes.log")
+        .unwrap();
+    app.cursor_index = file_idx;
+    let file_out = render(&app, 130, 24);
+    assert!(file_out.contains("Disk:"));
+    assert!(file_out.contains("Apparent:"));
+    assert!(file_out.contains("Age:"));
+    assert!(file_out.contains("Mode:"));
+    assert!(file_out.contains("Owner:"));
+    assert!(file_out.contains("Reason:"));
+    // Second render hits preview cache.
+    assert!(render(&app, 130, 24).contains("Reason:"));
+
+    // Seed CoW sharing + ghost badge & verify CoW line renders.
+    let mut cow_info =
+        crate::fs::mount_info::get_detailed_item_info(&file_path, 0, None, false).unwrap();
+    cow_info.cow_sharing = Some((2048, 2048));
+    app.seed_preview_file_info(file_path.clone(), cow_info);
+    let cow_out = render(&app, 130, 24);
+    assert!(cow_out.contains("CoW:"), "missing CoW line:\n{cow_out}");
+    assert!(cow_out.contains("shared /"));
+
+    // Imported snapshot skips live disk metadata.
+    app.imported = true;
+    let imported_out = render(&app, 130, 24);
+    assert!(imported_out.contains("Snapshot (read-only)"));
+    assert!(imported_out.contains("Reason:"));
+
+    // Missing live file degrades cleanly.
+    app.imported = false;
+    std::fs::remove_file(&file_path).unwrap();
+    app.cow = true;
+    let vanished_out = render(&app, 130, 24);
+    assert!(vanished_out.contains("Unavailable on disk"));
+
+    // Age formatting covers Unknown, today, 1d ago, and old files.
+    let now = 2_000_000_000i64;
+    assert_eq!(super::filesystem::format_preview_age(0, now), "Unknown");
+    assert!(super::filesystem::format_preview_age(now - 60, now).contains("today"));
+    assert!(super::filesystem::format_preview_age(now - 90_000, now).contains("1d ago"));
+    assert!(super::filesystem::format_preview_age(now - 40 * 86_400, now).contains("40d ago"));
+
+    // Symlink preview renders symlink icon and hits metadata.
+    let link_idx = app
+        .visible_children()
+        .iter()
+        .position(|e| e.name == "notes.link")
+        .unwrap();
+    app.cursor_index = link_idx;
+    assert!(render(&app, 120, 24).contains("notes.link"));
+
+    // Empty parent directory renders empty preview message.
+    let empty_root = FileEntry::new_dir("empty", 0, 0, GhostKind::None, DeleteSafety::UserData);
+    let mut empty_app = App::new(dir.path().to_path_buf(), empty_root);
+    empty_app.show_preview = true;
+    assert!(render(&empty_app, 120, 24).contains("(empty directory)"));
+
+    // Safe and System safety color arms in preview pane.
+    let mut tier_root = FileEntry::new_dir("tiers", 0, 0, GhostKind::None, DeleteSafety::UserData);
+    tier_root.children.push(FileEntry::new_file(
+        "safe.bin",
+        10,
+        10,
+        false,
+        1,
+        1,
+        GhostKind::BuildCache,
+        DeleteSafety::Safe,
+    ));
+    tier_root.children.push(FileEntry::new_file(
+        "sys.bin",
+        10,
+        10,
+        false,
+        1,
+        2,
+        GhostKind::None,
+        DeleteSafety::System,
+    ));
+    let mut tier_app = App::new(dir.path().to_path_buf(), tier_root);
+    tier_app.show_preview = true;
+    tier_app.imported = true;
+    tier_app.cursor_index = tier_app
+        .visible_children()
+        .iter()
+        .position(|e| e.name == "safe.bin")
+        .unwrap();
+    let safe_out = render(&tier_app, 120, 24);
+    assert!(
+        safe_out.contains("🟢"),
+        "missing Safe glyph in preview:\n{safe_out}"
+    );
+    tier_app.cursor_index = tier_app
+        .visible_children()
+        .iter()
+        .position(|e| e.name == "sys.bin")
+        .unwrap();
+    let sys_out = render(&tier_app, 120, 24);
+    assert!(
+        sys_out.contains("🔴"),
+        "missing System glyph in preview:\n{sys_out}"
+    );
+
+    // Toggle off clears preview.
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+    );
+    assert!(!app.show_preview);
+    assert!(!render(&app, 120, 24).contains(" Preview ─"));
 }

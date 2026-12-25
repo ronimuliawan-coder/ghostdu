@@ -851,6 +851,10 @@ fn handle_filesystem_keys(app: &mut App, key: KeyEvent) -> EventResult {
             app.open_btrfs_summary();
             EventResult::Continue
         }
+        KeyCode::Char('v') | KeyCode::Char('V') => {
+            app.toggle_preview();
+            EventResult::Continue
+        }
         KeyCode::Char('T') => {
             app.open_top_files();
             EventResult::Continue

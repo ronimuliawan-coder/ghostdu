@@ -501,6 +501,7 @@ pub(super) fn render_help_modal(f: &mut Frame, screen: Rect) {
             Line::from(" ⚪ User     Code, personal"),
             Line::from(" 🔴 System   Protected (locked)"),
             Line::from(" Tab / g     Ghost / Docker"),
+            Line::from(" v           Preview pane (wide)"),
             Line::from(" ?           Toggle this help"),
         ];
 
