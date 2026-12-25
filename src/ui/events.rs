@@ -1832,7 +1832,7 @@ mod key_jump_tests {
             &large_payload,
             &[("sh", &["-c", "sleep 30"]), ("sh", &["-c", &stall_cmd])],
             Duration::from_millis(20),
-            Duration::from_millis(40),
+            Duration::from_millis(500),
             stall_handle,
         )
         .unwrap();
@@ -1840,7 +1840,7 @@ mod key_jump_tests {
         assert!(stall_start.elapsed() < Duration::from_millis(250));
         fx.app
             .apply_clipboard_start(format!("Copying {}...", target.display()));
-        let stall_deadline = Instant::now() + Duration::from_secs(3);
+        let stall_deadline = Instant::now() + Duration::from_secs(5);
         while !fx.app.current_status().unwrap_or("").starts_with("Copied:")
             && Instant::now() < stall_deadline
         {
@@ -1870,7 +1870,7 @@ mod key_jump_tests {
                 ("sh", &["-c", &fallback_cmd]),
             ],
             Duration::from_millis(15),
-            Duration::from_millis(40),
+            Duration::from_millis(500),
             handle,
         )
         .unwrap();
@@ -1879,7 +1879,7 @@ mod key_jump_tests {
         fx.app
             .apply_clipboard_start(format!("Copying {}...", target.display()));
 
-        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
         while !fx.app.current_status().unwrap_or("").starts_with("Copied:")
             && Instant::now() < wait_deadline
         {

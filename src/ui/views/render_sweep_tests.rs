@@ -919,3 +919,24 @@ fn narrow_snapshot_badge_preserves_filename() {
     let wide = render(&fx.app, 120, 15);
     assert!(wide.contains("🔒 SNAPSHOT"));
 }
+
+#[test]
+fn footer_chips_fit_without_clipping() {
+    let mut fx = fixture();
+    for width in [43, 68, 69, 80, 107, 108, 115, 120, 155, 156, 160] {
+        let out = render(&fx.app, width, 15);
+        assert!(
+            out.contains("[q] Quit"),
+            "filesystem footer clipped at width {width}: {out}"
+        );
+    }
+
+    fx.app.active_view = ActiveView::GhostInspector;
+    for width in [60, 80, 87, 88, 100] {
+        let out = render(&fx.app, width, 15);
+        assert!(
+            out.contains("[q] Back"),
+            "ghost inspector footer clipped at width {width}: {out}"
+        );
+    }
+}
