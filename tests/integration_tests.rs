@@ -1901,3 +1901,29 @@ fn cli_trash_enforces_yes_and_moves_safe_targets_to_isolated_xdg_trash() {
     }
     assert!(saw_artifact && saw_log);
 }
+
+#[test]
+fn cli_btrfs_qgroups_conflicts_and_json_errors() {
+    use std::process::Command;
+    let bin = env!("CARGO_BIN_EXE_ghostdu");
+
+    for args in [
+        &["--btrfs-qgroups", "--plan", "/proc"][..],
+        &["--btrfs-qgroups", "--trash", "/proc"][..],
+        &["--btrfs-qgroups", "--yes", "/proc"][..],
+    ] {
+        let out = Command::new(bin).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+    }
+
+    let non_btrfs = Command::new(bin)
+        .args(["--btrfs-qgroups", "--json", "/proc"])
+        .output()
+        .unwrap();
+    assert_eq!(non_btrfs.status.code(), Some(1));
+    let parsed: serde_json::Value = serde_json::from_slice(&non_btrfs.stdout).unwrap();
+    assert_eq!(parsed["schema_version"], 1);
+    assert_eq!(parsed["mode"], "btrfs_qgroups");
+    assert_eq!(parsed["exit_code"], 1);
+    assert!(parsed["error"].as_str().unwrap().contains("Btrfs"));
+}
