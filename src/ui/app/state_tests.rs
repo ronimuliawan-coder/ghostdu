@@ -84,7 +84,7 @@ mod refresh_lookup_tests {
         let mut app = App::new(tree.root_path, tree.root);
 
         let mut partial = scanned(&sub).root;
-        partial.own_incomplete = true;
+        partial.set_own_incomplete(true);
         partial.is_complete = false;
         app.replace_subtree(&sub, partial);
         // A complete refresh below the truncated listing must not launder it.
