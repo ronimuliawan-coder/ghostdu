@@ -8,7 +8,7 @@ on:
     # by the pull-request trigger below.
     branches: [ "main", "master" ]
   # Every pull request is checked, whatever its base. Filtering on the base
-  # branch previously skipped the documented flow entirely: `docs/GIT_WORKFLOW.md`
+  # branch previously skipped the documented flow entirely: `CONTRIBUTING.md`
   # sends feature and fix branches to `dev`, and those pull requests reported no
   # checks at all, so two of them had to be retargeted at `main` just to obtain a
   # CI result. The filter is intentionally omitted rather than extended, so a
@@ -67,8 +67,11 @@ jobs:
 
       - name: Rust Cache
         # Cache keys embed the runner arch (Linux-x64 vs Linux-arm64), so the
-        # two legs cannot poison each other's caches.
+        # two legs cannot poison each other's caches. Only save from pushes and
+        # same-repo PRs so external fork PRs cannot write to shared caches.
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
 
       - name: Check code formatting
         run: cargo fmt --check
@@ -106,6 +109,8 @@ jobs:
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
 
       # Pin the exact cargo-tarpaulin version verified against the 100% gate:
       # minor/patch releases can shift multi-line attribution and fail an
@@ -122,3 +127,36 @@ jobs:
         run: cargo tarpaulin --all-targets --locked --fail-under 100
         env:
           GHOSTDU_SKIP_PTY: "1"
+
+  deny:
+    name: Dependency policy (cargo-deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read toolchain channel
+        id: toolchain
+        run: |
+          channel="$(python3 -c "import tomllib; print(tomllib.load(open('rust-toolchain.toml', 'rb'))['toolchain']['channel'])")"
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
+
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --version 0.22.3 --locked
+
+      - name: Check advisories, bans, licenses, and sources
+        run: cargo deny --locked check
