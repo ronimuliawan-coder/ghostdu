@@ -37,7 +37,7 @@ pub(crate) fn permanently_delete_confirmed(
 /// parent-swap symlink-to-hardlink races fail closed.
 pub fn permanently_delete_verified(targets: &[super::plan::TrashPlanItem]) -> DeleteResult {
     let mut overall = DeleteResult::default();
-    let preflight_failed = super::for_each_verified_batch(targets, |paths, identities| {
+    let preflight_failed = super::for_each_verified_batch(targets, &mut |paths, identities| {
         let batch = delete_with_verification_mode(
             paths,
             |path, target| super::verify_confirmed(identities, path, target),
