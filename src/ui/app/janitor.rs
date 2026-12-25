@@ -109,7 +109,7 @@ impl App {
         // Borrow the scope for collection; store the owned rows after it ends.
         let cats = {
             let (scope_path, scope) = self.janitor_scope_root();
-            Self::collect_janitor(&scope_path, scope)
+            Self::collect_janitor(&scope_path, scope, self.stale_days)
         };
         self.janitor_cats = cats;
         self.janitor_cursor = self.janitor_cursor.min(self.janitor_row_count().max(1) - 1);
@@ -361,9 +361,15 @@ impl App {
             .map(|category| (category.title(), category.slot()))
     }
 
-    /// Collect toggleable janitor rows under `scope` using the shared planner.
-    fn collect_janitor(scope_path: &Path, scope: &FileEntry) -> Vec<JanitorCategory> {
-        collect_cleanable_groups(scope_path, scope)
+    /// Collect toggleable janitor rows under `scope` using the shared planner
+    /// plus a separate opt-in `Stale Dev Artifacts` section (kept out of
+    /// `ops::plan` so unattended `--trash`/`--delete --yes` never touches `RECHECK`).
+    fn collect_janitor(
+        scope_path: &Path,
+        scope: &FileEntry,
+        stale_days: u64,
+    ) -> Vec<JanitorCategory> {
+        let mut cats: Vec<JanitorCategory> = collect_cleanable_groups(scope_path, scope)
             .into_iter()
             .map(|group| JanitorCategory {
                 title: group.title,
@@ -381,6 +387,86 @@ impl App {
                 expanded: true,
                 total: group.total_size,
             })
-            .collect()
+            .collect();
+        let stale = crate::ops::collect_stale_dev_artifacts(
+            scope_path,
+            scope,
+            crate::fs::unix_now_secs(),
+            stale_days,
+        );
+        if !stale.is_empty() {
+            let total = stale
+                .iter()
+                .fold(0u64, |acc, item| acc.saturating_add(item.size));
+            let items = stale
+                .into_iter()
+                .map(|item| {
+                    let rel = item
+                        .path
+                        .strip_prefix(scope_path)
+                        .unwrap_or(&item.path)
+                        .to_string_lossy();
+                    JanitorItem {
+                        display: format!(
+                            "{rel} ({}d idle, {})",
+                            item.idle_days,
+                            item.safety.badge()
+                        ),
+                        targets: vec![item.path],
+                        size: item.size,
+                        trash_only_delete: false,
+                        selected: false,
+                    }
+                })
+                .collect();
+            cats.push(JanitorCategory {
+                title: "Stale Dev Artifacts",
+                items,
+                expanded: true,
+                total,
+            });
+        }
+        cats
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::entry::{DeleteSafety, GhostKind};
+
+    #[test]
+    fn janitor_includes_stale_dev_artifacts_category_when_present() {
+        let old = crate::fs::unix_now_secs() - 200 * 86_400;
+        let mut root = FileEntry::new_dir("ws", 0, 0, GhostKind::None, DeleteSafety::UserData);
+        let mut pkg = FileEntry::new_file(
+            "package.json",
+            64,
+            64,
+            false,
+            1,
+            1,
+            GhostKind::None,
+            DeleteSafety::UserData,
+        );
+        pkg.mtime_secs = old;
+        root.children.push(pkg);
+        root.children.push(FileEntry::new_dir(
+            "node_modules",
+            4096,
+            4096,
+            GhostKind::DependencyTree,
+            DeleteSafety::Recheck,
+        ));
+        let mut app = App::new(PathBuf::from("/ws"), root);
+        app.open_janitor();
+        let stale_cat = app
+            .janitor_cats
+            .iter()
+            .find(|cat| cat.title.starts_with("Stale Dev Artifacts"))
+            .expect("stale category present");
+        assert_eq!(stale_cat.items.len(), 1);
+        assert!(stale_cat.items[0].display.contains("RECHECK"));
+        assert!(!stale_cat.items[0].selected);
     }
 }

@@ -120,8 +120,16 @@ struct Cli {
     yes: bool,
 
     /// Print a text breakdown of file extensions and exit (keeps schema_version: 1 untouched)
-    #[arg(long, conflicts_with_all = ["export", "plan", "trash", "delete", "yes", "btrfs_qgroups", "btrfs_extents", "json"])]
+    #[arg(long, conflicts_with_all = ["export", "plan", "trash", "delete", "yes", "btrfs_qgroups", "btrfs_extents", "json", "stale_artifacts"])]
     types: bool,
+
+    /// List dev-artifact directories in projects idle for at least --stale-days (text only; read-only)
+    #[arg(long, conflicts_with_all = ["export", "plan", "trash", "delete", "yes", "btrfs_qgroups", "btrfs_extents", "json", "types"])]
+    stale_artifacts: bool,
+
+    /// Project inactivity threshold in days for --stale-artifacts and Janitor (default: 90)
+    #[arg(long, value_name = "DAYS", default_value_t = ghostdu::ops::DEFAULT_STALE_DAYS, value_parser = clap::value_parser!(u64).range(1..))]
+    stale_days: u64,
 
     /// Snapshot subcommand (compare two exports)
     #[command(subcommand)]
@@ -227,13 +235,14 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             || cli.yes
             || cli.btrfs_qgroups
             || cli.btrfs_extents
-            || cli.types)
+            || cli.types
+            || cli.stale_artifacts)
     {
         return Ok(emit_cli_error(
             cli.json,
             "diff",
             2,
-            "Cannot combine diff with --export, --import, --plan, --json, --trash, --delete, --yes, --btrfs-qgroups, --btrfs-extents, or --types",
+            "Cannot combine diff with --export, --import, --plan, --json, --trash, --delete, --yes, --btrfs-qgroups, --btrfs-extents, --types, or --stale-artifacts",
         ));
     }
 
@@ -291,6 +300,9 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
 
     if cli.types {
         return run_types(target_path, &scan_options, cli.apparent_size);
+    }
+    if cli.stale_artifacts {
+        return run_stale_artifacts(target_path, &scan_options, cli.stale_days);
     }
     if cli.json {
         return run_headless_json(target_path, &scan_options);
@@ -878,6 +890,20 @@ fn run_imported(
         );
         return Ok(0);
     }
+    if cli.stale_artifacts {
+        let artifacts = fs::unix_now_secs();
+        let found = ghostdu::ops::collect_stale_dev_artifacts(
+            &tree.root_path,
+            &tree.root,
+            artifacts,
+            cli.stale_days,
+        );
+        print!(
+            "{}",
+            ghostdu::ops::format_stale_artifacts_report(&tree.root_path, &found, cli.stale_days)
+        );
+        return Ok(0);
+    }
     if cli.json {
         println!(
             "{}",
@@ -941,6 +967,7 @@ fn apply_cli_display(app: &mut App, cli: &Cli) {
     if cli.cow {
         app.cow = true;
     }
+    app.stale_days = cli.stale_days;
     if let Some(sort) = cli.sort {
         app.sort_mode = match sort {
             SortArg::Size => SortMode::BySizeDesc,
@@ -1512,6 +1539,26 @@ fn run_types(
     Ok(0)
 }
 
+fn run_stale_artifacts(
+    target_path: PathBuf,
+    scan_options: &ScannerOptions,
+    stale_days: u64,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let scanned = scan_directory_with_options(&target_path, None, stop, scan_options.clone())?;
+    let found = ghostdu::ops::collect_stale_dev_artifacts(
+        &scanned.root_path,
+        &scanned.root,
+        fs::unix_now_secs(),
+        stale_days,
+    );
+    print!(
+        "{}",
+        ghostdu::ops::format_stale_artifacts_report(&scanned.root_path, &found, stale_days)
+    );
+    Ok(0)
+}
+
 fn cli_mode(cli: &Cli) -> &'static str {
     if cli.command.is_some() {
         "diff"
@@ -1527,6 +1574,8 @@ fn cli_mode(cli: &Cli) -> &'static str {
         "btrfs_extents"
     } else if cli.types {
         "types"
+    } else if cli.stale_artifacts {
+        "stale_artifacts"
     } else {
         "summary"
     }
@@ -2948,6 +2997,25 @@ mod cli_tests {
         run(parse(&["ghostdu", "--types", &path])).expect("types live");
         run(parse(&["ghostdu", "--import", &snap_str, "--types"])).expect("types import");
         assert_eq!(cli_mode(&parse(&["ghostdu", "--types", &path])), "types");
+        run(parse(&[
+            "ghostdu",
+            "--stale-artifacts",
+            "--stale-days",
+            "30",
+            &path,
+        ]))
+        .expect("stale live");
+        run(parse(&[
+            "ghostdu",
+            "--import",
+            &snap_str,
+            "--stale-artifacts",
+        ]))
+        .expect("stale import");
+        assert_eq!(
+            cli_mode(&parse(&["ghostdu", "--stale-artifacts", &path])),
+            "stale_artifacts"
+        );
     }
 
     #[test]
@@ -4065,6 +4133,8 @@ mod pty_session_tests {
                 btrfs_qgroups: false,
                 btrfs_extents: false,
                 types: false,
+                stale_artifacts: false,
+                stale_days: ghostdu::ops::DEFAULT_STALE_DAYS,
                 sort: None,
                 export: None,
                 import: None,
@@ -4179,6 +4249,8 @@ mod interactive_driver_tests {
                 btrfs_qgroups: false,
                 btrfs_extents: false,
                 types: false,
+                stale_artifacts: false,
+                stale_days: ghostdu::ops::DEFAULT_STALE_DAYS,
                 sort: None,
                 export: None,
                 import: None,

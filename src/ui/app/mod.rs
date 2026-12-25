@@ -364,6 +364,8 @@ pub struct App {
     pub show_preview: bool,
     /// Scope for the `e` file-type breakdown modal (`false` = current dir, `true` = whole scan).
     pub types_scope_global: bool,
+    /// Project inactivity threshold (days) for stale dev-artifact detection in Janitor.
+    pub stale_days: u64,
     /// Snapshot imported from `--import`: browse-only. Every destructive or
     /// rescanning path refuses with a status message instead of touching the
     /// live filesystem (remote dev/ino can never verify locally, and a
@@ -538,6 +540,7 @@ impl App {
             cow: false,
             show_preview: false,
             types_scope_global: false,
+            stale_days: crate::ops::DEFAULT_STALE_DAYS,
             imported: false,
             item_info: None,
             btrfs_summary: None,
