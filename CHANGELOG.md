@@ -17,6 +17,12 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ### Added
 
+- In-TUI FreeDesktop Trash restore browser (`U` key) listing private entries under
+  `$XDG_DATA_HOME/Trash` and same-mount `.Trash-<uid>`. Strictly percent-decodes and validates
+  `.trashinfo` metadata (16 KiB cap, rejects `..`/`.`/NUL/malformed escapes), flags orphaned and
+  colliding targets, restores atomically via `openat2(..., NO_SYMLINKS)` and
+  `RenameFlags::NOREPLACE` (never overwrites), and gates permanent deletion behind an explicit
+  confirmation prompt.
 - Configuration file support (`$XDG_CONFIG_HOME/ghostdu/config.toml` or
   `~/.config/ghostdu/config.toml`, with `--config <PATH>` and `--no-config`) parsed strictly with
   zero new dependencies (64 KiB cap; exit code `2` on malformed TOML, unknown keys including `yes`,

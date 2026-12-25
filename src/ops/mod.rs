@@ -2,6 +2,7 @@ pub mod delete;
 pub mod plan;
 pub mod stale;
 pub mod trash;
+pub mod trash_restore;
 
 pub use delete::{permanently_delete, permanently_delete_verified};
 pub use plan::{
@@ -14,6 +15,10 @@ pub use stale::{
     StaleDevArtifact, DEFAULT_STALE_DAYS,
 };
 pub use trash::{move_to_trash, move_verified_to_trash};
+pub use trash_restore::{
+    collect_trash_entries_in, decode_trash_path, delete_trash_entry_permanently,
+    list_trash_entries, parse_trashinfo, restore_trash_entry, TrashEntry, MAX_TRASHINFO_BYTES,
+};
 
 use std::collections::HashMap;
 use std::fs::File;

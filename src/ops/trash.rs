@@ -283,7 +283,7 @@ fn fd_path(directory: &File) -> io::Result<PathBuf> {
     fs::read_link(format!("/proc/self/fd/{}", directory.as_raw_fd()))
 }
 
-fn open_directory(parent: &File, name: &Path, same_mount: bool) -> io::Result<File> {
+pub(crate) fn open_directory(parent: &File, name: &Path, same_mount: bool) -> io::Result<File> {
     let mut resolve = ResolveFlags::NO_SYMLINKS;
     if same_mount {
         resolve |= ResolveFlags::NO_XDEV;
@@ -308,7 +308,7 @@ fn effective_uid() -> u32 {
 /// kernel refuses to `fsync`. Durability therefore needs a separate readable
 /// handle on the same directory: `O_RDONLY|O_DIRECTORY` on the pinned descriptor
 /// via `openat2(".")` re-opens the same inode without re-resolving a path.
-fn sync_directory(directory: &File) -> io::Result<()> {
+pub(crate) fn sync_directory(directory: &File) -> io::Result<()> {
     let readable = File::from(openat2(
         directory,
         ".",
@@ -365,7 +365,7 @@ fn private_directory(parent: &File, name: &Path) -> io::Result<File> {
     Ok(directory)
 }
 
-fn validate_private(directory: &File) -> io::Result<()> {
+pub(crate) fn validate_private(directory: &File) -> io::Result<()> {
     let meta = directory.metadata()?;
     if meta.uid() != effective_uid() || meta.mode() & 0o077 != 0 {
         return Err(io::Error::other(
@@ -386,7 +386,12 @@ pub(crate) fn swap_test_data_home_override(next: Option<PathBuf>) -> Option<Path
     TEST_XDG_DATA_HOME.with(|cell| cell.replace(next))
 }
 
-fn data_home_path() -> io::Result<PathBuf> {
+#[cfg(test)]
+pub(crate) fn has_test_data_home_override() -> bool {
+    TEST_XDG_DATA_HOME.with(|cell| cell.borrow().is_some())
+}
+
+pub(crate) fn data_home_path() -> io::Result<PathBuf> {
     #[cfg(test)]
     let override_home = TEST_XDG_DATA_HOME.with(|cell| cell.borrow().clone());
     #[cfg(not(test))]
