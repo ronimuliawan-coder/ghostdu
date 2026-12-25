@@ -1,4 +1,7 @@
-use super::delete::{prepare_target_with_mount_roots, protected_dir_identities, verify_identity};
+use super::delete::{
+    prepare_target_strict_with_mount_roots, prepare_target_with_mount_roots,
+    protected_dir_identities, verify_identity,
+};
 use crate::fs::scanner::{parse_mount_points, parse_mount_roots};
 use rustix::fs::{
     mkdirat, openat2, renameat_with, unlinkat, AtFlags, Mode, OFlags, RenameFlags, ResolveFlags,
@@ -36,6 +39,59 @@ pub(crate) fn move_to_trash_confirmed(
     })
 }
 
+/// Move scanned `TrashPlanItem` targets to FreeDesktop Trash in bounded batches
+/// so open `O_PATH` handles stay capped while sharing one mountinfo snapshot per
+/// chunk. Each target is re-captured via `openat2(..., NO_SYMLINKS)` and checked
+/// against its scanned `(dev, ino, is_dir, is_symlink)` before entering the
+/// guarded trash move path.
+pub fn move_verified_to_trash(targets: &[super::plan::TrashPlanItem]) -> TrashResult {
+    const MAX_CLI_TRASH_BATCH: usize = 128;
+    let mut overall = TrashResult::default();
+    for chunk in targets.chunks(MAX_CLI_TRASH_BATCH) {
+        let mut paths = Vec::with_capacity(chunk.len());
+        let mut identities = super::TargetIdentities::new();
+        for item in chunk {
+            let identity = match super::TargetIdentity::capture(&item.path) {
+                Ok(id) => id,
+                Err(error) => {
+                    overall.failed.push((item.path.clone(), error.to_string()));
+                    continue;
+                }
+            };
+            if !identity.matches_ids(item.dev, item.ino, item.is_dir, item.is_symlink) {
+                overall.failed.push((
+                    item.path.clone(),
+                    "Target changed since scan; run --plan again".to_string(),
+                ));
+                continue;
+            }
+            identities.insert(item.path.clone(), identity);
+            paths.push(item.path.clone());
+        }
+        if !paths.is_empty() {
+            let batch = move_to_trash_confirmed_strict(&paths, &identities);
+            overall.succeeded.extend(batch.succeeded);
+            overall.failed.extend(batch.failed);
+            overall.warnings.extend(batch.warnings);
+        }
+    }
+    overall
+}
+
+fn move_to_trash_confirmed_strict(
+    paths: &[PathBuf],
+    identities: &super::TargetIdentities,
+) -> TrashResult {
+    trash_with_destination_mode(
+        paths,
+        |path, target| super::verify_confirmed(identities, path, target),
+        trash_directory,
+        fs::read("/proc/self/mountinfo"),
+        protected_dir_identities(),
+        true,
+    )
+}
+
 fn trash_with_verification<P: AsRef<Path>>(
     paths: &[P],
     verify: impl Fn(&Path, &File) -> io::Result<()>,
@@ -60,9 +116,20 @@ fn trash_with_destination<P: AsRef<Path>>(
 fn trash_with_destination_impl<P: AsRef<Path>>(
     paths: &[P],
     verify: impl Fn(&Path, &File) -> io::Result<()>,
+    resolve: impl FnMut(&File) -> io::Result<(File, Option<PathBuf>, Option<String>)>,
+    mountinfo: io::Result<Vec<u8>>,
+    protected: Vec<(PathBuf, u64, u64)>,
+) -> TrashResult {
+    trash_with_destination_mode(paths, verify, resolve, mountinfo, protected, false)
+}
+
+fn trash_with_destination_mode<P: AsRef<Path>>(
+    paths: &[P],
+    verify: impl Fn(&Path, &File) -> io::Result<()>,
     mut resolve: impl FnMut(&File) -> io::Result<(File, Option<PathBuf>, Option<String>)>,
     mountinfo: io::Result<Vec<u8>>,
     protected: Vec<(PathBuf, u64, u64)>,
+    strict_no_symlinks: bool,
 ) -> TrashResult {
     let mut result = TrashResult::default();
     // Exactly one mountinfo read per batch (review round 1, Qodo finding 6;
@@ -86,8 +153,11 @@ fn trash_with_destination_impl<P: AsRef<Path>>(
         // The warning is produced by a successful resolve, so it is carried out
         // alongside the move result and only recorded when the move also worked.
         let moved: io::Result<Option<String>> = (|| {
-            let (parent, name, target) =
-                prepare_target_with_mount_roots(path, &mount_roots, &protected)?;
+            let (parent, name, target) = if strict_no_symlinks {
+                prepare_target_strict_with_mount_roots(path, &mount_roots, &protected)?
+            } else {
+                prepare_target_with_mount_roots(path, &mount_roots, &protected)?
+            };
             verify(path, &target)?;
             topology.check_target(&target)?;
             let original = fd_path(&parent)?.join(OsStr::from_bytes(name.to_bytes()));
@@ -2006,5 +2076,132 @@ mod coverage_tests {
         assert!(message.contains("arrival in the trash"), "{message}");
         assert!(message.contains("boom"), "{message}");
         assert!(message.contains("not guaranteed"), "{message}");
+    }
+
+    #[test]
+    fn move_verified_to_trash_moves_matching_target_and_rejects_drift_and_symlinks() {
+        use std::os::unix::fs::MetadataExt;
+        let xdg = tempfile::tempdir().unwrap();
+        let _guard = crate::XdgGuard::set(xdg.path());
+        let src = tempfile::tempdir().unwrap();
+
+        // Matching file moves cleanly to the isolated temp trash.
+        let good = src.path().join("good.log");
+        std::fs::write(&good, "bye").unwrap();
+        let good_meta = std::fs::symlink_metadata(&good).unwrap();
+
+        // Replaced file (different inode) fails closed and remains untouched.
+        let swapped = src.path().join("swapped.log");
+        std::fs::write(&swapped, "new-content").unwrap();
+        let swapped_meta = std::fs::symlink_metadata(&swapped).unwrap();
+
+        // Missing file fails capture.
+        let missing = src.path().join("missing.log");
+
+        // Intermediate symlink ancestor fails NO_SYMLINKS capture.
+        let real_dir = src.path().join("real");
+        std::fs::create_dir(&real_dir).unwrap();
+        let inner = real_dir.join("inner.log");
+        std::fs::write(&inner, "keep").unwrap();
+        let inner_meta = std::fs::symlink_metadata(&inner).unwrap();
+        let link_dir = src.path().join("link");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        let targets = vec![
+            crate::ops::plan::TrashPlanItem {
+                path: good.clone(),
+                dev: good_meta.dev(),
+                ino: good_meta.ino(),
+                is_dir: false,
+                is_symlink: false,
+            },
+            crate::ops::plan::TrashPlanItem {
+                path: swapped.clone(),
+                dev: swapped_meta.dev(),
+                ino: swapped_meta.ino().wrapping_add(1),
+                is_dir: false,
+                is_symlink: false,
+            },
+            crate::ops::plan::TrashPlanItem {
+                path: missing.clone(),
+                dev: 1,
+                ino: 1,
+                is_dir: false,
+                is_symlink: false,
+            },
+            crate::ops::plan::TrashPlanItem {
+                path: link_dir.join("inner.log"),
+                dev: inner_meta.dev(),
+                ino: inner_meta.ino(),
+                is_dir: false,
+                is_symlink: false,
+            },
+        ];
+        let result = move_verified_to_trash(&targets);
+        assert_eq!(result.succeeded, vec![good.clone()]);
+        assert!(!good.exists());
+        assert_eq!(
+            fs::read_dir(xdg.path().join("Trash/info")).unwrap().count(),
+            1
+        );
+        assert_eq!(result.failed.len(), 3);
+        assert!(swapped.exists(), "replaced file must remain untouched");
+        assert!(
+            inner.exists(),
+            "symlink-traversed file must remain untouched"
+        );
+        assert!(result.failed[0].1.contains("Target changed since scan"));
+
+        // Empty plan performs no work.
+        let empty = move_verified_to_trash(&[]);
+        assert!(empty.succeeded.is_empty() && empty.failed.is_empty() && empty.warnings.is_empty());
+    }
+
+    #[test]
+    fn strict_prepare_rejects_parent_swapped_to_symlink_targeting_same_hardlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_a = dir.path().join("dir_a");
+        let dir_b = dir.path().join("dir_b");
+        let dir_a_moved = dir.path().join("dir_a_moved");
+        std::fs::create_dir(&dir_a).unwrap();
+        std::fs::create_dir(&dir_b).unwrap();
+
+        let target_a = dir_a.join("shared.log");
+        let target_b = dir_b.join("shared.log");
+        std::fs::write(&target_a, "payload").unwrap();
+        std::fs::hard_link(&target_a, &target_b).unwrap();
+        let meta = std::fs::symlink_metadata(&target_a).unwrap();
+        let identity = crate::ops::TargetIdentity::capture(&target_a).unwrap();
+
+        // Simulate swapping the parent directory with a symlink to dir_b, which
+        // holds a different link to the exact same (dev, ino).
+        std::fs::rename(&dir_a, &dir_a_moved).unwrap();
+        std::os::unix::fs::symlink(&dir_b, &dir_a).unwrap();
+
+        let mount_roots = parse_mount_roots(&fs::read("/proc/self/mountinfo").unwrap());
+        let protected = protected_dir_identities();
+
+        // Non-strict canonicalizes dir_a -> dir_b and would open the wrong link.
+        let (_, _, followed) =
+            prepare_target_with_mount_roots(&target_a, &mount_roots, &protected).unwrap();
+        let mut ids = crate::ops::TargetIdentities::new();
+        ids.insert(target_a.clone(), identity.clone());
+        assert!(crate::ops::verify_confirmed(&ids, &target_a, &followed).is_ok());
+
+        // Strict preparation refuses the symlinked parent without canonicalizing.
+        assert!(
+            prepare_target_strict_with_mount_roots(&target_a, &mount_roots, &protected).is_err()
+        );
+
+        let result = move_verified_to_trash(&[crate::ops::plan::TrashPlanItem {
+            path: target_a,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            is_dir: false,
+            is_symlink: false,
+        }]);
+        assert!(result.succeeded.is_empty());
+        assert_eq!(result.failed.len(), 1);
+        assert!(target_b.exists(), "alternate hard link must stay untouched");
     }
 }

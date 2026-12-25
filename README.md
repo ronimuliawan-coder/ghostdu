@@ -189,6 +189,10 @@ ghostdu --json ~
 ghostdu --plan ~
 ghostdu --plan --json ~
 
+# Move planned safe-to-clean items to FreeDesktop Trash (exit 0 ok, 1 fatal/refused, 2 usage, 3 partial)
+ghostdu --trash --yes ~
+ghostdu --trash --yes --json ~
+
 # Export a scan to a snapshot file, browse it later read-only
 ghostdu --export /tmp/before.json /var
 ghostdu --import /tmp/before.json
@@ -208,7 +212,7 @@ Run the comprehensive unit and integration test suite:
 cargo test
 ```
 
-All 336 unit and integration tests (plus 2 environment-gated ignored tests) verify:
+All 341 unit and integration tests (plus 2 environment-gated ignored tests) verify:
 - Automatic virtual filesystem exclusion (`/proc`, `/sys`, `/dev`, `/run`)
 - Inode deduplication on hard links
 - Safety tier classification and system deletion guardrails

@@ -61,6 +61,64 @@ impl PlanCategory {
     }
 }
 
+pub const SKIP_TRASH_ONLY_REASON: &str = "trash contents require permanent delete in TUI";
+pub const SKIP_PARTIAL_SCAN_REASON: &str =
+    "partial scan; rescan without truncation before trashing";
+pub const SKIP_UNVERIFIED_TARGET_REASON: &str =
+    "target directory lacks build-tool marker (Cargo.toml, pom.xml, build.sbt, or CACHEDIR.TAG)";
+pub const SKIP_UNVERIFIED_LOG_REASON: &str =
+    "log file is outside known log directories (/var/log, .local/state/log(s), .npm/_logs)";
+
+fn is_known_log_path(path: &Path) -> bool {
+    use std::path::Component;
+    if path.starts_with("/var/log") {
+        return true;
+    }
+    let normals: Vec<&std::ffi::OsStr> = path
+        .components()
+        .filter_map(|comp| match comp {
+            Component::Normal(seg) => Some(seg),
+            _ => None,
+        })
+        .collect();
+    normals
+        .windows(3)
+        .any(|w| w[0] == ".local" && w[1] == "state" && (w[2] == "log" || w[2] == "logs"))
+        || normals
+            .windows(2)
+            .any(|w| w[0] == ".npm" && w[1] == "_logs")
+}
+
+/// Explain why a `DeleteSafety::Safe` item requires explicit human selection
+/// in the TUI instead of unattended `--trash --yes`, or `None` when structural
+/// evidence backs the classification.
+pub fn unattended_skip_reason(path: &Path, kind: GhostKind) -> Option<&'static str> {
+    match kind {
+        GhostKind::Trash => Some(SKIP_TRASH_ONLY_REASON),
+        GhostKind::BuildCache if path.file_name() == Some(std::ffi::OsStr::new("target")) => {
+            let has_tag_inside = path.join("CACHEDIR.TAG").is_file();
+            let has_sibling_marker = path.parent().is_some_and(|parent| {
+                ["Cargo.toml", "pom.xml", "build.sbt", "CACHEDIR.TAG"]
+                    .iter()
+                    .any(|marker| parent.join(marker).is_file())
+            });
+            if has_tag_inside || has_sibling_marker {
+                None
+            } else {
+                Some(SKIP_UNVERIFIED_TARGET_REASON)
+            }
+        }
+        GhostKind::LogFiles => {
+            if is_known_log_path(path) {
+                None
+            } else {
+                Some(SKIP_UNVERIFIED_LOG_REASON)
+            }
+        }
+        _ => None,
+    }
+}
+
 /// One cleanable unit. A directory unit covers its whole subtree; grouped
 /// loose files share their parent row while targeting only the listed files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +131,9 @@ pub struct CleanableItem {
     pub trash_only_delete: bool,
     /// False when the item or any constituent file was only partially scanned.
     pub is_complete: bool,
+    /// Set when unattended `--trash --yes` must skip this item (human choice
+    /// in the TUI remains allowed).
+    pub unattended_skip_reason: Option<&'static str>,
 }
 
 /// All cleanable units in one category, sorted largest-first.
@@ -109,14 +170,14 @@ pub fn collect_cleanable_groups_with_options(
     }
 
     let mut groups: [Vec<CleanableItem>; 4] = Default::default();
-    let mut loose: HashMap<(PathBuf, usize), LooseBucket> = HashMap::new();
+    let mut loose: HashMap<(PathBuf, usize, Option<&'static str>), LooseBucket> = HashMap::new();
 
     fn walk(
         node: &FileEntry,
         cursor: &mut PathCursor,
         allow_self: bool,
         groups: &mut [Vec<CleanableItem>; 4],
-        loose: &mut HashMap<(PathBuf, usize), LooseBucket>,
+        loose: &mut HashMap<(PathBuf, usize, Option<&'static str>), LooseBucket>,
     ) {
         if allow_self && node.delete_safety == DeleteSafety::Safe {
             if let Some(category) = PlanCategory::classify(node.ghost_kind) {
@@ -133,6 +194,7 @@ pub fn collect_cleanable_groups_with_options(
                     && !node.has_excluded_descendant()
                 {
                     let node_path = cursor.as_path().to_path_buf();
+                    let skip_reason = unattended_skip_reason(&node_path, node.ghost_kind);
                     groups[slot].push(CleanableItem {
                         category,
                         display: node_path.to_string_lossy().into_owned(),
@@ -140,21 +202,25 @@ pub fn collect_cleanable_groups_with_options(
                         size: node.disk_usage,
                         trash_only_delete: trash_only,
                         is_complete: node.is_complete,
+                        unattended_skip_reason: skip_reason,
                     });
                     return; // Unit covers its subtree; do not descend.
                 }
                 if !node.is_dir {
                     let node_path = cursor.as_path();
+                    let skip_reason = unattended_skip_reason(node_path, node.ghost_kind);
                     let parent = node_path
                         .parent()
                         .map(|p| p.to_path_buf())
                         .unwrap_or_else(|| node_path.to_path_buf());
-                    let entry = loose.entry((parent, slot)).or_insert(LooseBucket {
-                        files: Vec::new(),
-                        size: 0,
-                        trash_only: false,
-                        all_complete: true,
-                    });
+                    let entry = loose
+                        .entry((parent, slot, skip_reason))
+                        .or_insert(LooseBucket {
+                            files: Vec::new(),
+                            size: 0,
+                            trash_only: false,
+                            all_complete: true,
+                        });
                     entry.files.push(node_path.to_path_buf());
                     entry.size = entry.size.saturating_add(node.disk_usage);
                     entry.trash_only |= trash_only;
@@ -172,7 +238,7 @@ pub fn collect_cleanable_groups_with_options(
 
     let mut cursor = PathCursor::new(scope_path);
     walk(scope, &mut cursor, include_root, &mut groups, &mut loose);
-    for ((parent, slot), mut bucket) in loose {
+    for ((parent, slot, skip_reason), mut bucket) in loose {
         bucket.files.sort();
         let category = PlanCategory::ALL[slot];
         groups[slot].push(CleanableItem {
@@ -182,6 +248,7 @@ pub fn collect_cleanable_groups_with_options(
             size: bucket.size,
             trash_only_delete: bucket.trash_only,
             is_complete: bucket.all_complete,
+            unattended_skip_reason: skip_reason,
         });
     }
 
@@ -202,6 +269,122 @@ pub fn collect_cleanable_groups_with_options(
             }
         })
         .collect()
+}
+
+/// A planned filesystem target paired with the identity observed during scan
+/// so actuation can fail closed if the entry was replaced before execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashPlanItem {
+    pub path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+}
+
+/// A planned item intentionally omitted from unattended `--trash --yes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedPlanItem {
+    pub item: CleanableItem,
+    pub reason: &'static str,
+    pub is_partial: bool,
+}
+
+/// Partition planned cleanable groups into identity-pinned trashable targets
+/// and skipped items (trash-only contents, partially scanned subtrees, and
+/// name-only matches lacking structural evidence). Target paths are
+/// deduplicated while preserving order.
+pub fn collect_trash_targets(
+    scope_path: &Path,
+    scope: &FileEntry,
+    groups: &[CleanableGroup],
+) -> (Vec<TrashPlanItem>, Vec<SkippedPlanItem>) {
+    use std::collections::HashSet;
+
+    let mut ordered_paths = Vec::new();
+    let mut seen_paths = HashSet::new();
+    let mut skipped = Vec::new();
+    for group in groups {
+        for item in &group.items {
+            if item.trash_only_delete {
+                skipped.push(SkippedPlanItem {
+                    item: item.clone(),
+                    reason: SKIP_TRASH_ONLY_REASON,
+                    is_partial: false,
+                });
+                continue;
+            }
+            if !item.is_complete {
+                skipped.push(SkippedPlanItem {
+                    item: item.clone(),
+                    reason: SKIP_PARTIAL_SCAN_REASON,
+                    is_partial: true,
+                });
+                continue;
+            }
+            if let Some(reason) = item.unattended_skip_reason {
+                skipped.push(SkippedPlanItem {
+                    item: item.clone(),
+                    reason,
+                    is_partial: false,
+                });
+                continue;
+            }
+            for target in &item.targets {
+                if seen_paths.insert(target.clone()) {
+                    ordered_paths.push(target.clone());
+                }
+            }
+        }
+    }
+    let identities = resolve_scanned_identities(scope_path, scope, &seen_paths);
+    let targets = ordered_paths
+        .into_iter()
+        .filter_map(|path| {
+            identities
+                .get(&path)
+                .map(|&(dev, ino, is_dir, is_symlink)| TrashPlanItem {
+                    path,
+                    dev,
+                    ino,
+                    is_dir,
+                    is_symlink,
+                })
+        })
+        .collect();
+    (targets, skipped)
+}
+
+fn resolve_scanned_identities(
+    scope_path: &Path,
+    scope: &FileEntry,
+    wanted: &std::collections::HashSet<PathBuf>,
+) -> HashMap<PathBuf, (u64, u64, bool, bool)> {
+    fn walk(
+        entry: &FileEntry,
+        cursor: &mut PathCursor,
+        wanted: &std::collections::HashSet<PathBuf>,
+        out: &mut HashMap<PathBuf, (u64, u64, bool, bool)>,
+    ) {
+        let path = cursor.as_path();
+        if wanted.contains(path) {
+            out.insert(
+                path.to_path_buf(),
+                (entry.dev, entry.ino, entry.is_dir, entry.is_symlink),
+            );
+        }
+        for child in &entry.children {
+            let saved = cursor.push_entry_name(&child.name);
+            walk(child, cursor, wanted, out);
+            cursor.pop_to(saved);
+        }
+    }
+    let mut out = HashMap::new();
+    if !wanted.is_empty() {
+        let mut cursor = PathCursor::new(scope_path);
+        walk(scope, &mut cursor, wanted, &mut out);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -338,6 +521,92 @@ mod tests {
         );
         assert_eq!(groups[3].items[0].size, 50);
         assert!(groups[3].items[0].is_complete);
+
+        // Partition trashable targets (with scanned identities) vs skipped items.
+        // Without markers or known log directories, target/ and *.log stay skipped.
+        let (targets, skipped) = collect_trash_targets(Path::new("/home/alice"), &root, &groups);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(
+            targets[0].path,
+            PathBuf::from("/home/alice/.cache/google-chrome")
+        );
+        assert_eq!(
+            (targets[0].dev, targets[0].ino, targets[0].is_dir),
+            (1, 3, true)
+        );
+        assert_eq!(skipped.len(), 3);
+        assert!(skipped.iter().any(|s| s.reason == SKIP_TRASH_ONLY_REASON));
+        assert!(skipped
+            .iter()
+            .any(|s| s.reason == SKIP_UNVERIFIED_TARGET_REASON));
+        assert!(skipped
+            .iter()
+            .any(|s| s.reason == SKIP_UNVERIFIED_LOG_REASON));
+        // Empty wanted set skips walking the tree cleanly.
+        let (no_targets, no_skipped) = collect_trash_targets(Path::new("/home/alice"), &root, &[]);
+        assert!(no_targets.is_empty() && no_skipped.is_empty());
+    }
+
+    #[test]
+    fn unattended_guards_check_build_markers_log_dirs_and_completeness() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Rust target with Cargo.toml marker is unattended-safe; bare target is skipped.
+        let rust_proj = dir.path().join("rust-app");
+        let rust_target = rust_proj.join("target");
+        std::fs::create_dir_all(&rust_target).unwrap();
+        std::fs::write(rust_proj.join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+        assert_eq!(
+            unattended_skip_reason(&rust_target, GhostKind::BuildCache),
+            None
+        );
+
+        let tag_target = dir.path().join("tagged").join("target");
+        std::fs::create_dir_all(&tag_target).unwrap();
+        std::fs::write(tag_target.join("CACHEDIR.TAG"), "Signature").unwrap();
+        assert_eq!(
+            unattended_skip_reason(&tag_target, GhostKind::BuildCache),
+            None
+        );
+
+        let bare_target = dir.path().join("docs").join("target");
+        std::fs::create_dir_all(&bare_target).unwrap();
+        assert_eq!(
+            unattended_skip_reason(&bare_target, GhostKind::BuildCache),
+            Some(SKIP_UNVERIFIED_TARGET_REASON)
+        );
+
+        // Known log dirs pass; loose user *.log files are skipped.
+        assert_eq!(
+            unattended_skip_reason(Path::new("/var/log/app.log"), GhostKind::LogFiles),
+            None
+        );
+        assert_eq!(
+            unattended_skip_reason(
+                Path::new("/home/u/.local/state/logs/app.log"),
+                GhostKind::LogFiles
+            ),
+            None
+        );
+        assert_eq!(
+            unattended_skip_reason(Path::new("/home/u/.npm/_logs/n.log"), GhostKind::LogFiles),
+            None
+        );
+        assert_eq!(
+            unattended_skip_reason(Path::new("/home/u/docs/notes.log"), GhostKind::LogFiles),
+            Some(SKIP_UNVERIFIED_LOG_REASON)
+        );
+
+        // Partial items are skipped with is_partial = true.
+        let mut partial_entry =
+            FileEntry::new_dir("target", 1, 1, GhostKind::BuildCache, DeleteSafety::Safe);
+        partial_entry.is_complete = false;
+        let groups = collect_cleanable_groups_with_options(&rust_target, &partial_entry, true);
+        let (targets, skipped) = collect_trash_targets(&rust_target, &partial_entry, &groups);
+        assert!(targets.is_empty());
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped[0].is_partial);
+        assert_eq!(skipped[0].reason, SKIP_PARTIAL_SCAN_REASON);
     }
 
     #[test]
