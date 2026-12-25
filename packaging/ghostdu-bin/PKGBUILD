@@ -1,16 +1,18 @@
 # Maintainer: Roni Muliawan <ronimuliawan@proton.me>
 pkgname=ghostdu-bin
 pkgver=0.3.0
-pkgrel=1
+pkgrel=2
 pkgdesc="High-performance TUI disk usage analyzer and ghost space detector (precompiled binary)"
-arch=('x86_64')
+arch=('x86_64' 'aarch64')
 url="https://github.com/ronimuliawan-coder/ghostdu"
 license=('MIT')
 provides=('ghostdu')
 conflicts=('ghostdu')
 # Built by .github/workflows/release.yml; run `updpkgsums` when bumping.
-source=("$pkgname-$pkgver-x86_64.tar.gz::$url/releases/download/v$pkgver/ghostdu-$pkgver-x86_64.tar.gz")
-sha256sums=('233167c538054257e5e3ea257e70e3f6beab8b79d7f5d52219226a4605638fb4')
+source_x86_64=("$pkgname-$pkgver-x86_64.tar.gz::$url/releases/download/v$pkgver/ghostdu-$pkgver-x86_64.tar.gz")
+source_aarch64=("$pkgname-$pkgver-aarch64.tar.gz::$url/releases/download/v$pkgver/ghostdu-$pkgver-aarch64.tar.gz")
+sha256sums_x86_64=('233167c538054257e5e3ea257e70e3f6beab8b79d7f5d52219226a4605638fb4')
+sha256sums_aarch64=('c99001c6dd21dbce30f18aa82d79344deca3ef1f8bbed6b2b1d9a50e31abdcb0')
 
 package() {
   install -Dm755 "ghostdu" "$pkgdir/usr/bin/ghostdu"
