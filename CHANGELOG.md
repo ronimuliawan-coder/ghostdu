@@ -17,6 +17,10 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ### Added
 
+- Opt-in `--btrfs-qgroups` flag querying `BTRFS_IOC_GET_SUBVOL_INFO` and
+  `BTRFS_IOC_TREE_SEARCH` on the Btrfs quota tree directly in Rust to report per-subvolume
+  referenced, exclusive, and shared bytes (requires `CAP_SYS_ADMIN` and enabled quotas; degrades
+  explicitly on non-Btrfs, `EPERM`, or disabled quotas).
 - Guarded `--trash --yes` CLI mode (text or `--json`, reusing `TargetIdentity` + FreeDesktop Trash
   guardrails, skipping trash-only entries, refusing without `--yes`, and returning exit codes `0`
   success, `1` fatal/refused, `2` usage, `3` partial failure).
