@@ -26,6 +26,12 @@ request as the change (and keep the local developer QA checklist in sync).
   pruned immediately (matching `.gitignore` semantics: use `--exclude 'dir/*' --exclude '!dir/keep'`
   to re-include descendants).
 
+### Fixed
+
+- Widened the 2-column Help modal (`?`) from 72 to 78 columns (matching the Btrfs modal) and
+  tightened shortcut copy so every row fits cleanly without clipping at `72×24`, `80×24`, and wider
+  terminals.
+
 ---
 
 ## [0.3.0] — 2026-12-25

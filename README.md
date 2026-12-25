@@ -116,6 +116,7 @@ ghostdu /          # scan your whole system
 | `o` | Open highlighted path with desktop handler (`xdg-open`) |
 | `y` | Copy highlighted path to clipboard |
 | `!` | Open `$SHELL` in current directory, rescan on exit |
+| `b` / `B` | Open on-demand Btrfs qgroups & extent-tree summary modal (`r` refreshes; requires `CAP_SYS_ADMIN`, degrades explicitly otherwise) |
 | `1` / `2` | Switch Ghost Inspector tab (Docker vs Deleted-open files) |
 | `p` | Prune Docker dangling resources (Ghost Inspector) |
 | `K` | Terminate process holding deleted-open file (Ghost Inspector Tab 2) |
@@ -145,6 +146,11 @@ ghostdu diff before.json after.json # see what grew between two scans
 
 sudo ghostdu --btrfs-qgroups /home  # Btrfs subvolume/qgroup space (needs quotas enabled)
 sudo ghostdu --btrfs-extents /home  # Btrfs extent-tree CoW accounting (no quotas needed)
+
+# Exclude by substring, glob (*, ?, **, [...], \x), or ordered negation (!PATTERN)
+ghostdu --exclude '*.log' --exclude '!keep.log' ~
+# Excluded parent dirs are pruned immediately; exclude contents to keep a descendant:
+ghostdu --exclude 'build/*' --exclude '!build/release' .
 ```
 
 Run `ghostdu --help` for every flag (`--cross-mounts`/`--cm`, `--exclude`, `--depth`, `--safe-only`, `--ghost-only`, `--hide-ghost`, `--apparent-size`, `--cow`, `--sort`, `--print-completions`, `--print-manpage`). See [JSON_SCHEMA.md](JSON_SCHEMA.md) for the frozen JSON format and exit codes (`0` ok, `1` error/refused, `2` bad flags, `3` partial).

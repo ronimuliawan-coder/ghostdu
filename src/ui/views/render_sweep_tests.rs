@@ -1121,7 +1121,7 @@ fn btrfs_modal_renders_all_states() {
     fx.app.active_view = ActiveView::HelpModal;
     let help_out = render(&fx.app, 80, 24);
     assert!(
-        help_out.contains("Toggle Stale-only"),
+        help_out.contains("Stale-only (🧊≥180d)"),
         "missing stale filter row in help modal:\n{help_out}"
     );
     assert!(
@@ -1137,4 +1137,54 @@ fn btrfs_modal_renders_all_states() {
         Err("not btrfs".to_string()),
     ));
     assert!(render(&fx.app, 90, 26).contains("quotas disabled"));
+}
+
+#[test]
+fn wide_help_modal_fits_all_rows_without_clipping() {
+    let mut fx = fixture();
+    fx.app.active_view = ActiveView::HelpModal;
+    let expected_rows = [
+        "NAVIGATION & BROWSING",
+        "j / Down    Cursor down",
+        "k / Up      Cursor up",
+        "PgDn/PgUp   Page down / up",
+        "Enter / l   Enter folder",
+        "Bksp / h    Parent folder",
+        "\\  /  ~     Root / Home",
+        "Home / End  Top / Bottom",
+        "i / b       Item info / Btrfs",
+        "T / J       Top 50 / Janitor",
+        "! / o / y   Shell / Open / Copy",
+        "s           Cycle sort order",
+        "A           Apparent size",
+        "c           Safe-only (🟢)",
+        "m           Stale-only (🧊≥180d)",
+        "/           Live search / filter",
+        "q / Ctrl+C  Quit ghostdu",
+        "SELECTION & REMOVAL",
+        "Space       Select / deselect",
+        "a           Select all visible",
+        "t / w       Move to Wastebin",
+        "d / D       Permanent delete",
+        "SAFETY TIERS & GHOST",
+        "🟢 Safe     Caches, Trash, Dumps",
+        "🟡 Recheck  Deps, AI, ISOs",
+        "⚪ User     Code, personal",
+        "🔴 System   Protected (locked)",
+        "Tab / g     Ghost / Docker",
+        "?           Toggle this help",
+    ];
+    for width in [72, 80, 100] {
+        let out = render(&fx.app, width, 24);
+        assert!(
+            out.contains("ghostdu Keyboard Shortcuts (? or Esc to close)"),
+            "title clipped at width {width}:\n{out}"
+        );
+        for row in expected_rows {
+            assert!(
+                out.contains(row),
+                "wide help modal missing or clipped '{row}' at width {width}:\n{out}"
+            );
+        }
+    }
 }

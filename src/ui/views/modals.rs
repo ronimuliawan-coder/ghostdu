@@ -420,7 +420,7 @@ pub(super) fn render_confirm_modal(f: &mut Frame, app: &App, screen: Rect) {
 pub(super) fn render_help_modal(f: &mut Frame, screen: Rect) {
     let is_wide = screen.width >= 72;
     let popup_width = if is_wide {
-        72.min(screen.width.saturating_sub(2))
+        78.min(screen.width.saturating_sub(2))
     } else {
         screen.width.saturating_sub(2)
     };
@@ -459,23 +459,23 @@ pub(super) fn render_help_modal(f: &mut Frame, screen: Rect) {
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             )),
-            Line::from("  j / Down     Cursor down"),
-            Line::from("  k / Up       Cursor up"),
-            Line::from("  PgDn / PgUp  Page down / up"),
-            Line::from("  Enter / l    Enter folder"),
-            Line::from("  Bksp / h     Parent folder (to /)"),
-            Line::from("  \\  /  ~      Root (/) / Home (~)"),
-            Line::from("  Home / End   Top / Bottom"),
+            Line::from(" j / Down    Cursor down"),
+            Line::from(" k / Up      Cursor up"),
+            Line::from(" PgDn/PgUp   Page down / up"),
+            Line::from(" Enter / l   Enter folder"),
+            Line::from(" Bksp / h    Parent folder"),
+            Line::from(" \\  /  ~     Root / Home"),
+            Line::from(" Home / End  Top / Bottom"),
             Line::from(""),
-            Line::from("  i / b        Item info / Btrfs"),
-            Line::from("  T / J        Top 50 files / Janitor"),
-            Line::from("  ! / o / y    Shell here / Open / Copy path"),
-            Line::from("  s            Cycle sort order"),
-            Line::from("  A            Toggle Apparent size"),
-            Line::from("  c            Toggle Safe-only filter (🟢)"),
-            Line::from("  m            Toggle Stale-only filter (🧊 ≥180d)"),
-            Line::from("  /            Live search / filter"),
-            Line::from("  q / Ctrl+C   Quit ghostdu"),
+            Line::from(" i / b       Item info / Btrfs"),
+            Line::from(" T / J       Top 50 / Janitor"),
+            Line::from(" ! / o / y   Shell / Open / Copy"),
+            Line::from(" s           Cycle sort order"),
+            Line::from(" A           Apparent size"),
+            Line::from(" c           Safe-only (🟢)"),
+            Line::from(" m           Stale-only (🧊≥180d)"),
+            Line::from(" /           Live search / filter"),
+            Line::from(" q / Ctrl+C  Quit ghostdu"),
         ];
 
         let right_col = vec![
@@ -485,10 +485,10 @@ pub(super) fn render_help_modal(f: &mut Frame, screen: Rect) {
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
             )),
-            Line::from("  Space        Select / deselect item"),
-            Line::from("  a            Select all visible"),
-            Line::from("  t / w        Move to Wastebin"),
-            Line::from("  d / D        Permanent delete"),
+            Line::from(" Space       Select / deselect"),
+            Line::from(" a           Select all visible"),
+            Line::from(" t / w       Move to Wastebin"),
+            Line::from(" d / D       Permanent delete"),
             Line::from(""),
             Line::from(Span::styled(
                 "SAFETY TIERS & GHOST",
@@ -496,12 +496,12 @@ pub(super) fn render_help_modal(f: &mut Frame, screen: Rect) {
                     .fg(Color::Magenta)
                     .add_modifier(Modifier::BOLD),
             )),
-            Line::from("  🟢 Safe      Caches, Trash, Coredumps"),
-            Line::from("  🟡 Recheck   Deps, AI models, ISOs"),
-            Line::from("  ⚪ User      Code & personal files"),
-            Line::from("  🔴 System    Protected (locked delete)"),
-            Line::from("  Tab / g      Ghost / Docker view"),
-            Line::from("  ?            Toggle this help"),
+            Line::from(" 🟢 Safe     Caches, Trash, Dumps"),
+            Line::from(" 🟡 Recheck  Deps, AI, ISOs"),
+            Line::from(" ⚪ User     Code, personal"),
+            Line::from(" 🔴 System   Protected (locked)"),
+            Line::from(" Tab / g     Ghost / Docker"),
+            Line::from(" ?           Toggle this help"),
         ];
 
         f.render_widget(block, area);
