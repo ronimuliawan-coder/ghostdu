@@ -456,11 +456,11 @@ fn test_category_taxonomy_scanning() {
     );
     assert_eq!(
         find_child("target").delete_safety,
-        ghostdu_scanner::DeleteSafety::Safe
+        ghostdu_scanner::DeleteSafety::Recheck
     );
     assert_eq!(
         find_child("system.log").delete_safety,
-        ghostdu_scanner::DeleteSafety::Safe
+        ghostdu_scanner::DeleteSafety::Recheck
     );
     assert_eq!(
         find_child("node_modules").delete_safety,
@@ -479,9 +479,9 @@ fn test_category_taxonomy_scanning() {
         ghostdu_scanner::DeleteSafety::UserData
     );
 
-    // Verify safe reclaimable calculation
+    // Verify safe reclaimable calculation (bare target and system.log require Recheck)
     assert!(root.safe_reclaimable_bytes() > 0);
-    assert_eq!(root.safe_items_count(), 3); // .Trash-1000, target, system.log
+    assert_eq!(root.safe_items_count(), 1); // .Trash-1000 only
 
     // Verify Safe-Only filter in App
     let mut app = ghostdu::ui::App::new(scanned.root_path, scanned.root);
@@ -490,7 +490,7 @@ fn test_category_taxonomy_scanning() {
     app.toggle_safe_filter();
     assert!(app.safe_only_filter);
     let safe_children = app.visible_children();
-    assert_eq!(safe_children.len(), 3);
+    assert_eq!(safe_children.len(), 1);
     for child in safe_children {
         assert_eq!(child.delete_safety, ghostdu_scanner::DeleteSafety::Safe);
     }
@@ -1094,10 +1094,12 @@ fn test_truncation_preserves_grapheme_boundaries() {
 #[test]
 fn test_duplicate_safe_hardlink_stored_totals() {
     let dir = tempfile::tempdir().unwrap();
-    let original = dir.path().join("original.log");
+    let log_dir = dir.path().join(".local/state/logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    let original = log_dir.join("original.log");
     fs::write(&original, vec![b'x'; 4096]).unwrap();
-    fs::hard_link(&original, dir.path().join("alias.log")).unwrap();
-    let root = ghostdu_scanner::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)))
+    fs::hard_link(&original, log_dir.join("alias.log")).unwrap();
+    let root = ghostdu_scanner::scan_directory(&log_dir, None, Arc::new(AtomicBool::new(false)))
         .unwrap()
         .root;
     let duplicate = root
@@ -1134,6 +1136,7 @@ fn test_snap_archives_are_not_virtual_filesystems() {
 #[test]
 fn test_external_hardlinks_do_not_inflate_safe_directory_savings() {
     let fixture = tempfile::tempdir().unwrap();
+    fs::write(fixture.path().join("Cargo.toml"), "[package]\n").unwrap();
     let safe = fixture.path().join("target");
     fs::create_dir(&safe).unwrap();
     fs::write(safe.join("linked"), vec![b'x'; 8192]).unwrap();
@@ -1397,8 +1400,9 @@ fn replacement_between_scan_and_confirmation_or_selection_is_rejected() {
         .contains("Target changed since scan"));
 }
 
-/// PATH-controlled desktop/clipboard tests. This binary is its own process, so
-/// mutating PATH here cannot affect siblings or the lib test binary.
+/// PATH-controlled desktop/clipboard tests. Each arm runs inside a dedicated
+/// subprocess whose `PATH` is supplied at `Command::spawn` time, avoiding
+/// process-global `set_var` races across concurrent integration tests.
 mod desktop_handoff_tests {
     use ghostdu::ui::{handle_key_event, ActiveView, App, EventResult};
     use std::os::unix::fs::PermissionsExt;
@@ -1420,90 +1424,248 @@ mod desktop_handoff_tests {
         crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
     }
 
-    fn fake_tool(dir: &std::path::Path, name: &str) {
-        // Consume stdin like a real clipboard tool: a bare `exit 0` can win
-        // the race against our write (especially under ptrace), breaking the
-        // pipe deterministically. Pure shell builtins only: the test PATH
-        // contains nothing else.
+    fn fake_tool(dir: &std::path::Path, name: &str, body: &str) {
         let path = dir.join(name);
-        std::fs::write(
-            &path,
-            "#!/bin/sh\nwhile IFS= read -r line; do :; done\nexit 0\n",
-        )
-        .unwrap();
+        std::fs::write(&path, body).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    struct SavedPath(Option<std::ffi::OsString>);
-    impl SavedPath {
-        fn set(new: &std::path::Path) -> Self {
-            let saved = std::env::var_os("PATH");
-            // SAFETY: integration binary is single-purpose here; restored on drop.
-            unsafe { std::env::set_var("PATH", new) };
-            SavedPath(saved)
-        }
-        fn empty() -> Self {
-            Self::set(std::path::Path::new("/nonexistent-xyz"))
-        }
-    }
-    impl Drop for SavedPath {
-        fn drop(&mut self) {
-            if let Some(ref saved) = self.0 {
-                // SAFETY: restoring the exact previous value.
-                unsafe { std::env::set_var("PATH", saved) };
-            } else {
-                // PATH was initially absent: remove the replacement instead
-                // of leaving a pointer to the deleted tool directory behind.
-                unsafe { std::env::remove_var("PATH") };
+    fn has_direct_child(parent_pid: u32) -> std::io::Result<bool> {
+        for entry in std::fs::read_dir("/proc")? {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.parse::<u32>().is_err() {
+                continue;
+            }
+            let stat = match std::fs::read(entry.path().join("stat")) {
+                Ok(stat) => stat,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::NotFound
+                        || err.kind() == std::io::ErrorKind::PermissionDenied
+                        || err.raw_os_error() == Some(libc::ESRCH) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            // Field 4 (ppid) is index 1 after the last ')' closing `comm`;
+            // scan raw bytes so non-UTF-8 `comm` names never fail decoding.
+            let Some(close_idx) = stat.iter().rposition(|&b| b == b')') else {
+                continue;
+            };
+            if let Some(ppid_bytes) = stat[close_idx + 1..]
+                .split(|b| b.is_ascii_whitespace())
+                .filter(|s| !s.is_empty())
+                .nth(1)
+            {
+                if std::str::from_utf8(ppid_bytes)
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    == Some(parent_pid)
+                {
+                    return Ok(true);
+                }
             }
         }
+        Ok(false)
+    }
+
+    fn wait_for_opener_reaped(pid_file: &std::path::Path) {
+        std::fs::metadata("/proc/self/stat").expect("procfs must be readable");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let opener_pid: u32 = loop {
+            if let Ok(raw) = std::fs::read_to_string(pid_file) {
+                if raw.ends_with('\n') {
+                    if let Ok(pid) = raw.trim().parse::<u32>() {
+                        break pid;
+                    }
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fake xdg-open helper never recorded its PID"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+
+        let proc_stat = std::path::PathBuf::from(format!("/proc/{opener_pid}/stat"));
+        loop {
+            match std::fs::read_to_string(&proc_stat) {
+                Ok(_) => {}
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::NotFound
+                        || err.raw_os_error() == Some(libc::ESRCH) =>
+                {
+                    break;
+                }
+                Err(err) => panic!("failed to observe {proc_stat:?}: {err}"),
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "spawned xdg-open child {opener_pid} remained in /proc (unreaped/zombie)"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let own_pid = std::process::id();
+        while has_direct_child(own_pid).expect("procfs scan must succeed") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "spawned desktop helper left an unreaped direct child"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn write_worker_record(
+        record_file: &std::path::Path,
+        arm: &str,
+        expected_path: &std::path::Path,
+        token: &str,
+    ) {
+        use std::os::unix::ffi::OsStrExt;
+        let mut bytes = format!("{arm}\0{token}\0").into_bytes();
+        bytes.extend_from_slice(expected_path.as_os_str().as_bytes());
+        std::fs::write(record_file, bytes).unwrap();
+    }
+
+    fn verified_worker_arm(arm_env: &str, token_file_env: &str, token_env: &str) -> Option<String> {
+        use std::os::unix::ffi::OsStrExt;
+        if !std::env::args().any(|arg| arg == "--exact") {
+            return None;
+        }
+        let arm = std::env::var(arm_env).ok()?;
+        let token_file = std::env::var_os(token_file_env)?;
+        let token = std::env::var(token_env).ok()?;
+        let actual_path = std::env::var_os("PATH")?;
+        let recorded = std::fs::read(token_file).ok()?;
+        let mut parts = recorded.splitn(3, |&b| b == 0);
+        let expected_arm = parts.next()?;
+        let expected_token = parts.next()?;
+        let expected_path = parts.next()?;
+        if expected_arm != arm.as_bytes()
+            || expected_token != token.as_bytes()
+            || actual_path.as_bytes() != expected_path
+        {
+            return None;
+        }
+        Some(arm)
     }
 
     #[test]
     fn open_and_copy_both_arms() {
-        let (_dir, mut app) = test_app();
-        let tools = tempfile::tempdir().unwrap();
-        fake_tool(tools.path(), "xdg-open");
-        fake_tool(tools.path(), "wl-copy");
-        {
-            let _path = SavedPath::set(tools.path());
-            assert!(matches!(
-                handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('o'))),
-                EventResult::Continue
-            ));
-            assert!(app.current_status().unwrap_or("").contains("Opened"));
-            // Give the reaper thread a moment; no zombie may remain.
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            assert!(matches!(
-                handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('y'))),
-                EventResult::Continue
-            ));
-            let copy_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while app.current_status().unwrap_or("").starts_with("Copying ")
-                && std::time::Instant::now() < copy_deadline
-            {
-                app.poll_clipboard();
-                std::thread::sleep(std::time::Duration::from_millis(10));
+        const ARM_ENV: &str = "GHOSTDU_DESKTOP_TEST_ARM";
+        const TOKEN_FILE_ENV: &str = "GHOSTDU_DESKTOP_TEST_TOKEN_FILE";
+        const TOKEN_ENV: &str = "GHOSTDU_DESKTOP_TEST_TOKEN";
+        const OPENER_PID_ENV: &str = "GHOSTDU_OPENER_PID_FILE";
+
+        match verified_worker_arm(ARM_ENV, TOKEN_FILE_ENV, TOKEN_ENV).as_deref() {
+            Some("present") => {
+                let pid_file = std::path::PathBuf::from(std::env::var_os(OPENER_PID_ENV).unwrap());
+                let (_dir, mut app) = test_app();
+                assert!(matches!(
+                    handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('o'))),
+                    EventResult::Continue
+                ));
+                assert!(app.current_status().unwrap_or("").contains("Opened"));
+                wait_for_opener_reaped(&pid_file);
+                assert!(matches!(
+                    handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('y'))),
+                    EventResult::Continue
+                ));
+                let copy_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while app.current_status().unwrap_or("").starts_with("Copying ")
+                    && std::time::Instant::now() < copy_deadline
+                {
+                    app.poll_clipboard();
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(app.current_status().unwrap_or("").contains("Copied"));
+                assert_eq!(app.active_view, ActiveView::Filesystem);
+                return;
             }
-            assert!(app.current_status().unwrap_or("").contains("Copied"));
+            Some("missing") => {
+                let (_dir, mut app) = test_app();
+                assert!(matches!(
+                    handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('o'))),
+                    EventResult::Continue
+                ));
+                assert!(app.current_status().unwrap_or("").contains("Cannot open"));
+                assert!(matches!(
+                    handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('y'))),
+                    EventResult::Continue
+                ));
+                assert!(app
+                    .current_status()
+                    .unwrap_or("")
+                    .contains("No clipboard tool"));
+                assert_eq!(app.active_view, ActiveView::Filesystem);
+                return;
+            }
+            _ => {}
         }
-        {
-            let _path = SavedPath::empty();
-            assert!(matches!(
-                handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('o'))),
-                EventResult::Continue
-            ));
-            assert!(app.current_status().unwrap_or("").contains("Cannot open"));
-            assert!(matches!(
-                handle_key_event(&mut app, key(crossterm::event::KeyCode::Char('y'))),
-                EventResult::Continue
-            ));
-            assert!(app
-                .current_status()
-                .unwrap_or("")
-                .contains("No clipboard tool"));
-        }
-        assert_eq!(app.active_view, ActiveView::Filesystem);
+
+        let tools = tempfile::tempdir().unwrap();
+        let pid_file = tools.path().join("opener.pid");
+        fake_tool(
+            tools.path(),
+            "xdg-open",
+            "#!/bin/sh\necho \"$$\" > \"$GHOSTDU_OPENER_PID_FILE\"\nwhile IFS= read -r line; do :; done\nexit 0\n",
+        );
+        // Consume stdin like a real clipboard tool: a bare `exit 0` can win
+        // the race against our write (especially under ptrace), breaking the
+        // pipe deterministically. Pure shell builtins only: the test PATH
+        // contains nothing else.
+        fake_tool(
+            tools.path(),
+            "wl-copy",
+            "#!/bin/sh\nwhile IFS= read -r line; do :; done\nexit 0\n",
+        );
+
+        let token_dir = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let missing_path = token_dir.path().join("empty-path");
+        std::fs::create_dir(&missing_path).unwrap();
+
+        let present_token = format!("present-{}", std::process::id());
+        let present_token_file = token_dir.path().join("present.token");
+        write_worker_record(&present_token_file, "present", tools.path(), &present_token);
+        let present_status = std::process::Command::new(&exe)
+            .args(["--exact", "desktop_handoff_tests::open_and_copy_both_arms"])
+            .env(ARM_ENV, "present")
+            .env(TOKEN_FILE_ENV, &present_token_file)
+            .env(TOKEN_ENV, &present_token)
+            .env(OPENER_PID_ENV, &pid_file)
+            .env("PATH", tools.path())
+            .status()
+            .unwrap();
+        assert!(present_status.success(), "present desktop arm failed");
+
+        let missing_token = format!("missing-{}", std::process::id());
+        let missing_token_file = token_dir.path().join("missing.token");
+        write_worker_record(
+            &missing_token_file,
+            "missing",
+            &missing_path,
+            &missing_token,
+        );
+        let missing_status = std::process::Command::new(&exe)
+            .args(["--exact", "desktop_handoff_tests::open_and_copy_both_arms"])
+            .env(ARM_ENV, "missing")
+            .env(TOKEN_FILE_ENV, &missing_token_file)
+            .env(TOKEN_ENV, &missing_token)
+            .env_remove(OPENER_PID_ENV)
+            .env("PATH", &missing_path)
+            .status()
+            .unwrap();
+        assert!(missing_status.success(), "missing desktop arm failed");
     }
 }
 
@@ -1512,7 +1674,8 @@ fn test_temp_and_backup_files_require_recheck_and_hide_under_safe_filter() {
     let temp_dir = tempfile::tempdir().expect("create temp dir");
     fs::write(temp_dir.path().join("draft.bak"), "backup").unwrap();
     fs::write(temp_dir.path().join("scratch.tmp"), "temp").unwrap();
-    fs::write(temp_dir.path().join("daemon.log"), "rotated").unwrap();
+    fs::write(temp_dir.path().join("notes.log"), "user-log").unwrap();
+    fs::write(temp_dir.path().join("daemon.coredump"), "crash").unwrap();
 
     let stop_signal = Arc::new(AtomicBool::new(false));
     let scanned = ghostdu_scanner::scan_directory(temp_dir.path(), None, stop_signal).unwrap();
@@ -1531,6 +1694,10 @@ fn test_temp_and_backup_files_require_recheck_and_hide_under_safe_filter() {
         "scratch.tmp".to_string(),
         ghostdu_scanner::DeleteSafety::Recheck
     )));
+    assert!(names_before.contains(&(
+        "notes.log".to_string(),
+        ghostdu_scanner::DeleteSafety::Recheck
+    )));
 
     app.toggle_safe_filter();
     let safe_names: Vec<_> = app
@@ -1538,5 +1705,366 @@ fn test_temp_and_backup_files_require_recheck_and_hide_under_safe_filter() {
         .iter()
         .map(|e| e.name.as_str())
         .collect();
-    assert_eq!(safe_names, vec!["daemon.log"]);
+    assert_eq!(safe_names, vec!["daemon.coredump"]);
+}
+
+#[test]
+fn cli_trash_enforces_yes_and_moves_safe_targets_to_isolated_xdg_trash() {
+    use std::process::Command;
+
+    let xdg = tempfile::tempdir().expect("create isolated XDG_DATA_HOME");
+    let root = tempfile::tempdir().expect("create scan fixture");
+
+    // Verified Rust target (sibling Cargo.toml) moves to Trash.
+    let rust_proj = root.path().join("project");
+    let safe_dir = rust_proj.join("target");
+    fs::create_dir_all(&safe_dir).unwrap();
+    fs::write(rust_proj.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    fs::write(safe_dir.join("artifact.bin"), "build-output").unwrap();
+
+    // Known log directory entry moves to Trash.
+    let known_log_dir = root.path().join(".local/state/logs");
+    fs::create_dir_all(&known_log_dir).unwrap();
+    let known_log = known_log_dir.join("app.log");
+    fs::write(&known_log, "runtime-log").unwrap();
+
+    // Bare name-only matches must be skipped in unattended --trash --yes.
+    let bare_target = root.path().join("docs/target");
+    fs::create_dir_all(&bare_target).unwrap();
+    fs::write(bare_target.join("keep.txt"), "user-notes").unwrap();
+    let bare_log = root.path().join("docs/notes.log");
+    fs::write(&bare_log, "journal").unwrap();
+
+    // Recheck dir stays untouched.
+    let recheck_dir = root.path().join("node_modules");
+    fs::create_dir(&recheck_dir).unwrap();
+    fs::write(recheck_dir.join("index.js"), "pkg").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_ghostdu");
+
+    let missing_yes = Command::new(bin)
+        .args(["--trash", "--json"])
+        .arg(root.path())
+        .env("XDG_DATA_HOME", xdg.path())
+        .output()
+        .unwrap();
+    assert_eq!(missing_yes.status.code(), Some(1));
+    let missing_yes_json: serde_json::Value = serde_json::from_slice(&missing_yes.stdout).unwrap();
+    assert_eq!(missing_yes_json["exit_code"], 1);
+    assert!(missing_yes_json["error"]
+        .as_str()
+        .unwrap()
+        .contains("--yes"));
+    assert!(safe_dir.exists(), "missing --yes must not touch disk");
+
+    let dangling_yes = Command::new(bin)
+        .arg("--yes")
+        .arg(root.path())
+        .env("XDG_DATA_HOME", xdg.path())
+        .output()
+        .unwrap();
+    assert_eq!(dangling_yes.status.code(), Some(2));
+
+    let diff_conflict = Command::new(bin)
+        .args(["--trash", "--yes", "--json", "diff", "a.json", "b.json"])
+        .env("XDG_DATA_HOME", xdg.path())
+        .output()
+        .unwrap();
+    assert_eq!(diff_conflict.status.code(), Some(2));
+    let diff_json: serde_json::Value = serde_json::from_slice(&diff_conflict.stdout).unwrap();
+    assert_eq!(diff_json["exit_code"], 2);
+    assert!(diff_json["error"].as_str().unwrap().contains("diff"));
+
+    let missing_path = Command::new(bin)
+        .args(["--json", "/nonexistent-ghostdu-path-for-test"])
+        .env("XDG_DATA_HOME", xdg.path())
+        .output()
+        .unwrap();
+    assert_eq!(missing_path.status.code(), Some(1));
+    let missing_path_json: serde_json::Value =
+        serde_json::from_slice(&missing_path.stdout).unwrap();
+    assert_eq!(missing_path_json["exit_code"], 1);
+    assert!(missing_path_json["error"]
+        .as_str()
+        .unwrap()
+        .contains("does not exist"));
+
+    // Partial scan refuses to trash incomplete target/ and exits 3.
+    let partial_root = tempfile::tempdir().expect("create partial scan fixture");
+    let partial_proj = partial_root.path().join("partial_proj");
+    let partial_target = partial_proj.join("target");
+    fs::create_dir_all(&partial_target).unwrap();
+    fs::write(partial_proj.join("Cargo.toml"), "[package]\nname = \"p\"\n").unwrap();
+    fs::write(partial_target.join("artifact.bin"), "keep-me").unwrap();
+    let partial_run = Command::new(bin)
+        .args(["--trash", "--yes", "--depth", "1", "--json"])
+        .arg(&partial_proj)
+        .env("XDG_DATA_HOME", xdg.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        partial_run.status.code(),
+        Some(3),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&partial_run.stdout),
+        String::from_utf8_lossy(&partial_run.stderr),
+    );
+    let partial_report: serde_json::Value = serde_json::from_slice(&partial_run.stdout).unwrap();
+    assert_eq!(partial_report["exit_code"], 3);
+    assert_eq!(partial_report["succeeded"].as_array().unwrap().len(), 0);
+    assert_eq!(partial_report["skipped"].as_array().unwrap().len(), 1);
+    assert!(partial_target.exists(), "partial target must stay on disk");
+
+    // Bare name-only matches are classified Recheck during live scans, so they
+    // never enter the cleanup plan or unattended --trash --yes.
+    let plan_out = Command::new(bin)
+        .args(["--plan", "--json"])
+        .arg(root.path())
+        .env("XDG_DATA_HOME", xdg.path())
+        .output()
+        .unwrap();
+    assert_eq!(plan_out.status.code(), Some(0));
+    let plan_json: serde_json::Value = serde_json::from_slice(&plan_out.stdout).unwrap();
+    assert_eq!(plan_json["total_items"], 2);
+    assert_eq!(plan_json["manual_only_bytes"], 0);
+
+    let executed = Command::new(bin)
+        .args(["--trash", "--yes", "--json"])
+        .arg(root.path())
+        .env("XDG_DATA_HOME", xdg.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        executed.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&executed.stdout),
+        String::from_utf8_lossy(&executed.stderr),
+    );
+    let report: serde_json::Value = serde_json::from_slice(&executed.stdout).unwrap();
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["mode"], "trash");
+    assert_eq!(report["dry_run"], false);
+    assert_eq!(report["exit_code"], 0);
+    assert_eq!(report["failed"].as_array().unwrap().len(), 0);
+    let succeeded = report["succeeded"].as_array().unwrap();
+    assert_eq!(succeeded.len(), 2);
+    assert!(succeeded
+        .iter()
+        .any(|v| v.as_str().unwrap().ends_with("/project/target")));
+    assert!(succeeded
+        .iter()
+        .any(|v| v.as_str().unwrap().ends_with("/.local/state/logs")));
+    assert_eq!(report["skipped"].as_array().unwrap().len(), 0);
+    assert!(!safe_dir.exists(), "verified cargo target should move");
+    assert!(!known_log.exists(), "known log file should move");
+    assert!(
+        !known_log_dir.exists(),
+        "known log directory should move as one unit"
+    );
+    assert!(bare_target.exists(), "bare target/ must remain untouched");
+    assert!(bare_log.exists(), "bare *.log must remain untouched");
+    assert!(recheck_dir.exists(), "recheck dir must remain untouched");
+
+    let info_entries: Vec<_> = fs::read_dir(xdg.path().join("Trash/info"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(info_entries.len(), 2);
+    let mut saw_artifact = false;
+    let mut saw_log = false;
+    for info_path in info_entries {
+        let stored = info_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .strip_suffix(".trashinfo")
+            .unwrap()
+            .to_string();
+        let info = fs::read_to_string(&info_path).unwrap();
+        assert!(info.contains("[Trash Info]"));
+        if info.contains("/project/target") {
+            saw_artifact = xdg
+                .path()
+                .join("Trash/files")
+                .join(&stored)
+                .join("artifact.bin")
+                .exists();
+        } else if info.contains("/.local/state/logs") {
+            saw_log = xdg
+                .path()
+                .join("Trash/files")
+                .join(&stored)
+                .join("app.log")
+                .exists();
+        }
+    }
+    assert!(saw_artifact && saw_log);
+}
+
+#[test]
+fn cli_btrfs_qgroups_conflicts_and_json_errors() {
+    use std::process::Command;
+    let bin = env!("CARGO_BIN_EXE_ghostdu");
+
+    for args in [
+        &["--btrfs-qgroups", "--plan", "/proc"][..],
+        &["--btrfs-qgroups", "--trash", "/proc"][..],
+        &["--btrfs-qgroups", "--yes", "/proc"][..],
+    ] {
+        let out = Command::new(bin).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+    }
+
+    let non_btrfs = Command::new(bin)
+        .args(["--btrfs-qgroups", "--json", "/proc"])
+        .output()
+        .unwrap();
+    assert_eq!(non_btrfs.status.code(), Some(1));
+    let parsed: serde_json::Value = serde_json::from_slice(&non_btrfs.stdout).unwrap();
+    assert_eq!(parsed["schema_version"], 1);
+    assert_eq!(parsed["mode"], "btrfs_qgroups");
+    assert_eq!(parsed["exit_code"], 1);
+    assert!(parsed["error"].as_str().unwrap().contains("Btrfs"));
+}
+
+#[test]
+fn cli_delete_enforces_yes_skips_trash_and_deletes_verified_targets() {
+    use std::process::Command;
+
+    let root = tempfile::tempdir().expect("create delete fixture");
+    let rust_proj = root.path().join("project");
+    let safe_dir = rust_proj.join("target");
+    fs::create_dir_all(&safe_dir).unwrap();
+    fs::write(rust_proj.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    fs::write(safe_dir.join("artifact.bin"), "build-output").unwrap();
+
+    let log_dir = root.path().join(".local/state/logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    fs::write(log_dir.join("app.log"), "runtime-log").unwrap();
+
+    let trash_files = root.path().join(".local/share/Trash/files");
+    fs::create_dir_all(&trash_files).unwrap();
+    let trashed_item = trash_files.join("keep.txt");
+    fs::write(&trashed_item, "recoverable").unwrap();
+
+    let bare_target = root.path().join("docs/target");
+    fs::create_dir_all(&bare_target).unwrap();
+    fs::write(bare_target.join("keep.txt"), "user-notes").unwrap();
+    let bare_log = root.path().join("docs/notes.log");
+    fs::write(&bare_log, "journal").unwrap();
+
+    let recheck_dir = root.path().join("node_modules");
+    fs::create_dir(&recheck_dir).unwrap();
+    fs::write(recheck_dir.join("index.js"), "pkg").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_ghostdu");
+
+    let missing_yes = Command::new(bin)
+        .args(["--delete", "--json"])
+        .arg(root.path())
+        .output()
+        .unwrap();
+    assert_eq!(missing_yes.status.code(), Some(1));
+    let missing_yes_json: serde_json::Value = serde_json::from_slice(&missing_yes.stdout).unwrap();
+    assert_eq!(missing_yes_json["mode"], "delete");
+    assert_eq!(missing_yes_json["exit_code"], 1);
+    assert!(safe_dir.exists(), "missing --yes must not delete");
+
+    let conflict = Command::new(bin)
+        .args(["--delete", "--trash", "--yes"])
+        .arg(root.path())
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
+
+    let partial_root = tempfile::tempdir().unwrap();
+    let partial_proj = partial_root.path().join("p");
+    let partial_target = partial_proj.join("target");
+    fs::create_dir_all(&partial_target).unwrap();
+    fs::write(partial_proj.join("Cargo.toml"), "[package]\n").unwrap();
+    fs::write(partial_target.join("a.bin"), "x").unwrap();
+    let partial = Command::new(bin)
+        .args(["--delete", "--yes", "--depth", "1", "--json"])
+        .arg(&partial_proj)
+        .output()
+        .unwrap();
+    assert_eq!(partial.status.code(), Some(3));
+    let partial_val: serde_json::Value = serde_json::from_slice(&partial.stdout).unwrap();
+    assert_eq!(
+        partial_val["skipped"][0]["reason"],
+        ghostdu::ops::plan::SKIP_PARTIAL_DELETE_REASON
+    );
+    assert!(partial_target.exists());
+
+    // Even when zero cleanable targets exist, --depth 0 marks the root
+    // incomplete so unattended --delete --yes and --trash --yes must exit 3.
+    let plain_dir = tempfile::tempdir().unwrap();
+    fs::write(plain_dir.path().join("note.txt"), "keep").unwrap();
+    for flag in ["--delete", "--trash"] {
+        let truncated = Command::new(bin)
+            .args([flag, "--yes", "--depth", "0", "--json"])
+            .arg(plain_dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(truncated.status.code(), Some(3), "flag={flag}");
+    }
+
+    let executed = Command::new(bin)
+        .args(["--delete", "--yes", "--json"])
+        .arg(root.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        executed.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&executed.stdout),
+        String::from_utf8_lossy(&executed.stderr),
+    );
+    let report: serde_json::Value = serde_json::from_slice(&executed.stdout).unwrap();
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["mode"], "delete");
+    assert_eq!(report["dry_run"], false);
+    assert_eq!(report["exit_code"], 0);
+    assert_eq!(report["succeeded"].as_array().unwrap().len(), 2);
+    assert_eq!(report["failed"].as_array().unwrap().len(), 0);
+    let skipped = report["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(
+        skipped[0]["reason"],
+        ghostdu::ops::plan::SKIP_TRASH_DELETE_REASON
+    );
+    assert!(!safe_dir.exists());
+    assert!(!log_dir.exists());
+    assert!(trashed_item.exists(), "Trash contents must stay skipped");
+    assert!(bare_target.exists());
+    assert!(bare_log.exists());
+    assert!(recheck_dir.exists());
+}
+
+#[test]
+fn cli_btrfs_extents_conflicts_and_json_errors() {
+    use std::process::Command;
+    let bin = env!("CARGO_BIN_EXE_ghostdu");
+
+    for args in [
+        &["--btrfs-extents", "--btrfs-qgroups", "/proc"][..],
+        &["--btrfs-extents", "--plan", "/proc"][..],
+        &["--btrfs-extents", "--delete", "--yes", "/proc"][..],
+    ] {
+        let out = Command::new(bin).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+    }
+
+    let non_btrfs = Command::new(bin)
+        .args(["--btrfs-extents", "--json", "/proc"])
+        .output()
+        .unwrap();
+    assert_eq!(non_btrfs.status.code(), Some(1));
+    let parsed: serde_json::Value = serde_json::from_slice(&non_btrfs.stdout).unwrap();
+    assert_eq!(parsed["schema_version"], 1);
+    assert_eq!(parsed["mode"], "btrfs_extents");
+    assert_eq!(parsed["exit_code"], 1);
+    assert!(parsed["error"].as_str().unwrap().contains("Btrfs"));
 }

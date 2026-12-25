@@ -315,6 +315,10 @@ impl<'de> Deserialize<'de> for EntryName {
     }
 }
 
+const SCAN_OWN_INCOMPLETE: u8 = 1 << 0;
+const SCAN_OWN_HAS_EXCLUDED: u8 = 1 << 1;
+const SCAN_HAS_EXCLUDED_DESCENDANT: u8 = 1 << 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[allow(dead_code)]
 pub struct FileEntry {
@@ -340,13 +344,16 @@ pub struct FileEntry {
     /// format-1 snapshots are rejected before import.
     #[serde(default)]
     pub is_complete: bool,
-    /// True when this node's own listing was cut short (read_dir/getdents
-    /// failure), as opposed to an incomplete child. Incremental recalc uses
-    /// it to keep the node partial after its children are repaired. Not
-    /// serialized: `is_complete` is the exported aggregate and imported
-    /// snapshots are browse-only.
+    /// Packed non-serialized scan metadata (keeps `FileEntry` at 128 bytes):
+    /// - `SCAN_OWN_INCOMPLETE`: this node's own listing was cut short
+    ///   (read_dir/getdents failure), as opposed to an incomplete child.
+    ///   Incremental recalc keeps the node partial after children are repaired.
+    /// - `SCAN_OWN_HAS_EXCLUDED`: a direct child was skipped by `--exclude`.
+    /// - `SCAN_HAS_EXCLUDED_DESCENDANT`: this node or any descendant had a
+    ///   child skipped by `--exclude`. Whole-directory cleanup planners descend
+    ///   instead of emitting this directory as one target.
     #[serde(skip)]
-    pub own_incomplete: bool,
+    scan_flags: u8,
     /// Last modification time as unix seconds; 0 means unknown. Drives the
     /// age heatmap, age sorting, and the stale-only filter. Defaults to 0 so
     /// pre-mtime version-1 snapshots still deserialize (their trees simply
@@ -455,7 +462,7 @@ impl FileEntry {
             delete_safety,
             has_err: false,
             is_complete: true,
-            own_incomplete: false,
+            scan_flags: 0,
             mtime_secs: 0,
             own_mtime_secs: 0,
             children: Vec::new(),
@@ -485,10 +492,49 @@ impl FileEntry {
             delete_safety,
             has_err: false,
             is_complete: true,
-            own_incomplete: false,
+            scan_flags: 0,
             mtime_secs: 0,
             own_mtime_secs: 0,
             children: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn own_incomplete(&self) -> bool {
+        self.scan_flags & SCAN_OWN_INCOMPLETE != 0
+    }
+
+    #[inline]
+    pub fn set_own_incomplete(&mut self, value: bool) {
+        self.set_scan_flag(SCAN_OWN_INCOMPLETE, value);
+    }
+
+    #[inline]
+    pub fn own_has_excluded(&self) -> bool {
+        self.scan_flags & SCAN_OWN_HAS_EXCLUDED != 0
+    }
+
+    #[inline]
+    pub fn set_own_has_excluded(&mut self, value: bool) {
+        self.set_scan_flag(SCAN_OWN_HAS_EXCLUDED, value);
+    }
+
+    #[inline]
+    pub fn has_excluded_descendant(&self) -> bool {
+        self.scan_flags & SCAN_HAS_EXCLUDED_DESCENDANT != 0
+    }
+
+    #[inline]
+    pub fn set_has_excluded_descendant(&mut self, value: bool) {
+        self.set_scan_flag(SCAN_HAS_EXCLUDED_DESCENDANT, value);
+    }
+
+    #[inline]
+    fn set_scan_flag(&mut self, mask: u8, value: bool) {
+        if value {
+            self.scan_flags |= mask;
+        } else {
+            self.scan_flags &= !mask;
         }
     }
 

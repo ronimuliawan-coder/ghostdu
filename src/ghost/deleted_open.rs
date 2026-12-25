@@ -187,11 +187,9 @@ mod tests {
     #[cfg(unix)]
     fn live_process_without_deleted_files_has_no_ghost() {
         // A live child holds no deleted files: the targeted check reports
-        // nothing instead of an identity.
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        // nothing instead of an identity, even if the test runner inherited
+        // `(deleted)` host descriptors.
+        let mut child = crate::spawn_clean_sleep("30");
         assert!(describe_pid_ghost(child.id()).is_none());
         child.kill().unwrap();
         child.wait().unwrap();

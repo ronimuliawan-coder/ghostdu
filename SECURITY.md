@@ -7,14 +7,14 @@ single-maintainer project; older releases are not backpatched.
 
 | Version | Supported |
 | ------- | --------- |
-| 0.1.x   | yes       |
-| < 0.1   | no        |
+| 0.3.x   | yes       |
+| < 0.3   | no        |
 
 ## Reporting a vulnerability
 
 **Please do not open a public issue for a security problem.**
 
-Email **ronimuliawan12@gmail.com** with:
+Email **ronimuliawan@proton.me** with:
 
 - the affected version (`ghostdu --version`),
 - what an attacker gains, and the conditions required,
@@ -45,35 +45,51 @@ that matter most:
 ## Security model
 
 The threat model, the guarantees the project makes, and the guarantees it
-explicitly does **not** make are documented in the README:
+explicitly does **not** make are documented in [SAFETY.md](SAFETY.md):
 
-- "Safety model" and identity-verification notes — deletion guardrails, the
-  bound on open handles, and the concurrent-writer boundary.
-- "Docker authority" — direct `/var/run/docker.sock` use, no privilege
-  elevation, no CLI context switching.
-- Trash/recovery notes — orphan metadata handling and what is not swept
-  automatically.
+- [Safety model](SAFETY.md#safety-model) — deletion guardrails, the bound on
+  open handles, and the concurrent-writer boundary.
+- [Docker authority](SAFETY.md#docker-authority) — direct `/var/run/docker.sock`
+  use, no privilege elevation, no CLI context switching.
+- [Trash interruption and recovery](SAFETY.md#trash-interruption-and-recovery) —
+  orphan metadata handling and what is not swept automatically.
 
 Read those before reporting a behavior that is documented as an accepted
 limitation; it may already be intentional.
 
 ## Release verification
 
-Release archives ship with `.sha256` sidecar files for integrity checks, and
-releases built after `v0.1.1` also emit keyless Sigstore SLSA build provenance
-attestations via `actions/attest`:
+Release archives ship with `.sha256` sidecar files for integrity checks. Releases
+built after `v0.1.1` also emit keyless Sigstore SLSA build provenance
+attestations via `actions/attest`, and releases built after `v0.2.0` attach a
+CycloneDX 1.5 JSON SBOM (`ghostdu-<version>.cdx.json` + `.sha256`) alongside a
+signed `https://cyclonedx.org/bom` SBOM attestation:
 
 ```sh
 sha256sum -c ghostdu-<version>-<arch>.tar.gz.sha256
+sha256sum -c ghostdu-<version>.cdx.json.sha256
 gh attestation verify ghostdu-<version>-<arch>.tar.gz \
   --repo ronimuliawan-coder/ghostdu \
   --signer-workflow ronimuliawan-coder/ghostdu/.github/workflows/release.yml \
   --source-ref refs/tags/v<version>
+gh attestation verify ghostdu-<version>.cdx.json \
+  --repo ronimuliawan-coder/ghostdu \
+  --signer-workflow ronimuliawan-coder/ghostdu/.github/workflows/release.yml \
+  --source-ref refs/tags/v<version>
+gh attestation verify ghostdu-<version>-<arch>.tar.gz \
+  --repo ronimuliawan-coder/ghostdu \
+  --predicate-type https://cyclonedx.org/bom \
+  --signer-workflow ronimuliawan-coder/ghostdu/.github/workflows/release.yml \
+  --source-ref refs/tags/v<version>
 ```
 
-The `.sha256` file catches corruption against the release page; `gh attestation
-verify` cryptographically binds the tarball digest to this repository, tag ref,
-and release workflow. `v0.1.0` and `v0.1.1` carry `.sha256` checksums only.
+The `.sha256` files catch corruption against the release page; `gh attestation
+verify` cryptographically binds both the tarball and standalone `.cdx.json`
+SBOM digests (plus the CycloneDX SBOM predicate on each tarball after `v0.2.0`)
+to this repository, tag ref, and release workflow, so modifying `ghostdu-<version>.cdx.json`
+and its `.sha256` sidecar together still fails verification. `v0.1.0` and
+`v0.1.1` carry archive `.sha256` checksums only, and `v0.2.0` carries archive
+`.sha256` checksums plus SLSA build provenance.
 
 ## Out of scope
 

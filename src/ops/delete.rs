@@ -30,6 +30,28 @@ pub(crate) fn permanently_delete_confirmed(
     })
 }
 
+/// Permanently delete scanned `TrashPlanItem` targets in bounded batches so
+/// open `O_PATH` handles stay capped while sharing one mountinfo snapshot per
+/// chunk. Re-captures each target via `openat2(..., NO_SYMLINKS)`, verifies
+/// `(dev, ino, is_dir, is_symlink)`, and skips parent `canonicalize()` so
+/// parent-swap symlink-to-hardlink races fail closed.
+pub fn permanently_delete_verified(targets: &[super::plan::TrashPlanItem]) -> DeleteResult {
+    let mut overall = DeleteResult::default();
+    let preflight_failed = super::for_each_verified_batch(targets, &mut |paths, identities| {
+        let batch = delete_with_verification_mode(
+            paths,
+            |path, target| super::verify_confirmed(identities, path, target),
+            read_mount_roots(),
+            protected_dir_identities(),
+            true,
+        );
+        overall.succeeded.extend(batch.succeeded);
+        overall.failed.extend(batch.failed);
+    });
+    overall.failed.extend(preflight_failed);
+    overall
+}
+
 fn delete_with_verification<P: AsRef<Path>>(
     paths: &[P],
     verify: impl Fn(&Path, &File) -> io::Result<()>,
@@ -48,6 +70,16 @@ fn delete_with_verification_impl<P: AsRef<Path>>(
     mount_roots: io::Result<HashMap<PathBuf, MountRoot>>,
     protected: Vec<(PathBuf, u64, u64)>,
 ) -> DeleteResult {
+    delete_with_verification_mode(paths, verify, mount_roots, protected, false)
+}
+
+fn delete_with_verification_mode<P: AsRef<Path>>(
+    paths: &[P],
+    verify: impl Fn(&Path, &File) -> io::Result<()>,
+    mount_roots: io::Result<HashMap<PathBuf, MountRoot>>,
+    protected: Vec<(PathBuf, u64, u64)>,
+    strict_no_symlinks: bool,
+) -> DeleteResult {
     let mut result = DeleteResult::default();
     // One mountinfo read per batch (review round 1, Qodo finding 6): a bind
     // installed mid-batch is picked up by the next batch. An unreadable mount
@@ -65,14 +97,17 @@ fn delete_with_verification_impl<P: AsRef<Path>>(
     };
     for path in paths {
         let path = path.as_ref();
-        let removal = prepare_target_with_mount_roots(path, &mount_roots, &protected).and_then(
-            |(parent, name, target)| {
-                verify(path, &target)?;
-                // Reject existing mounts/unreadable subtrees before mutating anything.
-                inspect_tree(&target)?;
-                remove_at(&parent, &name, &target)
-            },
-        );
+        let prepared = if strict_no_symlinks {
+            prepare_target_strict_with_mount_roots(path, &mount_roots, &protected)
+        } else {
+            prepare_target_with_mount_roots(path, &mount_roots, &protected)
+        };
+        let removal = prepared.and_then(|(parent, name, target)| {
+            verify(path, &target)?;
+            // Reject existing mounts/unreadable subtrees before mutating anything.
+            inspect_tree(&target)?;
+            remove_at(&parent, &name, &target)
+        });
         match removal {
             Ok(()) => result.succeeded.push(path.to_path_buf()),
             Err(error) => result.failed.push((path.to_path_buf(), error.to_string())),
@@ -92,6 +127,26 @@ pub(super) fn prepare_target_with_mount_roots(
     mount_roots: &HashMap<PathBuf, MountRoot>,
     protected: &[(PathBuf, u64, u64)],
 ) -> io::Result<(File, CString, File)> {
+    prepare_target_impl(path, mount_roots, protected, true)
+}
+
+/// Strict variant for already-verified absolute scan paths: skips parent
+/// `canonicalize()` so a parent replaced with a symlink to another directory
+/// containing a matching hard link is rejected by `ResolveFlags::NO_SYMLINKS`.
+pub(super) fn prepare_target_strict_with_mount_roots(
+    path: &Path,
+    mount_roots: &HashMap<PathBuf, MountRoot>,
+    protected: &[(PathBuf, u64, u64)],
+) -> io::Result<(File, CString, File)> {
+    prepare_target_impl(path, mount_roots, protected, false)
+}
+
+fn prepare_target_impl(
+    path: &Path,
+    mount_roots: &HashMap<PathBuf, MountRoot>,
+    protected: &[(PathBuf, u64, u64)],
+    allow_parent_canonicalize: bool,
+) -> io::Result<(File, CString, File)> {
     check_safety(path)?;
     let name = path
         .file_name()
@@ -101,11 +156,15 @@ pub(super) fn prepare_target_with_mount_roots(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let canonical_parent = parent_path.canonicalize()?;
-    // Fail closed if an ancestor becomes a symlink while opening the canonical parent.
+    let expected_parent = if allow_parent_canonicalize {
+        parent_path.canonicalize()?
+    } else {
+        parent_path.to_path_buf()
+    };
+    // Fail closed if an ancestor becomes a symlink while opening the parent.
     let parent = File::from(openat2(
         CWD,
-        &canonical_parent,
+        &expected_parent,
         OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
         ResolveFlags::NO_SYMLINKS,
@@ -116,12 +175,12 @@ pub(super) fn prepare_target_with_mount_roots(
     // open above and this readlink (untestable in-process by construction; the
     // ancestor-redirection test covers the companion threat). The eager
     // `ok_or` keeps every line covered; it only materializes on a real race.
-    (pinned_path == canonical_parent)
+    (pinned_path == expected_parent)
         .then_some(())
         .ok_or(io::Error::other(
             "Target parent changed during verification",
         ))?;
-    check_not_under_protected_mount_alias(&canonical_parent, mount_roots, protected)?;
+    check_not_under_protected_mount_alias(&expected_parent, mount_roots, protected)?;
     check_safety(&pinned_path.join(std::ffi::OsStr::from_bytes(name.to_bytes())))?;
     let target = open_child(&parent, &name)?;
     reject_protected_alias(&target, protected)?;
@@ -1097,5 +1156,63 @@ mod tests {
         let root = order.iter().position(|n| n == "ordered").unwrap();
         assert!(leaf < inner, "leaf must precede its directory: {order:?}");
         assert!(inner < root, "inner must precede the root: {order:?}");
+    }
+
+    #[test]
+    fn permanently_delete_verified_enforces_ids_and_rejects_parent_symlink_swap() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("ok.txt");
+        fs::write(&target, "delete-me").unwrap();
+        let meta = fs::symlink_metadata(&target).unwrap();
+        let valid = super::super::plan::TrashPlanItem {
+            path: target.clone(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            is_dir: false,
+            is_symlink: false,
+        };
+        let wrong_id = super::super::plan::TrashPlanItem {
+            ino: meta.ino().wrapping_add(1),
+            ..valid.clone()
+        };
+        let mismatch = permanently_delete_verified(&[wrong_id]);
+        assert!(mismatch.succeeded.is_empty());
+        assert_eq!(mismatch.failed.len(), 1);
+        assert!(target.exists(), "mismatched inode must not be deleted");
+
+        let missing = permanently_delete_verified(&[super::super::plan::TrashPlanItem {
+            path: temp.path().join("missing.txt"),
+            ..valid.clone()
+        }]);
+        assert_eq!(missing.failed.len(), 1);
+
+        // Parent replaced with a symlink to a directory containing a hardlink
+        // of the same inode must fail closed under NO_SYMLINKS.
+        let real_parent = temp.path().join("real");
+        fs::create_dir(&real_parent).unwrap();
+        let real_file = real_parent.join("shared.txt");
+        fs::write(&real_file, "keep").unwrap();
+        let link_parent = temp.path().join("swapped");
+        std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+        let real_meta = fs::symlink_metadata(&real_file).unwrap();
+        let swapped = permanently_delete_verified(&[super::super::plan::TrashPlanItem {
+            path: link_parent.join("shared.txt"),
+            dev: real_meta.dev(),
+            ino: real_meta.ino(),
+            is_dir: false,
+            is_symlink: false,
+        }]);
+        assert!(swapped.succeeded.is_empty());
+        assert_eq!(swapped.failed.len(), 1);
+        assert!(
+            real_file.exists(),
+            "symlink-swapped parent must fail closed"
+        );
+
+        // Verified target deletes cleanly.
+        let ok = permanently_delete_verified(&[valid]);
+        assert_eq!(ok.succeeded, vec![target.clone()]);
+        assert!(ok.failed.is_empty());
+        assert!(!target.exists());
     }
 }

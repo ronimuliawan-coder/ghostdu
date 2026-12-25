@@ -1,0 +1,872 @@
+use crate::fs::entry::{format_count, format_size, sanitize_control_chars, DeleteSafety};
+use crate::ghost::prune_categories;
+use crate::ui::app::{ActiveView, App, ConfirmAction};
+use ratatui::{
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
+    Frame,
+};
+
+use super::truncate_path;
+pub(super) fn render_confirm_modal(f: &mut Frame, app: &App, screen: Rect) {
+    let action = match &app.pending_action {
+        Some(a) => a,
+        None => return,
+    };
+
+    // Multi-target batches get an inspectable frozen target list; the window
+    // shows a page with scroll hints instead of rebuilding per frame.
+    let show_targets = !app.action_safety_blocked && app.action_targets.len() > 1;
+    let popup_width = 65.min(screen.width.saturating_sub(4));
+    // The itemized Docker modal carries eleven information lines (four
+    // categories plus copy) against ten rows in the 14-row non-target layout;
+    // it gets two extra rows so the last warning is not clipped (Qodo round 1
+    // on PR #12).
+    let popup_height = if show_targets {
+        21
+    } else if matches!(action, ConfirmAction::DockerPrune) {
+        16
+    } else {
+        14
+    }
+    .min(screen.height.saturating_sub(4));
+
+    let area = Rect {
+        x: (screen.width.saturating_sub(popup_width)) / 2,
+        y: (screen.height.saturating_sub(popup_height)) / 2,
+        width: popup_width,
+        height: popup_height,
+    };
+
+    f.render_widget(Clear, area);
+
+    let (title, border_color, prompt_line, mut info_lines) = if app.action_safety_blocked {
+        let title = " ⛔  DELETION BLOCKED — SYSTEM PROTECTION ";
+        let border_color = Color::Red;
+
+        let prompt = Line::from(vec![Span::styled(
+            " [Esc / n] Dismiss & Cancel ",
+            Style::default()
+                .bg(Color::Red)
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )]);
+
+        let mut infos = vec![
+            Line::from(vec![Span::styled(
+                "CRITICAL SYSTEM SAFETY GUARD ACTIVATED",
+                Style::default()
+                    .fg(Color::LightRed)
+                    .add_modifier(Modifier::BOLD),
+            )]),
+            Line::from(""),
+            Line::from(Span::styled(
+                "⛔ Selected target is a critical system directory or file.",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                "   Deleting core system paths (/usr, /etc, /boot, /bin, etc.)",
+                Style::default().fg(Color::Yellow),
+            )),
+            Line::from(Span::styled(
+                "   will severely damage or brick your operating system.",
+                Style::default().fg(Color::Yellow),
+            )),
+            Line::from(Span::styled(
+                "⛔ ghostdu actively blocks deletion of protected system files.",
+                Style::default().fg(Color::White),
+            )),
+            Line::from(""),
+        ];
+
+        if let Some(first) = app.action_targets.first() {
+            infos.push(Line::from(Span::styled(
+                format!(
+                    "Protected Path: {}",
+                    sanitize_control_chars(&first.to_string_lossy())
+                ),
+                Style::default().fg(Color::LightYellow),
+            )));
+        }
+
+        (title, border_color, prompt, infos)
+    } else {
+        match action {
+            ConfirmAction::MoveToTrash => {
+                let count = app.action_targets.len();
+                let sz = format_size(app.action_total_size);
+                let title = " 🗑️  MOVE TO WASTEBIN (TRASH) ";
+                let border_color = Color::Green;
+
+                let prompt = Line::from(vec![
+                    Span::styled(
+                        " [y] Move to Wastebin ",
+                        Style::default()
+                            .bg(Color::Green)
+                            .fg(Color::Black)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("    "),
+                    Span::styled(
+                        " [n / Esc] Cancel ",
+                        Style::default().bg(Color::DarkGray).fg(Color::White),
+                    ),
+                ]);
+
+                let mut infos = vec![
+                    Line::from(vec![Span::styled(
+                        format!("Move {} item(s) (total {}) to Wastebin?", count, sz),
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    )]),
+                    Line::from(""),
+                ];
+
+                if app.action_has_recheck {
+                    infos.push(Line::from(Span::styled(
+                        "🟡 CAUTION: Targets include dependencies, models, or VM images.",
+                        Style::default()
+                            .fg(Color::LightYellow)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                    infos.push(Line::from(Span::styled(
+                        "   These can be regenerated, but will take bandwidth or time to restore.",
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                } else {
+                    infos.push(Line::from(Span::styled(
+                        "🟢 SAFE: Selected items are temporary caches or trash.",
+                        Style::default().fg(Color::LightGreen),
+                    )));
+                    infos.push(Line::from(Span::styled(
+                        "✔ Restore anytime using Dolphin, Nautilus, or trash-restore",
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                }
+                infos.push(Line::from(""));
+
+                if let Some(first) = app.action_targets.first() {
+                    infos.push(Line::from(Span::styled(
+                        format!(
+                            "Target: {}",
+                            sanitize_control_chars(&first.to_string_lossy())
+                        ),
+                        Style::default().fg(Color::Yellow),
+                    )));
+                }
+
+                (title, border_color, prompt, infos)
+            }
+            ConfirmAction::PermanentDelete => {
+                let count = app.action_targets.len();
+                let sz = format_size(app.action_total_size);
+                let title = " ⚠️  PERMANENT DESTRUCTION (CANNOT BE UNDONE) ";
+                let border_color = Color::Red;
+
+                let prompt = Line::from(vec![
+                    Span::styled(
+                        " [y] PERMANENTLY REMOVE ",
+                        Style::default()
+                            .bg(Color::Red)
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("    "),
+                    Span::styled(
+                        " [n / Esc] Cancel ",
+                        Style::default().bg(Color::DarkGray).fg(Color::White),
+                    ),
+                ]);
+
+                let mut infos = vec![
+                    Line::from(vec![Span::styled(
+                        format!("PERMANENTLY ERASE {} item(s) (total {})?", count, sz),
+                        Style::default()
+                            .fg(Color::LightRed)
+                            .add_modifier(Modifier::BOLD),
+                    )]),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        "❌ WARNING: This bypasses Wastebin and deletes data FOREVER!",
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    )),
+                ];
+
+                if app.action_has_recheck {
+                    infos.push(Line::from(Span::styled(
+                        "🟡 CAUTION: Targets include dependencies, models, or VM images.",
+                        Style::default()
+                            .fg(Color::LightYellow)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                    infos.push(Line::from(Span::styled(
+                        "   These will require redownload or rebuilding if deleted.",
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                } else {
+                    infos.push(Line::from(Span::styled(
+                        "🟢 SAFE: Selected items are temporary caches or crash files.",
+                        Style::default().fg(Color::LightGreen),
+                    )));
+                }
+                infos.push(Line::from(""));
+
+                if let Some(first) = app.action_targets.first() {
+                    infos.push(Line::from(Span::styled(
+                        format!(
+                            "Target: {}",
+                            sanitize_control_chars(&first.to_string_lossy())
+                        ),
+                        Style::default().fg(Color::Yellow),
+                    )));
+                }
+
+                (title, border_color, prompt, infos)
+            }
+            ConfirmAction::DockerPrune => {
+                let title = " 🐳  DOCKER SYSTEM PRUNE ";
+                let border_color = Color::Yellow;
+
+                let prompt = Line::from(vec![
+                    Span::styled(
+                        " [y] Prune Selected ",
+                        Style::default()
+                            .bg(Color::Yellow)
+                            .fg(Color::Black)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("    "),
+                    Span::styled(
+                        " [n / Esc] Cancel ",
+                        Style::default().bg(Color::DarkGray).fg(Color::White),
+                    ),
+                ]);
+
+                // Itemized confirmation (audit H4): each category carries its
+                // own reclaimable size and selection state; the three
+                // unfiltered destructive categories default off so a
+                // kept-for-logs container never dies behind one generic y.
+                let sizes = [
+                    app.docker_info.images_reclaimable_size,
+                    app.docker_info.containers_reclaimable_size,
+                    app.docker_info.volumes_reclaimable_size,
+                    app.docker_info.build_cache_reclaimable_size,
+                ];
+                let mut infos = vec![
+                    Line::from(Span::styled(
+                        "Select what to prune:  ↑/↓ move · Space toggles",
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(""),
+                ];
+                for (index, category) in prune_categories().iter().enumerate() {
+                    let marker = if app.docker_prune_selection[index] {
+                        "[x]"
+                    } else {
+                        "[ ]"
+                    };
+                    // The category owns whether its total is an upper bound:
+                    // the volume total counts named volumes that a default
+                    // prune keeps on modern daemons (Qodo rounds 1–2).
+                    let size = if category.size_is_upper_bound {
+                        format!("≤{}", format_size(sizes[index]))
+                    } else {
+                        format_size(sizes[index])
+                    };
+                    let line = format!(" {} {:<12} {:>10}", marker, category.label, size);
+                    let style = if index == app.docker_prune_cursor {
+                        Style::default().fg(Color::Black).bg(Color::Yellow)
+                    } else {
+                        Style::default().fg(Color::White)
+                    };
+                    infos.push(Line::from(Span::styled(line, style)));
+                }
+                infos.push(Line::from(""));
+                infos.push(Line::from(Span::styled(
+                    "Images: dangling only. Build cache: unused only.",
+                    Style::default().fg(Color::LightGreen),
+                )));
+                infos.push(Line::from(Span::styled(
+                    "Containers: stopped ones (incl. kept-for-logs) removed;",
+                    Style::default().fg(Color::DarkGray),
+                )));
+                infos.push(Line::from(Span::styled(
+                    "running containers survive.",
+                    Style::default().fg(Color::DarkGray),
+                )));
+                infos.push(Line::from(Span::styled(
+                    "Volumes: unused anonymous; Docker <23 removes named too.",
+                    Style::default().fg(Color::DarkGray),
+                )));
+
+                (title, border_color, prompt, infos)
+            }
+            ConfirmAction::KillProcess { pid, name, .. } => {
+                let title = " ☠️  TERMINATE PROCESS (GHOST FILE) ";
+                let border_color = Color::Red;
+
+                let prompt = Line::from(vec![
+                    Span::styled(
+                        " [1] SIGTERM ",
+                        Style::default()
+                            .bg(Color::Yellow)
+                            .fg(Color::Black)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("    "),
+                    Span::styled(
+                        " [2] SIGKILL ",
+                        Style::default()
+                            .bg(Color::Red)
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("    "),
+                    Span::styled(
+                        " [n / Esc] Cancel ",
+                        Style::default().bg(Color::DarkGray).fg(Color::White),
+                    ),
+                ]);
+
+                let infos = vec![
+                    Line::from(Span::styled(
+                        format!("Terminate '{}' (PID {pid})?", sanitize_control_chars(name)),
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        "Freed ghost space returns to disk once it exits.",
+                        Style::default().fg(Color::LightGreen),
+                    )),
+                    Line::from(Span::styled(
+                        "Prefer SIGTERM: SIGKILL on databases risks corruption.",
+                        Style::default().fg(Color::Yellow),
+                    )),
+                    Line::from(""),
+                ];
+
+                (title, border_color, prompt, infos)
+            }
+        }
+    };
+
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(4), Constraint::Length(2)])
+        .margin(1)
+        .split(area);
+
+    if show_targets {
+        const PAGE: usize = 6;
+        let total = app.action_targets.len();
+        let offset = app.confirm_list_offset.min(total.saturating_sub(1));
+        let scope = if app.previous_view == ActiveView::Janitor {
+            match app.janitor_scope {
+                crate::ui::app::JanitorScope::Current => " — scope: current folder",
+                crate::ui::app::JanitorScope::Global => " — scope: whole scan",
+            }
+        } else {
+            ""
+        };
+        info_lines.push(Line::from(Span::styled(
+            format!("Targets ({total}){scope} — ↑↓ to inspect:"),
+            Style::default()
+                .fg(Color::LightCyan)
+                .add_modifier(Modifier::BOLD),
+        )));
+        if offset > 0 {
+            info_lines.push(Line::from(Span::styled(
+                format!("  … {} more above", offset),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        let budget = (popup_width as usize).saturating_sub(10).max(8);
+        for target in app.action_targets.iter().skip(offset).take(PAGE) {
+            info_lines.push(Line::from(format!(
+                "  • {}",
+                truncate_path(&sanitize_control_chars(&target.to_string_lossy()), budget)
+            )));
+        }
+        let shown = offset + PAGE.min(total.saturating_sub(offset));
+        if shown < total {
+            info_lines.push(Line::from(Span::styled(
+                format!("  … {} more below", total - shown),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    }
+
+    let modal_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(Style::default().fg(border_color))
+        .title(title);
+
+    f.render_widget(modal_block, area);
+    f.render_widget(Paragraph::new(info_lines), layout[0]);
+    f.render_widget(
+        Paragraph::new(prompt_line).alignment(Alignment::Center),
+        layout[1],
+    );
+}
+
+pub(super) fn render_help_modal(f: &mut Frame, screen: Rect) {
+    let is_wide = screen.width >= 72;
+    let popup_width = if is_wide {
+        72.min(screen.width.saturating_sub(2))
+    } else {
+        screen.width.saturating_sub(2)
+    };
+    let popup_height = if is_wide {
+        18.min(screen.height.saturating_sub(2))
+    } else {
+        22.min(screen.height.saturating_sub(2))
+    };
+
+    let area = Rect {
+        x: (screen.width.saturating_sub(popup_width)) / 2,
+        y: (screen.height.saturating_sub(popup_height)) / 2,
+        width: popup_width,
+        height: popup_height,
+    };
+
+    f.render_widget(Clear, area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::LightCyan))
+        .title(" 👻 ghostdu Keyboard Shortcuts (? or Esc to close) ");
+
+    if is_wide && area.height >= 14 {
+        let inner = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .margin(1)
+            .split(area);
+
+        let left_col = vec![
+            Line::from(Span::styled(
+                "NAVIGATION & BROWSING",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from("  j / Down     Cursor down"),
+            Line::from("  k / Up       Cursor up"),
+            Line::from("  PgDn / PgUp  Page down / up"),
+            Line::from("  Enter / l    Enter folder"),
+            Line::from("  Bksp / h     Parent folder (to /)"),
+            Line::from("  \\  /  ~      Root (/) / Home (~)"),
+            Line::from("  Home / End   Top / Bottom"),
+            Line::from(""),
+            Line::from("  i            Item & Disk info"),
+            Line::from("  T / J        Top 50 files / Janitor"),
+            Line::from("  ! / o / y    Shell here / Open / Copy path"),
+            Line::from("  s            Cycle sort order"),
+            Line::from("  A            Toggle Apparent size"),
+            Line::from("  c            Toggle Safe-only filter (🟢)"),
+            Line::from("  m            Toggle Stale-only filter (🧊 ≥180d)"),
+            Line::from("  /            Live search / filter"),
+            Line::from("  q / Ctrl+C   Quit ghostdu"),
+        ];
+
+        let right_col = vec![
+            Line::from(Span::styled(
+                "SELECTION & REMOVAL",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from("  Space        Select / deselect item"),
+            Line::from("  a            Select all visible"),
+            Line::from("  t / w        Move to Wastebin"),
+            Line::from("  d / D        Permanent delete"),
+            Line::from(""),
+            Line::from(Span::styled(
+                "SAFETY TIERS & GHOST",
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from("  🟢 Safe      Caches, Trash, Coredumps"),
+            Line::from("  🟡 Recheck   Deps, AI models, ISOs"),
+            Line::from("  ⚪ User      Code & personal files"),
+            Line::from("  🔴 System    Protected (locked delete)"),
+            Line::from("  Tab / g      Ghost / Docker view"),
+            Line::from("  ?            Toggle this help"),
+        ];
+
+        f.render_widget(block, area);
+        f.render_widget(Paragraph::new(left_col), inner[0]);
+        f.render_widget(Paragraph::new(right_col), inner[1]);
+    } else {
+        let help_text = vec![
+            Line::from(Span::styled(
+                "NAV: ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from("  j/k: Down/Up │ Enter: Enter │ Bksp: Up │ \\: Root"),
+            Line::from("  r: Refresh folder │ R / F5: Full rescan"),
+            Line::from(""),
+            Line::from(Span::styled(
+                "ACTIONS: ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from("  Space: Sel │ t/w: Trash │ d/D: Delete │ i: Info"),
+            Line::from("  !: Shell │ o: Open │ y: Copy │ K: Kill (ghost)"),
+            Line::from(""),
+            Line::from(Span::styled(
+                "SAFETY & MODES: ",
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from("  🟢 Safe │ 🟡 Recheck │ ⚪ User │ 🔴 System"),
+            Line::from("  c: Safe-Only │ s: Sort │ A: Apparent │ q: Quit"),
+        ];
+        let widget = Paragraph::new(help_text)
+            .block(block)
+            .wrap(Wrap { trim: false });
+        f.render_widget(widget, area);
+    }
+}
+
+pub(super) fn render_item_info_modal(f: &mut Frame, app: &App, screen: Rect) {
+    let popup_width = 76.min(screen.width.saturating_sub(2));
+    let popup_height = 20.min(screen.height.saturating_sub(2));
+
+    let area = Rect {
+        x: (screen.width.saturating_sub(popup_width)) / 2,
+        y: (screen.height.saturating_sub(popup_height)) / 2,
+        width: popup_width,
+        height: popup_height,
+    };
+
+    f.render_widget(Clear, area);
+
+    let info = match &app.item_info {
+        Some(i) => i,
+        None => return,
+    };
+
+    let is_compact = popup_height < 18;
+    let mut lines = Vec::new();
+
+    // Section 1: Item Identification
+    let type_badge = if info.is_symlink {
+        Span::styled(
+            " SYMLINK ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if info.is_dir {
+        Span::styled(
+            " DIRECTORY ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Blue)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(
+            " FILE ",
+            Style::default().fg(Color::White).bg(Color::DarkGray),
+        )
+    };
+
+    let max_p = (popup_width as usize).saturating_sub(10);
+    let trunc_p = truncate_path(
+        &sanitize_control_chars(&info.full_path.to_string_lossy()),
+        max_p,
+    );
+
+    lines.push(Line::from(vec![
+        Span::styled(
+            "Name: ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            sanitize_control_chars(&info.name),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        type_badge,
+    ]));
+
+    lines.push(Line::from(vec![
+        Span::styled(
+            "Path: ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(trunc_p, Style::default().fg(Color::White)),
+    ]));
+
+    if info.ghost_kind.is_ghost() {
+        lines.push(Line::from(vec![
+            Span::styled(
+                "Category: ",
+                Style::default()
+                    .fg(Color::LightMagenta)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                info.ghost_kind.label(),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  ["),
+            Span::styled(
+                info.ghost_kind.badge(),
+                Style::default().fg(Color::LightCyan),
+            ),
+            Span::raw("]"),
+        ]));
+    }
+
+    let safety_color = match info.delete_safety {
+        DeleteSafety::Safe => Color::LightGreen,
+        DeleteSafety::Recheck => Color::LightYellow,
+        DeleteSafety::System => Color::LightRed,
+        DeleteSafety::UserData => Color::White,
+    };
+
+    lines.push(Line::from(vec![
+        Span::styled(
+            "Safety:   ",
+            Style::default()
+                .fg(safety_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                "{} {}",
+                info.delete_safety.glyph(),
+                info.delete_safety.label()
+            ),
+            Style::default()
+                .fg(safety_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" — {}", info.delete_safety.description()),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ]));
+
+    if !is_compact {
+        lines.push(Line::from(""));
+    }
+
+    // Section 2: Size & Items
+    lines.push(Line::from(vec![
+        Span::styled(
+            "Disk Usage:    ",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                "{} ({} B, {} blks)",
+                format_size(info.disk_usage),
+                info.disk_usage,
+                info.blocks_512
+            ),
+            Style::default().fg(Color::White),
+        ),
+        // A sparse or inline-extent file really does occupy no blocks, so the
+        // zero is honest; without this it reads as a broken figure.
+        Span::styled(
+            if info.is_zero_block {
+                "  (sparse or inline)"
+            } else {
+                ""
+            },
+            Style::default().fg(Color::DarkGray),
+        ),
+        // A truncated scan counted only the visible entries, so the total is
+        // a lower bound and must not read as a complete figure.
+        Span::styled(
+            if info.is_complete {
+                ""
+            } else {
+                "  ⚠ partial scan"
+            },
+            Style::default().fg(Color::LightYellow),
+        ),
+    ]));
+
+    lines.push(Line::from(vec![
+        Span::styled(
+            "Apparent Size: ",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                "{} ({} B)",
+                format_size(info.apparent_size),
+                info.apparent_size
+            ),
+            Style::default().fg(Color::White),
+        ),
+    ]));
+
+    if info.is_dir {
+        lines.push(Line::from(vec![
+            Span::styled(
+                "Items Inside:  ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format_count(info.items_count),
+                Style::default().fg(Color::White),
+            ),
+        ]));
+    }
+
+    if !is_compact {
+        lines.push(Line::from(""));
+    }
+
+    // Section 3: Metadata & Permissions
+    lines.push(Line::from(vec![
+        Span::styled("Mode: ", Style::default().fg(Color::Green)),
+        Span::styled(
+            format!("{} ({:04o})", info.mode_str, info.mode_octal),
+            Style::default().fg(Color::White),
+        ),
+        Span::raw(" │ "),
+        Span::styled(
+            format!("UID {}/GID {}", info.uid, info.gid),
+            Style::default().fg(Color::White),
+        ),
+        Span::raw(" │ "),
+        Span::styled(
+            format!("Ino {}", info.ino),
+            Style::default().fg(Color::White),
+        ),
+    ]));
+
+    if !is_compact {
+        lines.push(Line::from(vec![
+            Span::styled("Modified: ", Style::default().fg(Color::Green)),
+            Span::styled(&info.modified_str, Style::default().fg(Color::White)),
+        ]));
+    }
+
+    // CoW sharing (Btrfs, --cow flag): logical extent lengths, not a reclaim
+    // promise — shared extents stay allocated while snapshots or reflinks
+    // reference them, and compressed/delayed extents report lengths without
+    // matching physical allocation.
+    if let Some((shared, exclusive)) = info.cow_sharing {
+        lines.push(Line::from(vec![
+            Span::styled("CoW: ", Style::default().fg(Color::Green)),
+            Span::styled(
+                format!(
+                    "{} shared / {} exclusive (logical sizes)",
+                    crate::fs::entry::format_size(shared),
+                    crate::fs::entry::format_size(exclusive)
+                ),
+                Style::default().fg(Color::White),
+            ),
+        ]));
+    }
+
+    // Section 4: Filesystem Details
+    if let Some(ref fs) = info.fs_info {
+        if !is_compact {
+            lines.push(Line::from(""));
+        }
+        let mount_point = fs.mount_point.to_string_lossy();
+        lines.push(Line::from(vec![
+            Span::styled(
+                "FS: ",
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                sanitize_control_chars(&fs.device),
+                Style::default().fg(Color::White),
+            ),
+            Span::styled(
+                format!(
+                    " ({}) on {}",
+                    sanitize_control_chars(&fs.fs_type),
+                    sanitize_control_chars(&mount_point)
+                ),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("FS Cap: ", Style::default().fg(Color::Magenta)),
+            Span::styled(
+                format_size(fs.total_bytes),
+                Style::default().fg(Color::White),
+            ),
+            Span::raw(" │ "),
+            Span::styled(
+                format!(
+                    "Used: {} ({:.0}%)",
+                    format_size(fs.used_bytes),
+                    fs.use_percent
+                ),
+                Style::default().fg(Color::White),
+            ),
+            Span::raw(" │ "),
+            Span::styled("Free: ", Style::default().fg(Color::Magenta)),
+            Span::styled(
+                format_size(fs.avail_bytes),
+                Style::default()
+                    .fg(Color::LightGreen)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+
+    if !is_compact {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(Span::styled(
+        "Press 'i', 'q', 'r', Enter, or Esc to close / refresh",
+        Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::ITALIC),
+    )));
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" ℹ Item & Filesystem Information ");
+
+    let widget = Paragraph::new(lines)
+        .block(block)
+        .wrap(Wrap { trim: false });
+    f.render_widget(widget, area);
+}

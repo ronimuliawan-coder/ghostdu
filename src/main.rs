@@ -79,6 +79,14 @@ struct Cli {
     #[arg(long)]
     cow: bool,
 
+    /// Query Btrfs subvolume and qgroup exclusive/shared space (requires CAP_SYS_ADMIN and enabled quotas)
+    #[arg(long, conflicts_with_all = ["export", "import", "plan", "trash", "delete", "yes", "btrfs_extents"])]
+    btrfs_qgroups: bool,
+
+    /// Walk the Btrfs extent tree for filesystem-wide CoW accounting without qgroups (requires CAP_SYS_ADMIN)
+    #[arg(long, conflicts_with_all = ["export", "import", "plan", "trash", "delete", "yes", "btrfs_qgroups"])]
+    btrfs_extents: bool,
+
     /// Initial sort order
     #[arg(long, value_enum, value_name = "MODE")]
     sort: Option<SortArg>,
@@ -90,6 +98,26 @@ struct Cli {
     /// Load a snapshot FILE and browse it read-only instead of scanning
     #[arg(long, value_name = "FILE", conflicts_with = "export")]
     import: Option<PathBuf>,
+
+    /// Emit machine-readable JSON to stdout (summary, --import, --plan, --trash, --delete, --btrfs-qgroups, or --btrfs-extents)
+    #[arg(long, conflicts_with = "export")]
+    json: bool,
+
+    /// Print safe-to-clean items without modifying disk (dry run)
+    #[arg(long, conflicts_with_all = ["export", "import"])]
+    plan: bool,
+
+    /// Move planned safe-to-clean items to FreeDesktop Trash (requires --yes)
+    #[arg(long, group = "actuate", conflicts_with_all = ["export", "import", "plan", "delete"])]
+    trash: bool,
+
+    /// Permanently delete planned safe-to-clean items without Trash (requires --yes; skips Trash contents)
+    #[arg(long, group = "actuate", conflicts_with_all = ["export", "import", "plan", "trash"])]
+    delete: bool,
+
+    /// Confirm executing --trash or --delete without interactive prompts
+    #[arg(long, requires = "actuate")]
+    yes: bool,
 
     /// Snapshot subcommand (compare two exports)
     #[command(subcommand)]
@@ -139,31 +167,40 @@ enum SortArg {
 #[cfg(not(tarpaulin_include))]
 fn main() {
     let cli = Cli::parse();
-    if let Err(error) = run(cli) {
-        eprintln!("ghostdu error: {error}");
-        std::process::exit(1);
+    match run(cli) {
+        Ok(0) => {}
+        Ok(code) => std::process::exit(code),
+        Err(error) => {
+            eprintln!("ghostdu error: {error}");
+            std::process::exit(1);
+        }
     }
 }
 
-fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
     use clap::CommandFactory;
 
     if let Some(shell) = cli.print_completions {
         let mut command = Cli::command();
         clap_complete::generate(shell, &mut command, "ghostdu", &mut io::stdout());
-        return Ok(());
+        return Ok(0);
     }
     if cli.print_manpage {
         let command = Cli::command();
         let man = clap_mangen::Man::new(command);
         man.render(&mut io::stdout())?;
-        return Ok(());
+        return Ok(0);
     }
 
     let target_path = cli.path.clone();
 
     if !target_path.exists() {
-        return Err(format!("Path {target_path:?} does not exist").into());
+        return report_or_err(
+            cli.json,
+            cli_mode(&cli),
+            1,
+            format!("Path {target_path:?} does not exist"),
+        );
     }
 
     let scan_options = ScannerOptions {
@@ -172,12 +209,28 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         max_depth: cli.depth,
     };
 
-    if cli.command.is_some() && (cli.export.is_some() || cli.import.is_some()) {
-        return Err("Cannot combine diff with --export or --import".into());
+    if cli.command.is_some()
+        && (cli.export.is_some()
+            || cli.import.is_some()
+            || cli.plan
+            || cli.json
+            || cli.trash
+            || cli.delete
+            || cli.yes
+            || cli.btrfs_qgroups
+            || cli.btrfs_extents)
+    {
+        return Ok(emit_cli_error(
+            cli.json,
+            "diff",
+            2,
+            "Cannot combine diff with --export, --import, --plan, --json, --trash, --delete, --yes, --btrfs-qgroups, or --btrfs-extents",
+        ));
     }
 
     if let Some(Commands::Diff { before, after }) = &cli.command {
-        return run_diff(before, after);
+        run_diff(before, after)?;
+        return Ok(0);
     }
 
     if let Some(ref import_file) = cli.import {
@@ -185,7 +238,50 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if let Some(ref export_file) = cli.export {
-        return export_scan(target_path, &scan_options, export_file);
+        export_scan(target_path, &scan_options, export_file)?;
+        return Ok(0);
+    }
+
+    if cli.trash {
+        if !cli.yes {
+            return report_or_err(
+                cli.json,
+                "trash",
+                1,
+                "Refusing to move items to trash without --yes (run with --plan to preview)"
+                    .to_string(),
+            );
+        }
+        return run_trash(target_path, &scan_options, cli.json);
+    }
+
+    if cli.delete {
+        if !cli.yes {
+            return report_or_err(
+                cli.json,
+                "delete",
+                1,
+                "Refusing to permanently delete items without --yes (run with --plan to preview)"
+                    .to_string(),
+            );
+        }
+        return run_delete(target_path, &scan_options, cli.json);
+    }
+
+    if cli.plan {
+        return run_plan(target_path, &scan_options, cli.json);
+    }
+
+    if cli.btrfs_qgroups {
+        return run_btrfs_qgroups(&target_path, cli.json);
+    }
+
+    if cli.btrfs_extents {
+        return run_btrfs_extents(&target_path, cli.json);
+    }
+
+    if cli.json {
+        return run_headless_json(target_path, &scan_options);
     }
 
     // Auto-detect non-interactive terminal (e.g. piped or redirected)
@@ -193,7 +289,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     if !is_interactive {
         run_headless_summary(target_path, &scan_options)?;
-        return Ok(());
+        return Ok(0);
     }
 
     // Interactive sessions need a real terminal, which ptrace-based coverage
@@ -201,7 +297,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(tarpaulin_include))]
     {
         install_panic_hook();
-        run_interactive(target_path, &cli, &scan_options, None)
+        run_interactive(target_path, &cli, &scan_options, None).map(|()| 0)
     }
     #[cfg(tarpaulin_include)]
     {
@@ -757,11 +853,21 @@ fn run_imported(
     import_file: &std::path::Path,
     cli: &Cli,
     scan_options: &ScannerOptions,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let tree = load_snapshot(import_file)?;
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let tree = match load_snapshot(import_file) {
+        Ok(tree) => tree,
+        Err(err) => return report_or_err(cli.json, "summary", 1, err.to_string()),
+    };
+    if cli.json {
+        println!(
+            "{}",
+            build_summary_json(&tree.root, &tree.root_path, false, None, None, None)
+        );
+        return Ok(0);
+    }
     if !(io::stdout().is_terminal() && io::stdin().is_terminal() && !cli.summary) {
         print_headless_report(&tree.root, &tree.root_path, false);
-        return Ok(());
+        return Ok(0);
     }
 
     // Interactive sessions need a real terminal, which ptrace-based coverage
@@ -770,7 +876,7 @@ fn run_imported(
     {
         install_panic_hook();
         let target = tree.root_path.clone();
-        run_interactive(target, cli, scan_options, Some(tree))
+        run_interactive(target, cli, scan_options, Some(tree)).map(|()| 0)
     }
     #[cfg(tarpaulin_include)]
     {
@@ -980,6 +1086,1229 @@ fn format_ghost_section(deleted_open: &[ghostdu::ghost::DeletedOpenFile]) -> Str
     out
 }
 
+fn format_btrfs_qgroups_text(
+    path: &std::path::Path,
+    report: &ghostdu::fs::btrfs::QgroupReport,
+) -> String {
+    let mut out = String::new();
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out.push_str(&format!(
+        "  ⛁ BTRFS SUBVOLUME & QGROUP ACCOUNTING: {}\n",
+        sanitize_control_chars(&path.to_string_lossy())
+    ));
+    out.push_str(&format!(
+        "  Subvolume: {} (id {}, parent {}, gen {})\n",
+        sanitize_control_chars(&report.subvol.name),
+        report.subvol.treeid,
+        report.subvol.parent_id,
+        report.subvol.generation,
+    ));
+    if report.status.is_inconsistent {
+        out.push_str(
+            "  ⚠ Qgroup accounting marked INCONSISTENT — run 'btrfs quota rescan' before trusting totals\n",
+        );
+    }
+    if report.status.is_simple_mode {
+        out.push_str("  Mode: simple quotas (squota) — shared vs exclusive usage is not tracked\n");
+    }
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out.push_str(&format!(
+        "  {:<12} {:<12} {:<12} {:<12}\n",
+        "QGROUP", "REFERENCED", "EXCLUSIVE", "SHARED"
+    ));
+    if report.entries.is_empty() {
+        out.push_str("  No qgroup entries reported.\n");
+    } else {
+        for entry in &report.entries {
+            let marker = if entry.level == 0 && entry.subvol_id == Some(report.subvol.treeid) {
+                " *"
+            } else {
+                ""
+            };
+            let shared = entry
+                .shared_bytes
+                .map(format_size)
+                .unwrap_or_else(|| "n/a".to_string());
+            out.push_str(&format!(
+                "  {:<12} {:<12} {:<12} {:<12}{marker}\n",
+                ghostdu::fs::btrfs::format_qgroup_id(entry.qgroupid),
+                format_size(entry.referenced_bytes),
+                format_size(entry.exclusive_bytes),
+                shared,
+            ));
+        }
+    }
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out
+}
+
+#[derive(serde::Serialize)]
+struct BtrfsSubvolJson {
+    treeid: u64,
+    name: String,
+    parent_id: u64,
+    generation: u64,
+}
+
+#[derive(serde::Serialize)]
+struct BtrfsQgroupStatusJson {
+    is_enabled: bool,
+    is_inconsistent: bool,
+    is_simple_mode: bool,
+}
+
+#[derive(serde::Serialize)]
+struct BtrfsQgroupEntryJson {
+    qgroupid: u64,
+    id: String,
+    level: u16,
+    subvol_id: Option<u64>,
+    referenced_bytes: u64,
+    exclusive_bytes: u64,
+    shared_bytes: Option<u64>,
+}
+
+#[derive(serde::Serialize)]
+struct BtrfsQgroupsReportJson {
+    schema_version: u32,
+    tool_version: &'static str,
+    mode: &'static str,
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path_bytes: Option<Vec<u8>>,
+    subvolume: BtrfsSubvolJson,
+    status: BtrfsQgroupStatusJson,
+    entries: Vec<BtrfsQgroupEntryJson>,
+}
+
+fn build_btrfs_qgroups_json(
+    path: &std::path::Path,
+    report: &ghostdu::fs::btrfs::QgroupReport,
+) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let payload = BtrfsQgroupsReportJson {
+        schema_version: CLI_JSON_SCHEMA_VERSION,
+        tool_version: env!("CARGO_PKG_VERSION"),
+        mode: "btrfs_qgroups",
+        path: path.to_string_lossy().into_owned(),
+        path_bytes: non_utf8_bytes(path.as_os_str().as_bytes()),
+        subvolume: BtrfsSubvolJson {
+            treeid: report.subvol.treeid,
+            name: report.subvol.name.clone(),
+            parent_id: report.subvol.parent_id,
+            generation: report.subvol.generation,
+        },
+        status: BtrfsQgroupStatusJson {
+            is_enabled: report.status.is_enabled,
+            is_inconsistent: report.status.is_inconsistent,
+            is_simple_mode: report.status.is_simple_mode,
+        },
+        entries: report
+            .entries
+            .iter()
+            .map(|entry| BtrfsQgroupEntryJson {
+                qgroupid: entry.qgroupid,
+                id: ghostdu::fs::btrfs::format_qgroup_id(entry.qgroupid),
+                level: entry.level,
+                subvol_id: entry.subvol_id,
+                referenced_bytes: entry.referenced_bytes,
+                exclusive_bytes: entry.exclusive_bytes,
+                shared_bytes: entry.shared_bytes,
+            })
+            .collect(),
+    };
+    serde_json::to_string(&payload).expect("btrfs qgroups JSON serialization cannot fail")
+}
+
+#[derive(serde::Serialize)]
+struct ExtentTotalsJson {
+    extents: u64,
+    total_bytes: u64,
+    exclusive_bytes: u64,
+    shared_bytes: u64,
+}
+
+#[derive(serde::Serialize)]
+struct BtrfsExtentsReportJson {
+    schema_version: u32,
+    tool_version: &'static str,
+    mode: &'static str,
+    scope: &'static str,
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path_bytes: Option<Vec<u8>>,
+    fs_nodesize: u32,
+    data: ExtentTotalsJson,
+    metadata: ExtentTotalsJson,
+    max_refs: u64,
+}
+
+fn format_btrfs_extents_text(
+    path: &std::path::Path,
+    report: &ghostdu::fs::btrfs::ExtentReport,
+) -> String {
+    let mut out = String::new();
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out.push_str(&format!(
+        "  ⛁ BTRFS EXTENT-TREE ACCOUNTING (filesystem-wide): {}\n",
+        sanitize_control_chars(&path.to_string_lossy())
+    ));
+    out.push_str(&format!(
+        "  Node size: {} | Max refs: {} | Note: refs > 1 includes snapshots and intra-subvolume reflinks\n",
+        format_size(u64::from(report.fs_nodesize)),
+        report.max_refs,
+    ));
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out.push_str(&format!(
+        "  {:<10} {:<10} {:<12} {:<12} {:<12}\n",
+        "KIND", "EXTENTS", "TOTAL", "EXCLUSIVE", "SHARED"
+    ));
+    out.push_str(&format!(
+        "  {:<10} {:<10} {:<12} {:<12} {:<12}\n",
+        "data",
+        report.data_extents,
+        format_size(report.data_total_bytes),
+        format_size(report.data_exclusive_bytes),
+        format_size(report.data_shared_bytes),
+    ));
+    out.push_str(&format!(
+        "  {:<10} {:<10} {:<12} {:<12} {:<12}\n",
+        "metadata",
+        report.metadata_extents,
+        format_size(report.metadata_total_bytes),
+        format_size(report.metadata_exclusive_bytes),
+        format_size(report.metadata_shared_bytes),
+    ));
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out
+}
+
+fn build_btrfs_extents_json(
+    path: &std::path::Path,
+    report: &ghostdu::fs::btrfs::ExtentReport,
+) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let payload = BtrfsExtentsReportJson {
+        schema_version: CLI_JSON_SCHEMA_VERSION,
+        tool_version: env!("CARGO_PKG_VERSION"),
+        mode: "btrfs_extents",
+        scope: "filesystem",
+        path: path.to_string_lossy().into_owned(),
+        path_bytes: non_utf8_bytes(path.as_os_str().as_bytes()),
+        fs_nodesize: report.fs_nodesize,
+        data: ExtentTotalsJson {
+            extents: report.data_extents,
+            total_bytes: report.data_total_bytes,
+            exclusive_bytes: report.data_exclusive_bytes,
+            shared_bytes: report.data_shared_bytes,
+        },
+        metadata: ExtentTotalsJson {
+            extents: report.metadata_extents,
+            total_bytes: report.metadata_total_bytes,
+            exclusive_bytes: report.metadata_exclusive_bytes,
+            shared_bytes: report.metadata_shared_bytes,
+        },
+        max_refs: report.max_refs,
+    };
+    serde_json::to_string(&payload).expect("btrfs extents JSON serialization cannot fail")
+}
+
+#[cfg(not(tarpaulin_include))]
+fn run_btrfs_extents(
+    path: &std::path::Path,
+    as_json: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    match ghostdu::fs::btrfs::query_btrfs_extents(path) {
+        Ok(report) => {
+            if as_json {
+                println!("{}", build_btrfs_extents_json(path, &report));
+            } else {
+                print!("{}", format_btrfs_extents_text(path, &report));
+            }
+            Ok(0)
+        }
+        Err(err) => report_or_err(as_json, "btrfs_extents", 1, err.to_string()),
+    }
+}
+
+#[cfg(not(tarpaulin_include))]
+fn run_btrfs_qgroups(
+    path: &std::path::Path,
+    as_json: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    match ghostdu::fs::btrfs::query_btrfs_qgroups(path) {
+        Ok(report) => {
+            if as_json {
+                println!("{}", build_btrfs_qgroups_json(path, &report));
+            } else {
+                print!("{}", format_btrfs_qgroups_text(path, &report));
+            }
+            Ok(0)
+        }
+        Err(err) => report_or_err(as_json, "btrfs_qgroups", 1, err.to_string()),
+    }
+}
+
+/// Schema version for `--json` summary and `--plan --json` stdout payloads.
+const CLI_JSON_SCHEMA_VERSION: u32 = 1;
+
+#[derive(serde::Serialize)]
+struct FsInfoJson {
+    device: String,
+    mount_point: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mount_point_bytes: Option<Vec<u8>>,
+    fs_type: String,
+    total_bytes: u64,
+    used_bytes: u64,
+    free_bytes: u64,
+    avail_bytes: u64,
+    use_percent: f64,
+}
+
+fn non_utf8_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    std::str::from_utf8(bytes).is_err().then(|| bytes.to_vec())
+}
+
+fn targets_bytes_if_any(targets: &[PathBuf]) -> Option<Vec<Vec<u8>>> {
+    use std::os::unix::ffi::OsStrExt;
+    let has_non_utf8 = targets
+        .iter()
+        .any(|path| std::str::from_utf8(path.as_os_str().as_bytes()).is_err());
+    has_non_utf8.then(|| {
+        targets
+            .iter()
+            .map(|path| path.as_os_str().as_bytes().to_vec())
+            .collect()
+    })
+}
+
+#[derive(serde::Serialize)]
+struct SummaryChildJson {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name_bytes: Option<Vec<u8>>,
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path_bytes: Option<Vec<u8>>,
+    is_dir: bool,
+    is_symlink: bool,
+    disk_usage: u64,
+    apparent_size: u64,
+    reclaimable: u64,
+    safe_reclaimable: u64,
+    items_count: usize,
+    safe_items: usize,
+    is_complete: bool,
+    mtime_secs: i64,
+    ghost_kind: fs::GhostKind,
+    delete_safety: fs::DeleteSafety,
+}
+
+#[derive(serde::Serialize)]
+struct DockerJson {
+    is_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_message: Option<String>,
+    total_size: u64,
+    total_reclaimable_size: u64,
+    images_reclaimable_size: u64,
+    containers_reclaimable_size: u64,
+    volumes_reclaimable_size: u64,
+    build_cache_reclaimable_size: u64,
+    images_count: usize,
+    containers_count: usize,
+    volumes_count: usize,
+}
+
+#[derive(serde::Serialize)]
+struct DeletedOpenFileJson {
+    pid: u32,
+    process_name: String,
+    size: u64,
+    original_path: String,
+    fd: String,
+}
+
+#[derive(serde::Serialize)]
+struct DeletedOpenJson {
+    total_held_bytes: u64,
+    count: usize,
+    files: Vec<DeletedOpenFileJson>,
+}
+
+#[derive(serde::Serialize)]
+struct SummaryReportJson {
+    schema_version: u32,
+    tool_version: &'static str,
+    mode: &'static str,
+    live: bool,
+    root_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_path_bytes: Option<Vec<u8>>,
+    is_complete: bool,
+    disk_usage: u64,
+    apparent_size: u64,
+    reclaimable: u64,
+    safe_reclaimable: u64,
+    items_count: usize,
+    safe_items: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    filesystem: Option<FsInfoJson>,
+    children: Vec<SummaryChildJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    docker: Option<DockerJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deleted_open: Option<DeletedOpenJson>,
+}
+
+#[derive(serde::Serialize)]
+struct ErrorReportJson {
+    schema_version: u32,
+    tool_version: &'static str,
+    mode: &'static str,
+    exit_code: i32,
+    error: String,
+}
+
+fn cli_mode(cli: &Cli) -> &'static str {
+    if cli.command.is_some() {
+        "diff"
+    } else if cli.trash {
+        "trash"
+    } else if cli.delete {
+        "delete"
+    } else if cli.plan {
+        "plan"
+    } else if cli.btrfs_qgroups {
+        "btrfs_qgroups"
+    } else if cli.btrfs_extents {
+        "btrfs_extents"
+    } else {
+        "summary"
+    }
+}
+
+fn build_error_json(mode: &'static str, exit_code: i32, message: &str) -> String {
+    let report = ErrorReportJson {
+        schema_version: CLI_JSON_SCHEMA_VERSION,
+        tool_version: env!("CARGO_PKG_VERSION"),
+        mode,
+        exit_code,
+        error: message.to_string(),
+    };
+    serde_json::to_string(&report).expect("error report JSON serialization cannot fail")
+}
+
+fn emit_cli_error(as_json: bool, mode: &'static str, exit_code: i32, message: &str) -> i32 {
+    if as_json {
+        println!("{}", build_error_json(mode, exit_code, message));
+    }
+    eprintln!("ghostdu error: {message}");
+    exit_code
+}
+
+fn report_or_err(
+    as_json: bool,
+    mode: &'static str,
+    exit_code: i32,
+    message: String,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    if as_json {
+        Ok(emit_cli_error(true, mode, exit_code, &message))
+    } else {
+        Err(message.into())
+    }
+}
+
+fn with_cli_scan<F>(
+    target_path: &std::path::Path,
+    scan_options: &ScannerOptions,
+    as_json: bool,
+    mode: &'static str,
+    on_scanned: F,
+) -> Result<i32, Box<dyn std::error::Error>>
+where
+    F: FnOnce(&ghostdu::fs::ScannedTree) -> i32,
+{
+    let stop_signal = Arc::new(AtomicBool::new(false));
+    match scan_directory_with_options(target_path, None, stop_signal, scan_options.clone()) {
+        Ok(scanned) => Ok(on_scanned(&scanned)),
+        Err(error) => report_or_err(as_json, mode, 1, error),
+    }
+}
+
+#[derive(serde::Serialize)]
+struct PlanItemJson {
+    display: String,
+    targets: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    targets_bytes: Option<Vec<Vec<u8>>>,
+    size: u64,
+    trash_only_delete: bool,
+    is_complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unattended_skip_reason: Option<&'static str>,
+}
+
+#[derive(serde::Serialize)]
+struct PlanCategoryJson {
+    id: &'static str,
+    title: &'static str,
+    total_size: u64,
+    items: Vec<PlanItemJson>,
+}
+
+#[derive(serde::Serialize)]
+struct PlanReportJson {
+    schema_version: u32,
+    tool_version: &'static str,
+    mode: &'static str,
+    dry_run: bool,
+    root_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_path_bytes: Option<Vec<u8>>,
+    is_complete: bool,
+    total_items: usize,
+    total_targets: usize,
+    total_bytes: u64,
+    trashable_bytes: u64,
+    auto_trashable_bytes: u64,
+    manual_only_bytes: u64,
+    partial_bytes: u64,
+    trash_only_bytes: u64,
+    categories: Vec<PlanCategoryJson>,
+}
+
+struct PlanTotals {
+    total_items: usize,
+    total_targets: usize,
+    total_bytes: u64,
+    trashable_bytes: u64,
+    auto_trashable_bytes: u64,
+    manual_only_bytes: u64,
+    partial_bytes: u64,
+    trash_only_bytes: u64,
+}
+
+fn summarize_plan_totals(groups: &[ghostdu::ops::CleanableGroup]) -> PlanTotals {
+    let mut totals = PlanTotals {
+        total_items: 0,
+        total_targets: 0,
+        total_bytes: 0,
+        trashable_bytes: 0,
+        auto_trashable_bytes: 0,
+        manual_only_bytes: 0,
+        partial_bytes: 0,
+        trash_only_bytes: 0,
+    };
+    for group in groups {
+        for item in &group.items {
+            totals.total_items += 1;
+            totals.total_targets += item.targets.len();
+            totals.total_bytes = totals.total_bytes.saturating_add(item.size);
+            if item.trash_only_delete {
+                totals.trash_only_bytes = totals.trash_only_bytes.saturating_add(item.size);
+            } else {
+                totals.trashable_bytes = totals.trashable_bytes.saturating_add(item.size);
+                if !item.is_complete {
+                    totals.partial_bytes = totals.partial_bytes.saturating_add(item.size);
+                } else if item.unattended_skip_reason.is_some() {
+                    totals.manual_only_bytes = totals.manual_only_bytes.saturating_add(item.size);
+                } else {
+                    totals.auto_trashable_bytes =
+                        totals.auto_trashable_bytes.saturating_add(item.size);
+                }
+            }
+        }
+    }
+    totals
+}
+
+/// Builds the untruncated machine-readable summary JSON payload. Paths use
+/// lossy UTF-8 conversion so non-UTF-8 entries never abort JSON output.
+fn build_summary_json(
+    root_entry: &fs::FileEntry,
+    root_path: &std::path::Path,
+    live: bool,
+    fs_info: Option<&fs::FsMountInfo>,
+    docker_info: Option<&ghostdu::ghost::DockerDiskInfo>,
+    deleted_open: Option<&[ghostdu::ghost::DeletedOpenFile]>,
+) -> String {
+    let filesystem = fs_info.map(|info| {
+        use std::os::unix::ffi::OsStrExt;
+        FsInfoJson {
+            device: info.device.clone(),
+            mount_point: info.mount_point.to_string_lossy().into_owned(),
+            mount_point_bytes: non_utf8_bytes(info.mount_point.as_os_str().as_bytes()),
+            fs_type: info.fs_type.clone(),
+            total_bytes: info.total_bytes,
+            used_bytes: info.used_bytes,
+            free_bytes: info.free_bytes,
+            avail_bytes: info.avail_bytes,
+            use_percent: info.use_percent,
+        }
+    });
+    let children = root_entry
+        .children
+        .iter()
+        .map(|entry| {
+            use std::os::unix::ffi::OsStrExt;
+            let full_path = root_path.join(entry.name.as_os_str());
+            SummaryChildJson {
+                name: entry.name.to_string(),
+                name_bytes: non_utf8_bytes(entry.name.as_os_bytes()),
+                path: full_path.to_string_lossy().into_owned(),
+                path_bytes: non_utf8_bytes(full_path.as_os_str().as_bytes()),
+                is_dir: entry.is_dir,
+                is_symlink: entry.is_symlink,
+                disk_usage: entry.disk_usage,
+                apparent_size: entry.size,
+                reclaimable: entry.reclaimable,
+                safe_reclaimable: entry.safe_reclaimable_bytes(),
+                items_count: entry.items_count,
+                safe_items: entry.safe_items_count(),
+                is_complete: entry.is_complete,
+                mtime_secs: entry.mtime_secs,
+                ghost_kind: entry.ghost_kind,
+                delete_safety: entry.delete_safety,
+            }
+        })
+        .collect();
+    let docker = docker_info.map(|info| DockerJson {
+        is_available: info.is_available,
+        error_message: info.error_message.clone(),
+        total_size: info.total_size(),
+        total_reclaimable_size: info.total_reclaimable_size(),
+        images_reclaimable_size: info.images_reclaimable_size,
+        containers_reclaimable_size: info.containers_reclaimable_size,
+        volumes_reclaimable_size: info.volumes_reclaimable_size,
+        build_cache_reclaimable_size: info.build_cache_reclaimable_size,
+        images_count: info.images_count,
+        containers_count: info.containers_count,
+        volumes_count: info.volumes_count,
+    });
+    let deleted_open = deleted_open.map(|rows| DeletedOpenJson {
+        total_held_bytes: ghostdu::ghost::total_held_bytes(rows),
+        count: rows.len(),
+        files: rows
+            .iter()
+            .map(|row| DeletedOpenFileJson {
+                pid: row.pid,
+                process_name: row.process_name.clone(),
+                size: row.size,
+                original_path: row.original_path.clone(),
+                fd: row.fd.clone(),
+            })
+            .collect(),
+    });
+    let report = SummaryReportJson {
+        schema_version: CLI_JSON_SCHEMA_VERSION,
+        tool_version: env!("CARGO_PKG_VERSION"),
+        mode: "summary",
+        live,
+        root_path: root_path.to_string_lossy().into_owned(),
+        root_path_bytes: {
+            use std::os::unix::ffi::OsStrExt;
+            non_utf8_bytes(root_path.as_os_str().as_bytes())
+        },
+        is_complete: root_entry.is_complete,
+        disk_usage: root_entry.disk_usage,
+        apparent_size: root_entry.size,
+        reclaimable: root_entry.reclaimable,
+        safe_reclaimable: root_entry.safe_reclaimable_bytes(),
+        items_count: root_entry.items_count,
+        safe_items: root_entry.safe_items_count(),
+        filesystem,
+        children,
+        docker,
+        deleted_open,
+    };
+    serde_json::to_string(&report).expect("summary report JSON serialization cannot fail")
+}
+
+/// Builds the machine-readable dry-run cleanup plan JSON payload.
+fn build_plan_json(
+    root_path: &std::path::Path,
+    is_complete: bool,
+    groups: &[ghostdu::ops::CleanableGroup],
+) -> String {
+    let totals = summarize_plan_totals(groups);
+    let categories = groups
+        .iter()
+        .map(|group| PlanCategoryJson {
+            id: group.category.id(),
+            title: group.title,
+            total_size: group.total_size,
+            items: group
+                .items
+                .iter()
+                .map(|item| PlanItemJson {
+                    display: item.display.clone(),
+                    targets: item
+                        .targets
+                        .iter()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .collect(),
+                    targets_bytes: targets_bytes_if_any(&item.targets),
+                    size: item.size,
+                    trash_only_delete: item.trash_only_delete,
+                    is_complete: item.is_complete,
+                    unattended_skip_reason: item.unattended_skip_reason,
+                })
+                .collect(),
+        })
+        .collect();
+    let report = PlanReportJson {
+        schema_version: CLI_JSON_SCHEMA_VERSION,
+        tool_version: env!("CARGO_PKG_VERSION"),
+        mode: "plan",
+        dry_run: true,
+        root_path: root_path.to_string_lossy().into_owned(),
+        root_path_bytes: {
+            use std::os::unix::ffi::OsStrExt;
+            non_utf8_bytes(root_path.as_os_str().as_bytes())
+        },
+        is_complete,
+        total_items: totals.total_items,
+        total_targets: totals.total_targets,
+        total_bytes: totals.total_bytes,
+        trashable_bytes: totals.trashable_bytes,
+        auto_trashable_bytes: totals.auto_trashable_bytes,
+        manual_only_bytes: totals.manual_only_bytes,
+        partial_bytes: totals.partial_bytes,
+        trash_only_bytes: totals.trash_only_bytes,
+        categories,
+    };
+    serde_json::to_string(&report).expect("plan report JSON serialization cannot fail")
+}
+
+/// Formats a human-readable dry-run cleanup plan without touching disk.
+fn format_plan_text(
+    root_path: &std::path::Path,
+    is_complete: bool,
+    groups: &[ghostdu::ops::CleanableGroup],
+) -> String {
+    let totals = summarize_plan_totals(groups);
+    let mut out = String::new();
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out.push_str("  🧹 CLEANUP PLAN (DRY RUN — no files modified)\n");
+    out.push_str(&format!(
+        "  📂 PATH: {}\n",
+        sanitize_control_chars(&root_path.to_string_lossy())
+    ));
+    if !is_complete {
+        out.push_str("  ⚠ PARTIAL SCAN: totals cover scanned entries only\n");
+    }
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    if totals.total_items == 0 {
+        out.push_str("  No safe-to-clean items found.\n");
+    } else {
+        for group in groups {
+            if group.items.is_empty() {
+                continue;
+            }
+            out.push_str(&format!(
+                "  {} ({})\n",
+                group.title,
+                format_size(group.total_size)
+            ));
+            for item in &group.items {
+                let marker = if item.trash_only_delete {
+                    " [permanent delete only]"
+                } else {
+                    ""
+                };
+                let partial = if item.is_complete {
+                    ""
+                } else {
+                    " [partial scan]"
+                };
+                let manual = if item.unattended_skip_reason.is_some() && !item.trash_only_delete {
+                    " [manual selection only]"
+                } else {
+                    ""
+                };
+                out.push_str(&format!(
+                    "    {:<12} {}{}{}{}\n",
+                    format_size(item.size),
+                    sanitize_control_chars(&item.display),
+                    marker,
+                    partial,
+                    manual,
+                ));
+            }
+        }
+    }
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    let partial_segment = if totals.partial_bytes > 0 {
+        format!(" | Partial: {}", format_size(totals.partial_bytes))
+    } else {
+        String::new()
+    };
+    out.push_str(&format!(
+        "  Total: {} ({}, {} {}) | Auto-trashable: {} | Manual-only: {}{} | Trash-only: {}\n",
+        format_size(totals.total_bytes),
+        format_count(totals.total_items),
+        ghostdu::fs::format_count_short(totals.total_targets),
+        if totals.total_targets == 1 {
+            "target"
+        } else {
+            "targets"
+        },
+        format_size(totals.auto_trashable_bytes),
+        format_size(totals.manual_only_bytes),
+        partial_segment,
+        format_size(totals.trash_only_bytes),
+    ));
+    out.push_str("  No changes made (dry run). Pass --trash --yes to move auto-trashable items to FreeDesktop Trash.\n");
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out
+}
+
+#[derive(serde::Serialize)]
+struct TrashIssueJson {
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path_bytes: Option<Vec<u8>>,
+    reason: String,
+}
+
+#[derive(serde::Serialize)]
+struct TrashSkippedJson {
+    display: String,
+    targets: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    targets_bytes: Option<Vec<Vec<u8>>>,
+    size: u64,
+    reason: &'static str,
+}
+
+#[derive(serde::Serialize)]
+struct TrashReportJson {
+    schema_version: u32,
+    tool_version: &'static str,
+    mode: &'static str,
+    dry_run: bool,
+    root_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_path_bytes: Option<Vec<u8>>,
+    is_complete: bool,
+    exit_code: i32,
+    succeeded: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    succeeded_bytes: Option<Vec<Vec<u8>>>,
+    failed: Vec<TrashIssueJson>,
+    warnings: Vec<TrashIssueJson>,
+    skipped: Vec<TrashSkippedJson>,
+}
+
+fn build_trash_json(
+    root_path: &std::path::Path,
+    is_complete: bool,
+    result: &ghostdu::ops::trash::TrashResult,
+    skipped: &[ghostdu::ops::SkippedPlanItem],
+    exit_code: i32,
+) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let report = TrashReportJson {
+        schema_version: CLI_JSON_SCHEMA_VERSION,
+        tool_version: env!("CARGO_PKG_VERSION"),
+        mode: "trash",
+        dry_run: false,
+        root_path: root_path.to_string_lossy().into_owned(),
+        root_path_bytes: non_utf8_bytes(root_path.as_os_str().as_bytes()),
+        is_complete,
+        exit_code,
+        succeeded: result
+            .succeeded
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        succeeded_bytes: targets_bytes_if_any(&result.succeeded),
+        failed: result
+            .failed
+            .iter()
+            .map(|(p, reason)| TrashIssueJson {
+                path: p.to_string_lossy().into_owned(),
+                path_bytes: non_utf8_bytes(p.as_os_str().as_bytes()),
+                reason: reason.clone(),
+            })
+            .collect(),
+        warnings: result
+            .warnings
+            .iter()
+            .map(|(p, reason)| TrashIssueJson {
+                path: p.to_string_lossy().into_owned(),
+                path_bytes: non_utf8_bytes(p.as_os_str().as_bytes()),
+                reason: reason.clone(),
+            })
+            .collect(),
+        skipped: skipped
+            .iter()
+            .map(|entry| TrashSkippedJson {
+                display: entry.item.display.clone(),
+                targets: entry
+                    .item
+                    .targets
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+                targets_bytes: targets_bytes_if_any(&entry.item.targets),
+                size: entry.item.size,
+                reason: entry.reason,
+            })
+            .collect(),
+    };
+    serde_json::to_string(&report).expect("trash report JSON serialization cannot fail")
+}
+
+fn format_trash_text(
+    root_path: &std::path::Path,
+    is_complete: bool,
+    result: &ghostdu::ops::trash::TrashResult,
+    skipped: &[ghostdu::ops::SkippedPlanItem],
+) -> String {
+    let mut out = String::new();
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out.push_str("  🗑️ TRASH EXECUTION REPORT\n");
+    out.push_str(&format!(
+        "  📂 PATH: {}\n",
+        sanitize_control_chars(&root_path.to_string_lossy())
+    ));
+    if !is_complete {
+        out.push_str("  ⚠ PARTIAL SCAN: totals cover scanned entries only\n");
+    }
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out.push_str(&format!(
+        "  Moved: {} | Failed: {} | Skipped: {} | Warnings: {}\n",
+        result.succeeded.len(),
+        result.failed.len(),
+        skipped.len(),
+        result.warnings.len(),
+    ));
+    for path in &result.succeeded {
+        out.push_str(&format!(
+            "  ✔ {}\n",
+            sanitize_control_chars(&path.to_string_lossy())
+        ));
+    }
+    for (path, reason) in &result.warnings {
+        out.push_str(&format!(
+            "  ⚠ {}: {}\n",
+            sanitize_control_chars(&path.to_string_lossy()),
+            sanitize_control_chars(reason),
+        ));
+    }
+    for (path, reason) in &result.failed {
+        out.push_str(&format!(
+            "  ✗ {}: {}\n",
+            sanitize_control_chars(&path.to_string_lossy()),
+            sanitize_control_chars(reason),
+        ));
+    }
+    for entry in skipped {
+        out.push_str(&format!(
+            "  ↷ {} ({})\n",
+            sanitize_control_chars(&entry.item.display),
+            entry.reason,
+        ));
+    }
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out
+}
+
+fn actuation_exit_code(
+    is_complete: bool,
+    failed_is_empty: bool,
+    skipped: &[ghostdu::ops::SkippedPlanItem],
+) -> i32 {
+    if !is_complete || !failed_is_empty || skipped.iter().any(|entry| entry.is_partial) {
+        3
+    } else {
+        0
+    }
+}
+
+fn trash_exit_code(
+    is_complete: bool,
+    result: &ghostdu::ops::trash::TrashResult,
+    skipped: &[ghostdu::ops::SkippedPlanItem],
+) -> i32 {
+    actuation_exit_code(is_complete, result.failed.is_empty(), skipped)
+}
+
+#[derive(serde::Serialize)]
+struct DeleteReportJson {
+    schema_version: u32,
+    tool_version: &'static str,
+    mode: &'static str,
+    dry_run: bool,
+    root_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_path_bytes: Option<Vec<u8>>,
+    is_complete: bool,
+    exit_code: i32,
+    succeeded: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    succeeded_bytes: Option<Vec<Vec<u8>>>,
+    failed: Vec<TrashIssueJson>,
+    skipped: Vec<TrashSkippedJson>,
+}
+
+fn build_delete_json(
+    root_path: &std::path::Path,
+    is_complete: bool,
+    result: &ghostdu::ops::delete::DeleteResult,
+    skipped: &[ghostdu::ops::SkippedPlanItem],
+    exit_code: i32,
+) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let report = DeleteReportJson {
+        schema_version: CLI_JSON_SCHEMA_VERSION,
+        tool_version: env!("CARGO_PKG_VERSION"),
+        mode: "delete",
+        dry_run: false,
+        root_path: root_path.to_string_lossy().into_owned(),
+        root_path_bytes: non_utf8_bytes(root_path.as_os_str().as_bytes()),
+        is_complete,
+        exit_code,
+        succeeded: result
+            .succeeded
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        succeeded_bytes: targets_bytes_if_any(&result.succeeded),
+        failed: result
+            .failed
+            .iter()
+            .map(|(p, reason)| TrashIssueJson {
+                path: p.to_string_lossy().into_owned(),
+                path_bytes: non_utf8_bytes(p.as_os_str().as_bytes()),
+                reason: reason.clone(),
+            })
+            .collect(),
+        skipped: skipped
+            .iter()
+            .map(|entry| TrashSkippedJson {
+                display: entry.item.display.clone(),
+                targets: entry
+                    .item
+                    .targets
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+                targets_bytes: targets_bytes_if_any(&entry.item.targets),
+                size: entry.item.size,
+                reason: entry.reason,
+            })
+            .collect(),
+    };
+    serde_json::to_string(&report).expect("delete report JSON serialization cannot fail")
+}
+
+fn format_delete_text(
+    root_path: &std::path::Path,
+    is_complete: bool,
+    result: &ghostdu::ops::delete::DeleteResult,
+    skipped: &[ghostdu::ops::SkippedPlanItem],
+) -> String {
+    let mut out = String::new();
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out.push_str("  🧹 PERMANENT DELETE EXECUTION REPORT\n");
+    out.push_str(&format!(
+        "  📂 PATH: {}\n",
+        sanitize_control_chars(&root_path.to_string_lossy())
+    ));
+    if !is_complete {
+        out.push_str("  ⚠ PARTIAL SCAN: totals cover scanned entries only\n");
+    }
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out.push_str(&format!(
+        "  Deleted: {} | Failed: {} | Skipped: {}\n",
+        result.succeeded.len(),
+        result.failed.len(),
+        skipped.len(),
+    ));
+    for path in &result.succeeded {
+        out.push_str(&format!(
+            "  ✔ {}\n",
+            sanitize_control_chars(&path.to_string_lossy())
+        ));
+    }
+    for (path, reason) in &result.failed {
+        out.push_str(&format!(
+            "  ✗ {}: {}\n",
+            sanitize_control_chars(&path.to_string_lossy()),
+            sanitize_control_chars(reason),
+        ));
+    }
+    for entry in skipped {
+        out.push_str(&format!(
+            "  ↷ {} ({})\n",
+            sanitize_control_chars(&entry.item.display),
+            entry.reason,
+        ));
+    }
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out
+}
+
+fn delete_exit_code(
+    is_complete: bool,
+    result: &ghostdu::ops::delete::DeleteResult,
+    skipped: &[ghostdu::ops::SkippedPlanItem],
+) -> i32 {
+    actuation_exit_code(is_complete, result.failed.is_empty(), skipped)
+}
+
+fn run_delete(
+    target_path: PathBuf,
+    scan_options: &ScannerOptions,
+    as_json: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    with_cli_scan(&target_path, scan_options, as_json, "delete", |scanned| {
+        let groups = ghostdu::ops::collect_cleanable_groups_with_options(
+            &scanned.root_path,
+            &scanned.root,
+            true,
+        );
+        let (targets, skipped) =
+            ghostdu::ops::collect_delete_targets(&scanned.root_path, &scanned.root, &groups);
+        let result = ghostdu::ops::permanently_delete_verified(&targets);
+        let exit_code = delete_exit_code(scanned.root.is_complete, &result, &skipped);
+        if as_json {
+            println!(
+                "{}",
+                build_delete_json(
+                    &scanned.root_path,
+                    scanned.root.is_complete,
+                    &result,
+                    &skipped,
+                    exit_code,
+                )
+            );
+        } else {
+            print!(
+                "{}",
+                format_delete_text(
+                    &scanned.root_path,
+                    scanned.root.is_complete,
+                    &result,
+                    &skipped,
+                )
+            );
+        }
+        exit_code
+    })
+}
+
+fn run_trash(
+    target_path: PathBuf,
+    scan_options: &ScannerOptions,
+    as_json: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    with_cli_scan(&target_path, scan_options, as_json, "trash", |scanned| {
+        let groups = ghostdu::ops::collect_cleanable_groups_with_options(
+            &scanned.root_path,
+            &scanned.root,
+            true,
+        );
+        let (targets, skipped) =
+            ghostdu::ops::collect_trash_targets(&scanned.root_path, &scanned.root, &groups);
+        let result = ghostdu::ops::move_verified_to_trash(&targets);
+        let exit_code = trash_exit_code(scanned.root.is_complete, &result, &skipped);
+        if as_json {
+            println!(
+                "{}",
+                build_trash_json(
+                    &scanned.root_path,
+                    scanned.root.is_complete,
+                    &result,
+                    &skipped,
+                    exit_code,
+                )
+            );
+        } else {
+            print!(
+                "{}",
+                format_trash_text(
+                    &scanned.root_path,
+                    scanned.root.is_complete,
+                    &result,
+                    &skipped,
+                )
+            );
+        }
+        exit_code
+    })
+}
+
+fn run_plan(
+    target_path: PathBuf,
+    scan_options: &ScannerOptions,
+    as_json: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    with_cli_scan(&target_path, scan_options, as_json, "plan", |scanned| {
+        let groups = ghostdu::ops::collect_cleanable_groups_with_options(
+            &scanned.root_path,
+            &scanned.root,
+            true,
+        );
+        if as_json {
+            println!(
+                "{}",
+                build_plan_json(&scanned.root_path, scanned.root.is_complete, &groups)
+            );
+        } else {
+            print!(
+                "{}",
+                format_plan_text(&scanned.root_path, scanned.root.is_complete, &groups)
+            );
+        }
+        0
+    })
+}
+
+fn run_headless_json(
+    target_path: PathBuf,
+    scan_options: &ScannerOptions,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    with_cli_scan(&target_path, scan_options, true, "summary", |scanned| {
+        let fs_info = ghostdu::fs::query_fs_info(&scanned.root_path);
+        let docker_info = ghostdu::ghost::fetch_docker_disk_info();
+        let deleted_open = ghostdu::ghost::scan_deleted_open_files();
+        println!(
+            "{}",
+            build_summary_json(
+                &scanned.root,
+                &scanned.root_path,
+                true,
+                fs_info.as_ref(),
+                Some(&docker_info),
+                Some(&deleted_open),
+            )
+        );
+        0
+    })
+}
+
 fn run_headless_summary(
     target_path: PathBuf,
     scan_options: &ScannerOptions,
@@ -1168,16 +2497,1011 @@ mod cli_tests {
         assert!(
             Cli::try_parse_from(["ghostdu", "--export", "a.json", "--import", "b.json"]).is_err()
         );
+        assert!(Cli::try_parse_from(["ghostdu", "--json", "--export", "a.json"]).is_err());
+        assert!(Cli::try_parse_from(["ghostdu", "--plan", "--export", "a.json"]).is_err());
+        assert!(Cli::try_parse_from(["ghostdu", "--plan", "--import", "a.json"]).is_err());
+        assert!(Cli::try_parse_from(["ghostdu", "--trash", "--plan"]).is_err());
+        assert!(Cli::try_parse_from(["ghostdu", "--trash", "--export", "a.json"]).is_err());
+        assert!(Cli::try_parse_from(["ghostdu", "--trash", "--import", "a.json"]).is_err());
+        assert!(Cli::try_parse_from(["ghostdu", "--yes"]).is_err());
         assert!(Cli::try_parse_from(["ghostdu", "--sort", "bogus"]).is_err());
         assert!(Cli::try_parse_from(["ghostdu", "--print-completions", "bogus"]).is_err());
-        assert!(run(parse(&[
-            "ghostdu", "--export", "a.json", "diff", "b.json", "c.json"
-        ]))
-        .is_err());
-        assert!(run(parse(&[
-            "ghostdu", "--import", "a.json", "diff", "b.json", "c.json"
-        ]))
-        .is_err());
+        assert!(Cli::try_parse_from(["ghostdu", "--btrfs-qgroups", "--export", "a.json"]).is_err());
+        assert!(Cli::try_parse_from(["ghostdu", "--btrfs-qgroups", "--import", "a.json"]).is_err());
+        assert_eq!(
+            run(parse(&[
+                "ghostdu",
+                "--btrfs-qgroups",
+                "diff",
+                "b.json",
+                "c.json"
+            ]))
+            .unwrap(),
+            2
+        );
+        assert!(parse(&["ghostdu", "--btrfs-qgroups"]).btrfs_qgroups);
+        // Non-Btrfs path fails closed deterministically on any runner without root.
+        let err = run(parse(&["ghostdu", "--btrfs-qgroups", "/proc"])).unwrap_err();
+        assert!(err.to_string().contains("not on a Btrfs"), "{err}");
+        assert_eq!(
+            run(parse(&[
+                "ghostdu", "--export", "a.json", "diff", "b.json", "c.json"
+            ]))
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            run(parse(&[
+                "ghostdu", "--import", "a.json", "diff", "b.json", "c.json"
+            ]))
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            run(parse(&["ghostdu", "--plan", "diff", "b.json", "c.json"])).unwrap(),
+            2
+        );
+        assert_eq!(
+            run(parse(&["ghostdu", "--json", "diff", "b.json", "c.json"])).unwrap(),
+            2
+        );
+        assert_eq!(
+            run(parse(&[
+                "ghostdu", "--trash", "--yes", "diff", "b.json", "c.json"
+            ]))
+            .unwrap(),
+            2
+        );
+        assert!(parse(&["ghostdu", "--plan", "--json"]).plan);
+        assert!(parse(&["ghostdu", "--plan", "--json"]).json);
+        let trash_cli = parse(&["ghostdu", "--trash", "--yes", "--json"]);
+        assert!(trash_cli.trash && trash_cli.yes && trash_cli.json);
+    }
+
+    #[test]
+    fn trash_flag_requires_yes_and_formats_reports_and_exit_codes() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        let err = run(parse(&["ghostdu", "--trash", &path])).unwrap_err();
+        assert!(err.to_string().contains("--yes"));
+        assert_eq!(
+            run(parse(&["ghostdu", "--trash", "--json", &path])).unwrap(),
+            1
+        );
+        assert_eq!(
+            run(parse(&["ghostdu", "--json", "/nonexistent-ghostdu-path"])).unwrap(),
+            1
+        );
+        assert_eq!(cli_mode(&parse(&["ghostdu", "--plan", "--json"])), "plan");
+        assert_eq!(cli_mode(&parse(&["ghostdu", "--trash", "--yes"])), "trash");
+        assert_eq!(
+            cli_mode(&parse(&["ghostdu", "--delete", "--yes"])),
+            "delete"
+        );
+        assert_eq!(
+            cli_mode(&parse(&["ghostdu", "--json", "diff", "a.json", "b.json"])),
+            "diff"
+        );
+        assert_eq!(cli_mode(&parse(&["ghostdu", "--json"])), "summary");
+        let missing_scan = with_cli_scan(
+            std::path::Path::new("/nonexistent-ghostdu-scan"),
+            &ScannerOptions::default(),
+            true,
+            "plan",
+            |_| 0,
+        );
+        assert_eq!(missing_scan.unwrap(), 1);
+        let err_json = build_error_json("trash", 1, "boom");
+        let err_val: serde_json::Value = serde_json::from_str(&err_json).unwrap();
+        assert_eq!(err_val["schema_version"], 1);
+        assert_eq!(err_val["mode"], "trash");
+        assert_eq!(err_val["exit_code"], 1);
+        assert_eq!(err_val["error"], "boom");
+
+        // Empty directory performs no trash writes and returns exit 0 in both modes.
+        assert_eq!(
+            run(parse(&["ghostdu", "--trash", "--yes", &path])).unwrap(),
+            0
+        );
+        assert_eq!(
+            run(parse(&["ghostdu", "--trash", "--yes", "--json", &path])).unwrap(),
+            0
+        );
+        let del_err = run(parse(&["ghostdu", "--delete", &path])).unwrap_err();
+        assert!(del_err.to_string().contains("--yes"));
+        assert_eq!(
+            run(parse(&["ghostdu", "--delete", "--json", &path])).unwrap(),
+            1
+        );
+        assert_eq!(
+            run(parse(&["ghostdu", "--delete", "--yes", &path])).unwrap(),
+            0
+        );
+        assert_eq!(
+            run(parse(&["ghostdu", "--delete", "--yes", "--json", &path])).unwrap(),
+            0
+        );
+
+        let non_utf8 = PathBuf::from(OsStr::from_bytes(b"/r/.cache/\xffbad"));
+        let result = ghostdu::ops::trash::TrashResult {
+            succeeded: vec![non_utf8],
+            failed: vec![(PathBuf::from("/r/.cache/bad"), "denied\u{1b}!".to_string())],
+            warnings: vec![(PathBuf::from("/r/.cache/pip"), "fallback".to_string())],
+        };
+        let skipped = vec![ghostdu::ops::SkippedPlanItem {
+            item: ghostdu::ops::CleanableItem {
+                category: ghostdu::ops::PlanCategory::Trash,
+                display: "/r/.local/share/Trash/files".to_string(),
+                targets: vec![PathBuf::from("/r/.local/share/Trash/files")],
+                size: 128,
+                trash_only_delete: true,
+                is_complete: true,
+                unattended_skip_reason: Some(ghostdu::ops::plan::SKIP_TRASH_ONLY_REASON),
+            },
+            reason: ghostdu::ops::plan::SKIP_TRASH_ONLY_REASON,
+            is_partial: false,
+        }];
+        let partial_skipped = vec![ghostdu::ops::SkippedPlanItem {
+            item: ghostdu::ops::CleanableItem {
+                category: ghostdu::ops::PlanCategory::PackageAndBuildCache,
+                display: "/r/proj/target".to_string(),
+                targets: vec![PathBuf::from("/r/proj/target")],
+                size: 512,
+                trash_only_delete: false,
+                is_complete: false,
+                unattended_skip_reason: None,
+            },
+            reason: ghostdu::ops::plan::SKIP_PARTIAL_SCAN_REASON,
+            is_partial: true,
+        }];
+        assert_eq!(trash_exit_code(true, &result, &skipped), 3);
+        assert_eq!(
+            trash_exit_code(
+                true,
+                &ghostdu::ops::trash::TrashResult::default(),
+                &partial_skipped
+            ),
+            3
+        );
+        assert_eq!(
+            trash_exit_code(
+                false,
+                &ghostdu::ops::trash::TrashResult::default(),
+                &skipped
+            ),
+            3
+        );
+        assert_eq!(
+            trash_exit_code(true, &ghostdu::ops::trash::TrashResult::default(), &skipped),
+            0
+        );
+
+        let text = format_trash_text(std::path::Path::new("/r"), false, &result, &skipped);
+        assert!(text.contains("PARTIAL SCAN"));
+        assert!(text.contains("Moved: 1 | Failed: 1 | Skipped: 1 | Warnings: 1"));
+        assert!(text.contains("✔ /r/.cache/"));
+        assert!(text.contains("⚠ /r/.cache/pip: fallback"));
+        assert!(text.contains("✗ /r/.cache/bad: denied\u{241b}!"));
+        assert!(!text.contains('\u{1b}'));
+        assert!(text.contains(ghostdu::ops::plan::SKIP_TRASH_ONLY_REASON));
+
+        let raw = build_trash_json(std::path::Path::new("/r"), false, &result, &skipped, 3);
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["mode"], "trash");
+        assert_eq!(parsed["dry_run"], false);
+        assert_eq!(parsed["exit_code"], 3);
+        assert!(parsed.get("succeeded_bytes").is_some());
+        assert_eq!(parsed["failed"][0]["path"], "/r/.cache/bad");
+        assert_eq!(parsed["warnings"][0]["reason"], "fallback");
+        assert_eq!(
+            parsed["skipped"][0]["reason"],
+            ghostdu::ops::plan::SKIP_TRASH_ONLY_REASON
+        );
+    }
+
+    #[test]
+    fn json_summary_and_plan_emit_untruncated_versioned_output() {
+        use ghostdu::fs::{DeleteSafety, FileEntry, FsMountInfo, GhostKind};
+        use ghostdu::ghost::{DeletedOpenFile, DockerDiskInfo};
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut root = FileEntry::new_dir("r", 1, 1, GhostKind::None, DeleteSafety::UserData);
+        for i in 0..25 {
+            root.children.push(FileEntry::new_file(
+                format!("f{i:02}.txt"),
+                10,
+                16,
+                false,
+                1,
+                100 + i,
+                GhostKind::None,
+                DeleteSafety::UserData,
+            ));
+        }
+        root.items_count = 26;
+        root.is_complete = false;
+
+        let fs_info = FsMountInfo {
+            device: "/dev/sda1".to_string(),
+            mount_point: PathBuf::from("/"),
+            fs_type: "ext4".to_string(),
+            total_bytes: 1000,
+            used_bytes: 400,
+            free_bytes: 600,
+            avail_bytes: 550,
+            use_percent: 40.0,
+        };
+        let docker = DockerDiskInfo {
+            is_available: true,
+            images_total_size: 200,
+            images_reclaimable_size: 100,
+            ..Default::default()
+        };
+        let deleted = vec![DeletedOpenFile {
+            pid: 42,
+            process_name: "app".to_string(),
+            original_path: "/tmp/gone".to_string(),
+            size: 512,
+            fd: "3".to_string(),
+            start_time: Some(1),
+        }];
+        let live_json = build_summary_json(
+            &root,
+            std::path::Path::new("/r"),
+            true,
+            Some(&fs_info),
+            Some(&docker),
+            Some(&deleted),
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&live_json).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["mode"], "summary");
+        assert_eq!(parsed["live"], true);
+        assert_eq!(parsed["is_complete"], false);
+        assert_eq!(parsed["children"].as_array().unwrap().len(), 25);
+        assert_eq!(parsed["filesystem"]["device"], "/dev/sda1");
+        assert_eq!(parsed["docker"]["total_reclaimable_size"], 100);
+        assert_eq!(parsed["deleted_open"]["count"], 1);
+
+        let imported_json =
+            build_summary_json(&root, std::path::Path::new("/r"), false, None, None, None);
+        let imported: serde_json::Value = serde_json::from_str(&imported_json).unwrap();
+        assert_eq!(imported["live"], false);
+        assert!(imported.get("filesystem").is_none());
+        assert!(imported.get("docker").is_none());
+        assert!(imported.get("deleted_open").is_none());
+
+        // Plan formatting covers empty, partial, trashable, trash-only, control chars, and non-UTF-8.
+        let empty = ghostdu::ops::collect_cleanable_groups(std::path::Path::new("/r"), &root);
+        let empty_text = format_plan_text(std::path::Path::new("/r"), false, &empty);
+        assert!(empty_text.contains("DRY RUN"));
+        assert!(empty_text.contains("PARTIAL SCAN"));
+        assert!(empty_text.contains("No safe-to-clean items found."));
+        assert!(empty_text.contains("(0 items, 0 targets)"));
+
+        let non_utf8 = PathBuf::from(OsStr::from_bytes(b"/r/.cache/\xffbad"));
+        let replacement = PathBuf::from("/r/.cache/\u{fffd}bad");
+        let groups = vec![
+            ghostdu::ops::CleanableGroup {
+                category: ghostdu::ops::PlanCategory::PackageAndBuildCache,
+                title: ghostdu::ops::PlanCategory::PackageAndBuildCache.title(),
+                total_size: 4096 + 2048 + 512,
+                items: vec![
+                    ghostdu::ops::CleanableItem {
+                        category: ghostdu::ops::PlanCategory::PackageAndBuildCache,
+                        display: "/r/.cache/pip\u{1b}x".to_string(),
+                        targets: vec![non_utf8, replacement],
+                        size: 4096,
+                        trash_only_delete: false,
+                        is_complete: false,
+                        unattended_skip_reason: Some(
+                            ghostdu::ops::plan::SKIP_UNVERIFIED_TARGET_REASON,
+                        ),
+                    },
+                    ghostdu::ops::CleanableItem {
+                        category: ghostdu::ops::PlanCategory::PackageAndBuildCache,
+                        display: "/r/docs/target".to_string(),
+                        targets: vec![PathBuf::from("/r/docs/target")],
+                        size: 2048,
+                        trash_only_delete: false,
+                        is_complete: true,
+                        unattended_skip_reason: Some(
+                            ghostdu::ops::plan::SKIP_UNVERIFIED_TARGET_REASON,
+                        ),
+                    },
+                    ghostdu::ops::CleanableItem {
+                        category: ghostdu::ops::PlanCategory::PackageAndBuildCache,
+                        display: "/r/.cache/uv".to_string(),
+                        targets: vec![PathBuf::from("/r/.cache/uv")],
+                        size: 512,
+                        trash_only_delete: false,
+                        is_complete: true,
+                        unattended_skip_reason: None,
+                    },
+                ],
+            },
+            ghostdu::ops::CleanableGroup {
+                category: ghostdu::ops::PlanCategory::Trash,
+                title: ghostdu::ops::PlanCategory::Trash.title(),
+                total_size: 1024,
+                items: vec![ghostdu::ops::CleanableItem {
+                    category: ghostdu::ops::PlanCategory::Trash,
+                    display: "/r/.local/share/Trash/files".to_string(),
+                    targets: vec![PathBuf::from("/r/.local/share/Trash/files")],
+                    size: 1024,
+                    trash_only_delete: true,
+                    is_complete: true,
+                    unattended_skip_reason: Some(ghostdu::ops::plan::SKIP_TRASH_ONLY_REASON),
+                }],
+            },
+        ];
+        let plan_text = format_plan_text(std::path::Path::new("/r"), true, &groups);
+        assert!(!plan_text.contains('\u{1b}'));
+        assert!(plan_text.contains("\u{241b}x"));
+        assert!(plan_text.contains("[permanent delete only]"));
+        assert!(plan_text.contains("[partial scan]"));
+        assert!(plan_text.contains("[manual selection only]"));
+        assert!(plan_text.contains("(4 items, 5 targets)"));
+        assert!(plan_text.contains(
+            "Auto-trashable: 512 B | Manual-only: 2.0 KiB | Partial: 4.0 KiB | Trash-only: 1.0 KiB"
+        ));
+        assert!(plan_text.contains("move auto-trashable items to FreeDesktop Trash."));
+        let single_text = format_plan_text(
+            std::path::Path::new("/r"),
+            true,
+            &[ghostdu::ops::CleanableGroup {
+                items: vec![groups[1].items[0].clone()],
+                ..groups[1].clone()
+            }],
+        );
+        assert!(single_text.contains("(1 item, 1 target)"));
+        assert!(!single_text.contains("Partial:"));
+
+        let plan_json = build_plan_json(std::path::Path::new("/r"), true, &groups);
+        let plan_val: serde_json::Value = serde_json::from_str(&plan_json).unwrap();
+        assert_eq!(plan_val["schema_version"], 1);
+        assert_eq!(plan_val["mode"], "plan");
+        assert_eq!(plan_val["dry_run"], true);
+        assert_eq!(plan_val["total_items"], 4);
+        assert_eq!(plan_val["total_targets"], 5);
+        assert_eq!(plan_val["total_bytes"], 7680);
+        assert_eq!(plan_val["trashable_bytes"], 6656);
+        assert_eq!(plan_val["auto_trashable_bytes"], 512);
+        assert_eq!(plan_val["manual_only_bytes"], 2048);
+        assert_eq!(plan_val["partial_bytes"], 4096);
+        assert_eq!(plan_val["trash_only_bytes"], 1024);
+        assert_eq!(plan_val["categories"][0]["id"], "package_and_build_cache");
+        assert_eq!(plan_val["categories"][0]["items"][0]["is_complete"], false);
+        assert_eq!(plan_val["categories"][1]["items"][0]["is_complete"], true);
+        assert!(plan_val["categories"][0]["items"][0]
+            .get("targets_bytes")
+            .is_some());
+        assert_ne!(
+            plan_val["categories"][0]["items"][0]["targets_bytes"][0],
+            plan_val["categories"][0]["items"][0]["targets_bytes"][1],
+            "invalid UTF-8 and literal U+FFFD must remain distinguishable in JSON"
+        );
+        assert!(plan_val["categories"][1]["items"][0]
+            .get("targets_bytes")
+            .is_none());
+    }
+
+    #[test]
+    fn run_json_plan_and_import_json_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("target")).unwrap();
+        std::fs::write(dir.path().join("target/a.bin"), "x").unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        let snap = dir.path().join("snap.json");
+        let snap_str = snap.to_string_lossy().into_owned();
+
+        run(parse(&["ghostdu", "--json", &path])).expect("json summary");
+        run(parse(&["ghostdu", "--plan", &path])).expect("plan text");
+        run(parse(&["ghostdu", "--plan", "--json", &path])).expect("plan json");
+        run(parse(&["ghostdu", "--export", &snap_str, &path])).expect("export");
+        run(parse(&["ghostdu", "--import", &snap_str, "--json"])).expect("import json");
+    }
+
+    #[test]
+    fn btrfs_qgroups_formatter_covers_status_markers_and_empty_rows() {
+        use ghostdu::fs::btrfs::{QgroupEntry, QgroupReport, QgroupStatus, SubvolInfo};
+        let empty = QgroupReport {
+            subvol: SubvolInfo {
+                treeid: 256,
+                name: "@home\u{1b}!".to_string(),
+                parent_id: 5,
+                generation: 100,
+            },
+            status: QgroupStatus {
+                is_enabled: true,
+                is_inconsistent: true,
+                is_simple_mode: true,
+            },
+            entries: Vec::new(),
+        };
+        let text = format_btrfs_qgroups_text(std::path::Path::new("/home"), &empty);
+        assert!(text.contains("INCONSISTENT"));
+        assert!(text.contains("simple quotas"));
+        assert!(text.contains("No qgroup entries reported."));
+        assert!(!text.contains('\u{1b}'));
+        assert!(text.contains("@home\u{241b}!"));
+
+        let populated = QgroupReport {
+            status: QgroupStatus {
+                is_enabled: true,
+                is_inconsistent: false,
+                is_simple_mode: false,
+            },
+            entries: vec![
+                QgroupEntry {
+                    qgroupid: 256,
+                    level: 0,
+                    subvol_id: Some(256),
+                    referenced_bytes: 2048,
+                    exclusive_bytes: 512,
+                    shared_bytes: Some(1536),
+                },
+                QgroupEntry {
+                    qgroupid: (1u64 << 48) | 1,
+                    level: 1,
+                    subvol_id: None,
+                    referenced_bytes: 4096,
+                    exclusive_bytes: 1024,
+                    shared_bytes: None,
+                },
+            ],
+            ..empty
+        };
+        let text = format_btrfs_qgroups_text(std::path::Path::new("/home"), &populated);
+        assert!(text.contains("0/256"));
+        assert!(text.contains("1/1"));
+        assert!(text.contains(" *"));
+        assert!(text.contains("n/a"));
+        assert!(!text.contains("INCONSISTENT"));
+
+        let del_non_utf8 = PathBuf::from(std::ffi::OsStr::from_bytes(b"/r/.cache/\xffdel"));
+        let del_result = ghostdu::ops::delete::DeleteResult {
+            succeeded: vec![del_non_utf8],
+            failed: vec![(PathBuf::from("/r/.cache/bad"), "denied\u{1b}!".to_string())],
+        };
+        let del_skipped = vec![ghostdu::ops::SkippedPlanItem {
+            item: ghostdu::ops::CleanableItem {
+                category: ghostdu::ops::PlanCategory::Trash,
+                display: "/r/.local/share/Trash/files".to_string(),
+                targets: vec![PathBuf::from("/r/.local/share/Trash/files")],
+                size: 128,
+                trash_only_delete: true,
+                is_complete: true,
+                unattended_skip_reason: Some(ghostdu::ops::plan::SKIP_TRASH_DELETE_REASON),
+            },
+            reason: ghostdu::ops::plan::SKIP_TRASH_DELETE_REASON,
+            is_partial: false,
+        }];
+        let del_partial = vec![ghostdu::ops::SkippedPlanItem {
+            item: ghostdu::ops::CleanableItem {
+                category: ghostdu::ops::PlanCategory::PackageAndBuildCache,
+                display: "/r/proj/target".to_string(),
+                targets: vec![PathBuf::from("/r/proj/target")],
+                size: 512,
+                trash_only_delete: false,
+                is_complete: false,
+                unattended_skip_reason: None,
+            },
+            reason: ghostdu::ops::plan::SKIP_PARTIAL_SCAN_REASON,
+            is_partial: true,
+        }];
+        assert_eq!(delete_exit_code(true, &del_result, &del_skipped), 3);
+        assert_eq!(
+            delete_exit_code(
+                true,
+                &ghostdu::ops::delete::DeleteResult::default(),
+                &del_partial
+            ),
+            3
+        );
+        assert_eq!(
+            delete_exit_code(
+                false,
+                &ghostdu::ops::delete::DeleteResult::default(),
+                &del_skipped
+            ),
+            3
+        );
+        assert_eq!(
+            delete_exit_code(
+                true,
+                &ghostdu::ops::delete::DeleteResult::default(),
+                &del_skipped
+            ),
+            0
+        );
+        let del_json = build_delete_json(
+            std::path::Path::new("/r"),
+            false,
+            &del_result,
+            &del_skipped,
+            3,
+        );
+        let del_val: serde_json::Value = serde_json::from_str(&del_json).unwrap();
+        assert_eq!(del_val["schema_version"], 1);
+        assert_eq!(del_val["mode"], "delete");
+        assert_eq!(del_val["dry_run"], false);
+        assert_eq!(del_val["exit_code"], 3);
+        assert!(del_val.get("succeeded_bytes").is_some());
+        assert_eq!(del_val["skipped"].as_array().unwrap().len(), 1);
+        let del_text =
+            format_delete_text(std::path::Path::new("/r"), false, &del_result, &del_skipped);
+        assert!(del_text.contains("PERMANENT DELETE EXECUTION REPORT"));
+        assert!(del_text.contains("PARTIAL SCAN"));
+        assert!(del_text.contains("Deleted: 1 | Failed: 1 | Skipped: 1"));
+        assert!(!del_text.contains('\u{1b}'));
+
+        use std::os::unix::ffi::OsStrExt;
+        let raw_path = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/mnt/\xffsubvol"));
+        let json = build_btrfs_qgroups_json(raw_path, &populated);
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["mode"], "btrfs_qgroups");
+        assert!(parsed.get("path_bytes").is_some());
+        assert_eq!(parsed["subvolume"]["treeid"], 256);
+        assert_eq!(parsed["status"]["is_enabled"], true);
+        assert_eq!(parsed["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["entries"][0]["id"], "0/256");
+        assert_eq!(parsed["entries"][0]["shared_bytes"], 1536);
+        assert!(parsed["entries"][1]["shared_bytes"].is_null());
+
+        use clap::Parser;
+        for conflict in [
+            &["ghostdu", "--btrfs-qgroups", "--plan", "/home"][..],
+            &["ghostdu", "--btrfs-qgroups", "--trash", "/home"][..],
+            &["ghostdu", "--btrfs-qgroups", "--yes", "/home"][..],
+            &["ghostdu", "--btrfs-qgroups", "--export", "a.json", "/home"][..],
+            &["ghostdu", "--btrfs-qgroups", "--import", "a.json"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(conflict).is_err(),
+                "expected conflict for {conflict:?}"
+            );
+        }
+        assert_eq!(
+            cli_mode(&parse(&["ghostdu", "--btrfs-qgroups", "--json", "/home"])),
+            "btrfs_qgroups"
+        );
+
+        let extent_report = ghostdu::fs::btrfs::ExtentReport {
+            fs_nodesize: 16384,
+            data_extents: 10,
+            data_total_bytes: 12288,
+            data_exclusive_bytes: 4096,
+            data_shared_bytes: 8192,
+            metadata_extents: 2,
+            metadata_total_bytes: 32768,
+            metadata_exclusive_bytes: 16384,
+            metadata_shared_bytes: 16384,
+            max_refs: 3,
+        };
+        let extent_text = format_btrfs_extents_text(raw_path, &extent_report);
+        assert!(extent_text.contains("BTRFS EXTENT-TREE ACCOUNTING"));
+        assert!(extent_text.contains("data"));
+        assert!(extent_text.contains("metadata"));
+        assert!(extent_text.contains("Max refs: 3"));
+        let extent_json = build_btrfs_extents_json(raw_path, &extent_report);
+        let extent_val: serde_json::Value = serde_json::from_str(&extent_json).unwrap();
+        assert_eq!(extent_val["schema_version"], 1);
+        assert_eq!(extent_val["mode"], "btrfs_extents");
+        assert_eq!(extent_val["scope"], "filesystem");
+        assert!(extent_val.get("path_bytes").is_some());
+        assert_eq!(extent_val["data"]["shared_bytes"], 8192);
+        assert_eq!(extent_val["metadata"]["total_bytes"], 32768);
+        assert_eq!(extent_val["max_refs"], 3);
+        assert_eq!(
+            cli_mode(&parse(&["ghostdu", "--btrfs-extents", "--json", "/home"])),
+            "btrfs_extents"
+        );
+        assert_eq!(
+            run(parse(&["ghostdu", "--btrfs-extents", "--json", "/proc"])).unwrap(),
+            1
+        );
+        for conflict in [
+            &["ghostdu", "--btrfs-extents", "--btrfs-qgroups", "/home"][..],
+            &["ghostdu", "--btrfs-extents", "--plan", "/home"][..],
+            &["ghostdu", "--btrfs-extents", "--delete", "--yes", "/home"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(conflict).is_err(),
+                "expected conflict for {conflict:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_schema_v1_keys_are_frozen() {
+        use ghostdu::fs::btrfs::{
+            ExtentReport, QgroupEntry, QgroupReport, QgroupStatus, SubvolInfo,
+        };
+        use ghostdu::fs::{DeleteSafety, FileEntry, FsMountInfo, GhostKind};
+        use ghostdu::ghost::{DeletedOpenFile, DockerDiskInfo};
+
+        fn obj_keys(value: &serde_json::Value) -> Vec<String> {
+            let mut out: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+            out.sort();
+            out
+        }
+
+        fn parse_v1(json: &str) -> serde_json::Value {
+            let value: serde_json::Value = serde_json::from_str(json).unwrap();
+            assert_eq!(value["schema_version"], 1);
+            value
+        }
+
+        let mut root = FileEntry::new_dir("r", 1, 1, GhostKind::None, DeleteSafety::UserData);
+        root.children.push(FileEntry::new_file(
+            "a.txt",
+            1,
+            1,
+            false,
+            1,
+            2,
+            GhostKind::None,
+            DeleteSafety::UserData,
+        ));
+        let fs_info = FsMountInfo {
+            device: "/dev/sda1".to_string(),
+            mount_point: PathBuf::from("/"),
+            fs_type: "btrfs".to_string(),
+            total_bytes: 1,
+            used_bytes: 0,
+            free_bytes: 1,
+            avail_bytes: 1,
+            use_percent: 0.0,
+        };
+        let docker = DockerDiskInfo::default();
+        let deleted = vec![DeletedOpenFile {
+            pid: 1,
+            process_name: "app".to_string(),
+            original_path: "/gone".to_string(),
+            size: 1,
+            fd: "3".to_string(),
+            start_time: Some(1),
+        }];
+        let summary_live = parse_v1(&build_summary_json(
+            &root,
+            std::path::Path::new("/r"),
+            true,
+            Some(&fs_info),
+            Some(&docker),
+            Some(&deleted),
+        ));
+        assert_eq!(
+            obj_keys(&summary_live),
+            vec![
+                "apparent_size",
+                "children",
+                "deleted_open",
+                "disk_usage",
+                "docker",
+                "filesystem",
+                "is_complete",
+                "items_count",
+                "live",
+                "mode",
+                "reclaimable",
+                "root_path",
+                "safe_items",
+                "safe_reclaimable",
+                "schema_version",
+                "tool_version",
+            ]
+        );
+        assert_eq!(
+            obj_keys(&summary_live["filesystem"]),
+            vec![
+                "avail_bytes",
+                "device",
+                "free_bytes",
+                "fs_type",
+                "mount_point",
+                "total_bytes",
+                "use_percent",
+                "used_bytes",
+            ]
+        );
+        assert_eq!(
+            obj_keys(&summary_live["children"][0]),
+            vec![
+                "apparent_size",
+                "delete_safety",
+                "disk_usage",
+                "ghost_kind",
+                "is_complete",
+                "is_dir",
+                "is_symlink",
+                "items_count",
+                "mtime_secs",
+                "name",
+                "path",
+                "reclaimable",
+                "safe_items",
+                "safe_reclaimable",
+            ]
+        );
+        assert_eq!(
+            obj_keys(&summary_live["docker"]),
+            vec![
+                "build_cache_reclaimable_size",
+                "containers_count",
+                "containers_reclaimable_size",
+                "images_count",
+                "images_reclaimable_size",
+                "is_available",
+                "total_reclaimable_size",
+                "total_size",
+                "volumes_count",
+                "volumes_reclaimable_size",
+            ]
+        );
+        assert_eq!(
+            obj_keys(&summary_live["deleted_open"]),
+            vec!["count", "files", "total_held_bytes"]
+        );
+        assert_eq!(
+            obj_keys(&summary_live["deleted_open"]["files"][0]),
+            vec!["fd", "original_path", "pid", "process_name", "size"]
+        );
+        let summary_imported = parse_v1(&build_summary_json(
+            &root,
+            std::path::Path::new("/r"),
+            false,
+            None,
+            None,
+            None,
+        ));
+        assert_eq!(
+            obj_keys(&summary_imported),
+            vec![
+                "apparent_size",
+                "children",
+                "disk_usage",
+                "is_complete",
+                "items_count",
+                "live",
+                "mode",
+                "reclaimable",
+                "root_path",
+                "safe_items",
+                "safe_reclaimable",
+                "schema_version",
+                "tool_version",
+            ]
+        );
+        let plan_groups = vec![ghostdu::ops::CleanableGroup {
+            category: ghostdu::ops::PlanCategory::PackageAndBuildCache,
+            title: ghostdu::ops::PlanCategory::PackageAndBuildCache.title(),
+            total_size: 4096,
+            items: vec![ghostdu::ops::CleanableItem {
+                category: ghostdu::ops::PlanCategory::PackageAndBuildCache,
+                display: "/r/proj/target".to_string(),
+                targets: vec![PathBuf::from("/r/proj/target")],
+                size: 4096,
+                trash_only_delete: false,
+                is_complete: true,
+                unattended_skip_reason: None,
+            }],
+        }];
+        let plan = parse_v1(&build_plan_json(
+            std::path::Path::new("/r"),
+            true,
+            &plan_groups,
+        ));
+        assert_eq!(
+            obj_keys(&plan),
+            vec![
+                "auto_trashable_bytes",
+                "categories",
+                "dry_run",
+                "is_complete",
+                "manual_only_bytes",
+                "mode",
+                "partial_bytes",
+                "root_path",
+                "schema_version",
+                "tool_version",
+                "total_bytes",
+                "total_items",
+                "total_targets",
+                "trash_only_bytes",
+                "trashable_bytes",
+            ]
+        );
+        assert_eq!(
+            obj_keys(&plan["categories"][0]),
+            vec!["id", "items", "title", "total_size"]
+        );
+        assert_eq!(
+            obj_keys(&plan["categories"][0]["items"][0]),
+            vec![
+                "display",
+                "is_complete",
+                "size",
+                "targets",
+                "trash_only_delete"
+            ]
+        );
+        let sample_skipped = vec![ghostdu::ops::SkippedPlanItem {
+            item: plan_groups[0].items[0].clone(),
+            reason: ghostdu::ops::plan::SKIP_PARTIAL_SCAN_REASON,
+            is_partial: true,
+        }];
+        let trash = parse_v1(&build_trash_json(
+            std::path::Path::new("/r"),
+            false,
+            &ghostdu::ops::trash::TrashResult {
+                succeeded: vec![PathBuf::from("/r/ok")],
+                failed: vec![(PathBuf::from("/r/bad"), "denied".to_string())],
+                warnings: vec![(PathBuf::from("/r/ok"), "fallback".to_string())],
+            },
+            &sample_skipped,
+            3,
+        ));
+        assert_eq!(
+            obj_keys(&trash),
+            vec![
+                "dry_run",
+                "exit_code",
+                "failed",
+                "is_complete",
+                "mode",
+                "root_path",
+                "schema_version",
+                "skipped",
+                "succeeded",
+                "tool_version",
+                "warnings",
+            ]
+        );
+        assert_eq!(obj_keys(&trash["failed"][0]), vec!["path", "reason"]);
+        assert_eq!(obj_keys(&trash["warnings"][0]), vec!["path", "reason"]);
+        assert_eq!(
+            obj_keys(&trash["skipped"][0]),
+            vec!["display", "reason", "size", "targets"]
+        );
+        let delete = parse_v1(&build_delete_json(
+            std::path::Path::new("/r"),
+            false,
+            &ghostdu::ops::delete::DeleteResult {
+                succeeded: vec![PathBuf::from("/r/ok")],
+                failed: vec![(PathBuf::from("/r/bad"), "denied".to_string())],
+            },
+            &sample_skipped,
+            3,
+        ));
+        assert_eq!(
+            obj_keys(&delete),
+            vec![
+                "dry_run",
+                "exit_code",
+                "failed",
+                "is_complete",
+                "mode",
+                "root_path",
+                "schema_version",
+                "skipped",
+                "succeeded",
+                "tool_version",
+            ]
+        );
+        assert_eq!(obj_keys(&delete["failed"][0]), vec!["path", "reason"]);
+        assert_eq!(
+            obj_keys(&delete["skipped"][0]),
+            vec!["display", "reason", "size", "targets"]
+        );
+        let qreport = QgroupReport {
+            subvol: SubvolInfo {
+                treeid: 256,
+                name: "@home".to_string(),
+                parent_id: 5,
+                generation: 1,
+            },
+            status: QgroupStatus {
+                is_enabled: true,
+                is_inconsistent: false,
+                is_simple_mode: false,
+            },
+            entries: vec![QgroupEntry {
+                qgroupid: 256,
+                level: 0,
+                subvol_id: Some(256),
+                referenced_bytes: 0,
+                exclusive_bytes: 0,
+                shared_bytes: Some(0),
+            }],
+        };
+        let qgroups = parse_v1(&build_btrfs_qgroups_json(
+            std::path::Path::new("/home"),
+            &qreport,
+        ));
+        assert_eq!(
+            obj_keys(&qgroups),
+            vec![
+                "entries",
+                "mode",
+                "path",
+                "schema_version",
+                "status",
+                "subvolume",
+                "tool_version",
+            ]
+        );
+        assert_eq!(
+            obj_keys(&qgroups["subvolume"]),
+            vec!["generation", "name", "parent_id", "treeid"]
+        );
+        assert_eq!(
+            obj_keys(&qgroups["status"]),
+            vec!["is_enabled", "is_inconsistent", "is_simple_mode"]
+        );
+        assert_eq!(
+            obj_keys(&qgroups["entries"][0]),
+            vec![
+                "exclusive_bytes",
+                "id",
+                "level",
+                "qgroupid",
+                "referenced_bytes",
+                "shared_bytes",
+                "subvol_id",
+            ]
+        );
+        let extents = parse_v1(&build_btrfs_extents_json(
+            std::path::Path::new("/home"),
+            &ExtentReport::default(),
+        ));
+        assert_eq!(
+            obj_keys(&extents),
+            vec![
+                "data",
+                "fs_nodesize",
+                "max_refs",
+                "metadata",
+                "mode",
+                "path",
+                "schema_version",
+                "scope",
+                "tool_version",
+            ]
+        );
+        assert_eq!(
+            obj_keys(&extents["data"]),
+            vec!["exclusive_bytes", "extents", "shared_bytes", "total_bytes"]
+        );
+        assert_eq!(
+            obj_keys(&extents["metadata"]),
+            vec!["exclusive_bytes", "extents", "shared_bytes", "total_bytes"]
+        );
+        assert_eq!(
+            obj_keys(&parse_v1(&build_error_json("diff", 2, "bad"))),
+            vec![
+                "error",
+                "exit_code",
+                "mode",
+                "schema_version",
+                "tool_version",
+            ]
+        );
+        assert_eq!(
+            run(parse(&[
+                "ghostdu",
+                "--import",
+                "/nonexistent-ghostdu-snap.json",
+                "--json"
+            ]))
+            .unwrap(),
+            1
+        );
     }
 
     #[test]
@@ -1694,9 +4018,16 @@ mod pty_session_tests {
                 hide_ghost: false,
                 apparent_size: false,
                 cow: false,
+                btrfs_qgroups: false,
+                btrfs_extents: false,
                 sort: None,
                 export: None,
                 import: None,
+                json: false,
+                plan: false,
+                trash: false,
+                delete: false,
+                yes: false,
                 command: None,
                 print_completions: None,
                 print_manpage: false,
@@ -1800,9 +4131,16 @@ mod interactive_driver_tests {
                 hide_ghost: false,
                 apparent_size: false,
                 cow: false,
+                btrfs_qgroups: false,
+                btrfs_extents: false,
                 sort: None,
                 export: None,
                 import: None,
+                json: false,
+                plan: false,
+                trash: false,
+                delete: false,
+                yes: false,
                 command: None,
                 print_completions: None,
                 print_manpage: false,
