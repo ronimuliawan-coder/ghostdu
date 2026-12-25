@@ -36,6 +36,7 @@ pub enum ActiveView {
     ConfirmModal,
     ItemInfoModal,
     BtrfsModal,
+    TypesModal,
 }
 
 /// Snapshot shown inside the opt-in `b` / `B` Btrfs modal. Populated lazily
@@ -361,6 +362,8 @@ pub struct App {
     pub cow: bool,
     /// Toggleable right-hand preview pane on wide terminals (`v` key, >= 110 cols).
     pub show_preview: bool,
+    /// Scope for the `e` file-type breakdown modal (`false` = current dir, `true` = whole scan).
+    pub types_scope_global: bool,
     /// Snapshot imported from `--import`: browse-only. Every destructive or
     /// rescanning path refuses with a status message instead of touching the
     /// live filesystem (remote dev/ino can never verify locally, and a
@@ -534,6 +537,7 @@ impl App {
             btrfs_subvols,
             cow: false,
             show_preview: false,
+            types_scope_global: false,
             imported: false,
             item_info: None,
             btrfs_summary: None,
@@ -662,6 +666,13 @@ impl App {
             .filter(|entry| entry.is_dir && !entry.is_symlink)
             .map(|entry| cur.join(entry.name.as_os_str()))
             .unwrap_or(cur)
+    }
+
+    /// Open the in-memory file-type / extension breakdown modal (`e` / `E` key).
+    pub fn open_types_modal(&mut self) {
+        self.previous_view = self.active_view;
+        self.types_scope_global = false;
+        self.active_view = ActiveView::TypesModal;
     }
 
     /// Open the opt-in Btrfs qgroup / extent summary modal (`b` / `B` key).

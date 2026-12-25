@@ -415,6 +415,7 @@ pub fn handle_key_event(app: &mut App, key: KeyEvent) -> EventResult {
         ActiveView::HelpModal => handle_help_keys(app, key),
         ActiveView::ItemInfoModal => handle_item_info_keys(app, key),
         ActiveView::BtrfsModal => handle_btrfs_keys(app, key),
+        ActiveView::TypesModal => handle_types_keys(app, key),
         ActiveView::GhostInspector => handle_ghost_keys(app, key),
         ActiveView::TopFiles => handle_top_files_keys(app, key),
         ActiveView::Janitor => handle_janitor_keys(app, key),
@@ -547,6 +548,26 @@ fn handle_btrfs_keys(app: &mut App, key: KeyEvent) -> EventResult {
         }
         KeyCode::Char('b')
         | KeyCode::Char('B')
+        | KeyCode::Char('q')
+        | KeyCode::Esc
+        | KeyCode::Enter => {
+            app.active_view = app.previous_view;
+        }
+        _ => {}
+    }
+    EventResult::Continue
+}
+
+fn handle_types_keys(app: &mut App, key: KeyEvent) -> EventResult {
+    match key.code {
+        KeyCode::Tab => {
+            app.types_scope_global = !app.types_scope_global;
+        }
+        KeyCode::Char('a') | KeyCode::Char('A') => {
+            app.apparent_size = !app.apparent_size;
+        }
+        KeyCode::Char('e')
+        | KeyCode::Char('E')
         | KeyCode::Char('q')
         | KeyCode::Esc
         | KeyCode::Enter => {
@@ -853,6 +874,10 @@ fn handle_filesystem_keys(app: &mut App, key: KeyEvent) -> EventResult {
         }
         KeyCode::Char('v') | KeyCode::Char('V') => {
             app.toggle_preview();
+            EventResult::Continue
+        }
+        KeyCode::Char('e') | KeyCode::Char('E') => {
+            app.open_types_modal();
             EventResult::Continue
         }
         KeyCode::Char('T') => {

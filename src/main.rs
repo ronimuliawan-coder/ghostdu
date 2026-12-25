@@ -119,6 +119,10 @@ struct Cli {
     #[arg(long, requires = "actuate")]
     yes: bool,
 
+    /// Print a text breakdown of file extensions and exit (keeps schema_version: 1 untouched)
+    #[arg(long, conflicts_with_all = ["export", "plan", "trash", "delete", "yes", "btrfs_qgroups", "btrfs_extents", "json"])]
+    types: bool,
+
     /// Snapshot subcommand (compare two exports)
     #[command(subcommand)]
     command: Option<Commands>,
@@ -222,13 +226,14 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             || cli.delete
             || cli.yes
             || cli.btrfs_qgroups
-            || cli.btrfs_extents)
+            || cli.btrfs_extents
+            || cli.types)
     {
         return Ok(emit_cli_error(
             cli.json,
             "diff",
             2,
-            "Cannot combine diff with --export, --import, --plan, --json, --trash, --delete, --yes, --btrfs-qgroups, or --btrfs-extents",
+            "Cannot combine diff with --export, --import, --plan, --json, --trash, --delete, --yes, --btrfs-qgroups, --btrfs-extents, or --types",
         ));
     }
 
@@ -284,6 +289,9 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
         return run_btrfs_extents(&target_path, cli.json);
     }
 
+    if cli.types {
+        return run_types(target_path, &scan_options, cli.apparent_size);
+    }
     if cli.json {
         return run_headless_json(target_path, &scan_options);
     }
@@ -862,6 +870,14 @@ fn run_imported(
         Ok(tree) => tree,
         Err(err) => return report_or_err(cli.json, "summary", 1, err.to_string()),
     };
+    if cli.types {
+        let breakdown = fs::collect_extension_breakdown(&tree.root, cli.apparent_size, 20);
+        print!(
+            "{}",
+            fs::format_extension_report(&tree.root_path, &breakdown, cli.apparent_size)
+        );
+        return Ok(0);
+    }
     if cli.json {
         println!(
             "{}",
@@ -1481,6 +1497,21 @@ struct ErrorReportJson {
     error: String,
 }
 
+fn run_types(
+    target_path: PathBuf,
+    scan_options: &ScannerOptions,
+    apparent_size: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let scanned = scan_directory_with_options(&target_path, None, stop, scan_options.clone())?;
+    let breakdown = fs::collect_extension_breakdown(&scanned.root, apparent_size, 20);
+    print!(
+        "{}",
+        fs::format_extension_report(&scanned.root_path, &breakdown, apparent_size)
+    );
+    Ok(0)
+}
+
 fn cli_mode(cli: &Cli) -> &'static str {
     if cli.command.is_some() {
         "diff"
@@ -1494,6 +1525,8 @@ fn cli_mode(cli: &Cli) -> &'static str {
         "btrfs_qgroups"
     } else if cli.btrfs_extents {
         "btrfs_extents"
+    } else if cli.types {
+        "types"
     } else {
         "summary"
     }
@@ -2912,6 +2945,9 @@ mod cli_tests {
         run(parse(&["ghostdu", "--plan", "--json", &path])).expect("plan json");
         run(parse(&["ghostdu", "--export", &snap_str, &path])).expect("export");
         run(parse(&["ghostdu", "--import", &snap_str, "--json"])).expect("import json");
+        run(parse(&["ghostdu", "--types", &path])).expect("types live");
+        run(parse(&["ghostdu", "--import", &snap_str, "--types"])).expect("types import");
+        assert_eq!(cli_mode(&parse(&["ghostdu", "--types", &path])), "types");
     }
 
     #[test]
@@ -4028,6 +4064,7 @@ mod pty_session_tests {
                 cow: false,
                 btrfs_qgroups: false,
                 btrfs_extents: false,
+                types: false,
                 sort: None,
                 export: None,
                 import: None,
@@ -4141,6 +4178,7 @@ mod interactive_driver_tests {
                 cow: false,
                 btrfs_qgroups: false,
                 btrfs_extents: false,
+                types: false,
                 sort: None,
                 export: None,
                 import: None,

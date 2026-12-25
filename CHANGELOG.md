@@ -17,6 +17,10 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ### Added
 
+- In-memory file-type / extension breakdown modal (`e` / `E` key; `Tab` toggles current folder vs
+  whole scan, `A` toggles disk vs apparent size, caps rows with an `Other (N types)` bucket) and
+  text-only `ghostdu --types [PATH]` CLI flag (also works with `--import`, keeping
+  `schema_version: 1` CLI JSON unchanged).
 - Toggleable right-hand preview pane (`v` key, default off, auto-hidden below `110` columns) in
   the Explorer view. Directories show the top 8 entries from memory sorted by active size mode
   with mini bars, percentages, and safety dots; files show disk/apparent size, age, mode/owner,

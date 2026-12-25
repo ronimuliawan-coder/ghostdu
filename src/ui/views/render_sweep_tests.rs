@@ -1229,6 +1229,7 @@ fn wide_help_modal_fits_all_rows_without_clipping() {
         "🔴 System   Protected (locked)",
         "Tab / g     Ghost / Docker",
         "v           Preview pane (wide)",
+        "e           File types modal",
         "?           Toggle this help",
     ];
     for width in [72, 80, 100] {
@@ -1422,4 +1423,59 @@ fn preview_pane_renders_directory_file_and_breakpoints() {
     );
     assert!(!app.show_preview);
     assert!(!render(&app, 120, 24).contains(" Preview ─"));
+}
+
+#[test]
+fn types_modal_toggles_scope_size_mode_and_renders_empty_and_other() {
+    use crate::ui::events::handle_key_event;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    for i in 0..16 {
+        std::fs::write(sub.join(format!("item.{i:02}")), vec![0u8; (i + 1) * 128]).unwrap();
+    }
+    let scanned = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+    let mut app = App::new(scanned.root_path, scanned.root);
+
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+    );
+    assert_eq!(app.active_view, ActiveView::TypesModal);
+    // Current dir has only `sub`, so no direct regular files — wait: `collect_extension_breakdown` walks recursively.
+    let wide = render(&app, 80, 24);
+    assert!(wide.contains("File Types / Extensions"));
+    assert!(wide.contains("Current folder"));
+    assert!(wide.contains("Other ("));
+
+    // Toggle scope and size mode.
+    handle_key_event(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert!(app.types_scope_global);
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT),
+    );
+    assert!(app.apparent_size);
+    let global = render(&app, 80, 24);
+    assert!(global.contains("Whole scan"));
+    assert!(global.contains("apparent"));
+    let _ = render(&app, 60, 12);
+
+    // Close via Esc.
+    handle_key_event(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.active_view, ActiveView::Filesystem);
+
+    // Empty dir message.
+    let empty_root = crate::fs::entry::FileEntry::new_dir(
+        "empty",
+        0,
+        0,
+        crate::fs::entry::GhostKind::None,
+        DeleteSafety::UserData,
+    );
+    let mut empty_app = App::new(dir.path().to_path_buf(), empty_root);
+    empty_app.open_types_modal();
+    assert!(render(&empty_app, 80, 24).contains("No regular files found."));
 }
