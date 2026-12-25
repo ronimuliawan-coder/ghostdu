@@ -1,4 +1,5 @@
 use crate::fs::entry::{DeleteSafety, EntryName, FileEntry, PathCursor, ScannedTree};
+use crate::fs::exclude::ExcludeMatcher;
 use crate::ghost::{classify_path, classify_safety, is_virtual_fs_path};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use std::collections::{HashMap, HashSet};
@@ -26,18 +27,10 @@ pub struct ScanProgress {
 #[derive(Debug, Clone, Default)]
 pub struct ScannerOptions {
     pub cross_mounts: bool,
-    /// Skip any scanned path containing one of these substrings.
+    /// Skip paths matching these patterns (plain substring, glob `*`/`?`/`**`/`[...]`, or `!` negation; last match wins).
     pub excludes: Vec<String>,
     /// Stop descending after N levels (1 = top level only). Totals cover scanned entries.
     pub max_depth: Option<usize>,
-}
-
-fn is_excluded(path: &Path, excludes: &[String]) -> bool {
-    if excludes.is_empty() {
-        return false;
-    }
-    let path_str = path.to_string_lossy();
-    excludes.iter().any(|p| path_str.contains(p))
 }
 
 /// Largest first, with a name tie-break so equal disk usage never inherits
@@ -296,6 +289,7 @@ struct RawDir {
 struct ParallelScanCtx<'a> {
     root_dev: u64,
     options: &'a ScannerOptions,
+    exclude_matcher: &'a ExcludeMatcher,
     mount_points: &'a HashSet<PathBuf>,
     seen_dirs: ShardedDirInodes,
     alias_collision: AtomicBool,
@@ -315,6 +309,7 @@ impl<'a> ParallelScanCtx<'a> {
         ScanDirCtx {
             root_dev: self.root_dev,
             options: self.options,
+            exclude_matcher: self.exclude_matcher,
             mount_points: self.mount_points,
             stop_signal: self.stop_signal,
             progress_tx: self.progress_tx,
@@ -329,6 +324,7 @@ impl<'a> ParallelScanCtx<'a> {
 struct ScanDirCtx<'a> {
     root_dev: u64,
     options: &'a ScannerOptions,
+    exclude_matcher: &'a ExcludeMatcher,
     mount_points: &'a HashSet<PathBuf>,
     stop_signal: &'a AtomicBool,
     progress_tx: &'a Option<Sender<ScanProgress>>,
@@ -407,7 +403,7 @@ fn scan_one_dir_with_hook(
         let saved = child_path.push_bytes(raw_name.as_os_str().as_encoded_bytes());
         let path = child_path.as_path();
         if !is_virtual_fs_path(path) {
-            if is_excluded(path, &ctx.options.excludes) {
+            if ctx.exclude_matcher.is_excluded(path) {
                 has_excluded = true;
             } else {
                 before_stat(&entry);
@@ -707,6 +703,7 @@ pub fn scan_subtree_with_options(
         _ => (target_dev, false),
     };
 
+    let exclude_matcher = ExcludeMatcher::compile(&options.excludes)?;
     let files_counter = AtomicU64::new(0);
     let bytes_counter = AtomicU64::new(0);
     let last_progress = Mutex::new(None);
@@ -717,6 +714,7 @@ pub fn scan_subtree_with_options(
         let ctx = ParallelScanCtx {
             root_dev,
             options: &options,
+            exclude_matcher: &exclude_matcher,
             mount_points: &mount_points,
             seen_dirs: ShardedDirInodes::new(root_dev, root_ino),
             alias_collision: AtomicBool::new(false),
@@ -903,6 +901,8 @@ pub(crate) fn rescan_entry(
     options: &ScannerOptions,
     base_depth: usize,
 ) -> std::io::Result<FileEntry> {
+    let exclude_matcher = ExcludeMatcher::compile(&options.excludes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let meta = fs::symlink_metadata(path)?;
     let name = entry_name_for_path(path);
     if !meta.is_dir() {
@@ -931,6 +931,7 @@ pub(crate) fn rescan_entry(
         let dir_ctx = ScanDirCtx {
             root_dev,
             options,
+            exclude_matcher: &exclude_matcher,
             mount_points: &mounts,
             stop_signal: &dummy_stop,
             progress_tx: &None,
@@ -1429,6 +1430,7 @@ mod coverage_tests {
         let root_meta = fs::symlink_metadata(dir.path()).unwrap();
         let mounts = HashSet::new();
         let options = ScannerOptions::default();
+        let exclude_matcher = ExcludeMatcher::default();
         let stop_sig = AtomicBool::new(false);
         let files_counter = AtomicU64::new(0);
         let bytes_counter = AtomicU64::new(0);
@@ -1436,6 +1438,7 @@ mod coverage_tests {
         let ctx = ScanDirCtx {
             root_dev: root_meta.dev(),
             options: &options,
+            exclude_matcher: &exclude_matcher,
             mount_points: &mounts,
             stop_signal: &stop_sig,
             progress_tx: &None,
@@ -1688,7 +1691,7 @@ mod race_tests {
         canceler.join().unwrap();
         assert!(!cancelled.is_complete);
 
-        // Excludes skip matching subtrees inside parallel scan, and serial rescan respects depth cap.
+        // Excludes skip matching subtrees inside parallel scan, and glob/negation rules apply in order.
         let excluded = scan_directory_with_options(
             dir.path(),
             None,
@@ -1704,6 +1707,37 @@ mod race_tests {
             .children
             .iter()
             .all(|c| c.name != "root_shared.bin"));
+
+        let glob_dir = tempfile::tempdir().unwrap();
+        fs::write(glob_dir.path().join("drop.log"), "x").unwrap();
+        fs::write(glob_dir.path().join("keep.log"), "x").unwrap();
+        let glob_scan = scan_directory_with_options(
+            glob_dir.path(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+            ScannerOptions {
+                excludes: vec!["*.log".to_string(), "!keep.log".to_string()],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .root;
+        assert!(glob_scan.children.iter().any(|c| c.name == "keep.log"));
+        assert!(glob_scan.children.iter().all(|c| c.name != "drop.log"));
+
+        let bad_file = glob_dir.path().join("keep.log");
+        let err = rescan_entry(
+            &bad_file,
+            fs::symlink_metadata(&bad_file).unwrap().dev(),
+            &mut HashSet::new(),
+            &ScannerOptions {
+                excludes: vec!["[bad".to_string()],
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 
         let dev = fs::symlink_metadata(&sub_a).unwrap().dev();
         let nested = sub_a.join("nested");
@@ -1788,6 +1822,7 @@ mod race_tests {
             cross_mounts: true,
             ..Default::default()
         };
+        let exclude_matcher = ExcludeMatcher::default();
         let mounts = HashSet::new();
         let files_counter = AtomicU64::new(0);
         let bytes_counter = AtomicU64::new(0);
@@ -1799,6 +1834,7 @@ mod race_tests {
         let ctx = ParallelScanCtx {
             root_dev: root_meta.dev(),
             options: &options,
+            exclude_matcher: &exclude_matcher,
             mount_points: &mounts,
             seen_dirs: ShardedDirInodes::new(root_meta.dev(), root_meta.ino()),
             alias_collision: AtomicBool::new(false),
