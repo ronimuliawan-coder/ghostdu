@@ -525,6 +525,15 @@ fn advance_search_key(key: &mut BtrfsSearchKey, last: SearchHeader) -> bool {
     }
 }
 
+/// Maps filesystem path errors (before quota-tree ioctls) so `ENOENT` reports
+/// a missing path rather than disabled Btrfs quotas.
+fn map_path_error(err: io::Error) -> BtrfsQgroupError {
+    match err.raw_os_error() {
+        Some(libc::EPERM | libc::EACCES) => BtrfsQgroupError::PermissionDenied,
+        _ => BtrfsQgroupError::Io(err),
+    }
+}
+
 /// Maps kernel errnos from Btrfs quota-tree ioctls to clear operator errors.
 fn map_qgroup_error(err: io::Error) -> BtrfsQgroupError {
     match err.raw_os_error() {
@@ -600,8 +609,12 @@ fn collect_qgroup_entries(
         ..Default::default()
     };
     let mut entries = Vec::new();
-    for _ in 0..MAX_QGROUP_SEARCH_BATCHES {
+    let mut batch = 0;
+    loop {
         let (items, last) = fetch_batch(&mut info_key)?;
+        if batch == MAX_QGROUP_SEARCH_BATCHES && !items.is_empty() {
+            return Err(BtrfsQgroupError::QuotaTreeTooLarge);
+        }
         let exhausted = items.is_empty()
             || !last.is_some_and(|header| advance_search_key(&mut info_key, header));
         for (header, payload) in items {
@@ -613,8 +626,8 @@ fn collect_qgroup_entries(
             entries.sort_by_key(|entry| (entry.level, entry.subvol_id));
             return Ok(entries);
         }
+        batch += 1;
     }
-    Err(BtrfsQgroupError::QuotaTreeTooLarge)
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -653,11 +666,11 @@ fn tree_search_quota_fd(
 pub fn query_btrfs_qgroups(path: &Path) -> Result<QgroupReport, BtrfsQgroupError> {
     // Canonicalize once so symlinked subvolume paths resolve consistently for
     // both `is_btrfs` and `open_btrfs_dir` while preserving `O_NOFOLLOW`.
-    let canonical = path.canonicalize().map_err(map_qgroup_error)?;
+    let canonical = path.canonicalize().map_err(map_path_error)?;
     if !is_btrfs(&canonical) {
         return Err(BtrfsQgroupError::NotBtrfs);
     }
-    let dir = open_btrfs_dir(&canonical).map_err(map_qgroup_error)?;
+    let dir = open_btrfs_dir(&canonical).map_err(map_path_error)?;
     let subvol = query_subvol_info_fd(&dir)?;
 
     let mut status_key = BtrfsSearchKey {
@@ -1064,17 +1077,50 @@ mod tests {
             let err = map_qgroup_error(io::Error::from_raw_os_error(errno));
             assert!(err.to_string().contains(expected_substr), "{err}");
         }
+        assert!(matches!(
+            map_path_error(io::Error::from_raw_os_error(libc::EACCES)),
+            BtrfsQgroupError::PermissionDenied
+        ));
+        assert!(matches!(
+            map_path_error(io::Error::from_raw_os_error(libc::ENOENT)),
+            BtrfsQgroupError::Io(_)
+        ));
+        assert!(matches!(
+            query_btrfs_qgroups(Path::new("/nonexistent-ghostdu-btrfs")),
+            Err(BtrfsQgroupError::Io(_))
+        ));
         assert!(BtrfsQgroupError::QuotaTreeTooLarge
             .to_string()
             .contains("search batches"));
 
-        // Exhausting MAX_QGROUP_SEARCH_BATCHES while keys keep advancing fails closed.
+        // Exact MAX_QGROUP_SEARCH_BATCHES nonempty batches succeed when the probe batch is empty.
         let mut item = Vec::new();
         push_le64(&mut item, 1);
         push_le64(&mut item, 200);
         push_le64(&mut item, 0);
         push_le64(&mut item, 100);
         push_le64(&mut item, 0);
+        let mut exact_calls = 0usize;
+        let exact = collect_qgroup_entries(false, |_| {
+            let idx = exact_calls;
+            exact_calls += 1;
+            if idx == MAX_QGROUP_SEARCH_BATCHES {
+                return Ok((Vec::new(), None));
+            }
+            let header = SearchHeader {
+                transid: 0,
+                objectid: 0,
+                offset: idx as u64,
+                item_type: BTRFS_QGROUP_INFO_KEY,
+                len: item.len() as u32,
+            };
+            Ok((vec![(header, item.clone())], Some(header)))
+        })
+        .expect("exact batch limit with empty probe must succeed");
+        assert_eq!(exact.len(), MAX_QGROUP_SEARCH_BATCHES);
+        assert_eq!(exact_calls, MAX_QGROUP_SEARCH_BATCHES + 1);
+
+        // Exceeding MAX_QGROUP_SEARCH_BATCHES (probe batch nonempty) fails closed.
         let mut calls = 0u64;
         let overflow = collect_qgroup_entries(false, |_| {
             let offset = calls;
