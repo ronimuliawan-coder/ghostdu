@@ -425,7 +425,7 @@ pub(super) fn render_help_modal(f: &mut Frame, screen: Rect) {
         screen.width.saturating_sub(2)
     };
     let popup_height = if is_wide {
-        18.min(screen.height.saturating_sub(2))
+        20.min(screen.height.saturating_sub(2))
     } else {
         22.min(screen.height.saturating_sub(2))
     };
@@ -467,8 +467,7 @@ pub(super) fn render_help_modal(f: &mut Frame, screen: Rect) {
             Line::from("  \\  /  ~      Root (/) / Home (~)"),
             Line::from("  Home / End   Top / Bottom"),
             Line::from(""),
-            Line::from("  i            Item & Disk info"),
-            Line::from("  b            Btrfs qgroups / extents"),
+            Line::from("  i / b        Item info / Btrfs"),
             Line::from("  T / J        Top 50 files / Janitor"),
             Line::from("  ! / o / y    Shell here / Open / Copy path"),
             Line::from("  s            Cycle sort order"),
@@ -872,6 +871,27 @@ pub(super) fn render_item_info_modal(f: &mut Frame, app: &App, screen: Rect) {
     f.render_widget(widget, area);
 }
 
+fn select_qgroup_rows(
+    entries: &[crate::fs::btrfs::QgroupEntry],
+    treeid: u64,
+    max_rows: usize,
+) -> Vec<&crate::fs::btrfs::QgroupEntry> {
+    if entries.len() <= max_rows {
+        return entries.iter().collect();
+    }
+    let selected_pos = entries
+        .iter()
+        .position(|e| e.level == 0 && e.subvol_id == Some(treeid));
+    match selected_pos {
+        Some(idx) if idx >= max_rows => {
+            let mut rows: Vec<_> = entries.iter().take(max_rows.saturating_sub(1)).collect();
+            rows.push(&entries[idx]);
+            rows
+        }
+        _ => entries.iter().take(max_rows).collect(),
+    }
+}
+
 pub(super) fn render_btrfs_modal(f: &mut Frame, app: &App, screen: Rect) {
     let popup_width = 78.min(screen.width.saturating_sub(2));
     let popup_height = 22.min(screen.height.saturating_sub(2));
@@ -888,7 +908,11 @@ pub(super) fn render_btrfs_modal(f: &mut Frame, app: &App, screen: Rect) {
         None => return,
     };
 
+    let inner_rows = popup_height.saturating_sub(2) as usize;
+    let is_compact = inner_rows < 19;
+    let max_line = (popup_width as usize).saturating_sub(4);
     let max_p = (popup_width as usize).saturating_sub(12);
+    let max_qgroup_rows = inner_rows.saturating_sub(9).clamp(1, 6);
     let target_display = truncate_path(
         &sanitize_control_chars(&summary.target.to_string_lossy()),
         max_p,
@@ -904,19 +928,28 @@ pub(super) fn render_btrfs_modal(f: &mut Frame, app: &App, screen: Rect) {
     ])];
 
     if let Some(ref note) = summary.note {
-        lines.push(Line::from(""));
+        if !is_compact {
+            lines.push(Line::from(""));
+        }
         lines.push(Line::from(Span::styled(
-            sanitize_control_chars(note),
+            crate::fs::entry::truncate_end_by_width(&sanitize_control_chars(note), max_line),
             Style::default().fg(Color::LightYellow),
         )));
     } else if summary.loading {
-        lines.push(Line::from(""));
+        if !is_compact {
+            lines.push(Line::from(""));
+        }
         lines.push(Line::from(Span::styled(
-            "Querying Btrfs qgroups and extent tree… (requires CAP_SYS_ADMIN)",
+            crate::fs::entry::truncate_end_by_width(
+                "Querying Btrfs qgroups and extent tree… (requires CAP_SYS_ADMIN)",
+                max_line,
+            ),
             Style::default().fg(Color::LightYellow),
         )));
     } else {
-        lines.push(Line::from(""));
+        if !is_compact {
+            lines.push(Line::from(""));
+        }
         lines.push(Line::from(Span::styled(
             "Qgroups (subvolume quota accounting):",
             Style::default()
@@ -938,13 +971,14 @@ pub(super) fn render_btrfs_modal(f: &mut Frame, app: &App, screen: Rect) {
                     } else {
                         format!(" [{}]", status_parts.join(", "))
                     };
+                    let subvol_line = format!(
+                        "  Subvol: {} (treeid={}){}",
+                        sanitize_control_chars(&report.subvol.name),
+                        report.subvol.treeid,
+                        status_suffix
+                    );
                     lines.push(Line::from(Span::styled(
-                        format!(
-                            "  Subvol: {} (treeid={}){}",
-                            sanitize_control_chars(&report.subvol.name),
-                            report.subvol.treeid,
-                            status_suffix
-                        ),
+                        crate::fs::entry::truncate_end_by_width(&subvol_line, max_line),
                         Style::default().fg(Color::White),
                     )));
                     if report.entries.is_empty() {
@@ -953,7 +987,12 @@ pub(super) fn render_btrfs_modal(f: &mut Frame, app: &App, screen: Rect) {
                             Style::default().fg(Color::DarkGray),
                         )));
                     } else {
-                        for entry in report.entries.iter().take(6) {
+                        let rows = select_qgroup_rows(
+                            &report.entries,
+                            report.subvol.treeid,
+                            max_qgroup_rows,
+                        );
+                        for entry in &rows {
                             let marker = if entry.level == 0
                                 && entry.subvol_id == Some(report.subvol.treeid)
                             {
@@ -965,36 +1004,43 @@ pub(super) fn render_btrfs_modal(f: &mut Frame, app: &App, screen: Rect) {
                                 .shared_bytes
                                 .map(format_size)
                                 .unwrap_or_else(|| "n/a".to_string());
+                            let row = format!(
+                                "  {:<8} rfer {:>9} │ excl {:>9} │ shared {:>9}{}",
+                                crate::fs::btrfs::format_qgroup_id(entry.qgroupid),
+                                format_size(entry.referenced_bytes),
+                                format_size(entry.exclusive_bytes),
+                                shared,
+                                marker
+                            );
                             lines.push(Line::from(Span::styled(
-                                format!(
-                                    "  {:<8} rfer {:>9} │ excl {:>9} │ shared {:>9}{}",
-                                    crate::fs::btrfs::format_qgroup_id(entry.qgroupid),
-                                    format_size(entry.referenced_bytes),
-                                    format_size(entry.exclusive_bytes),
-                                    shared,
-                                    marker
-                                ),
+                                crate::fs::entry::truncate_end_by_width(&row, max_line),
                                 Style::default().fg(Color::White),
                             )));
                         }
-                        if report.entries.len() > 6 {
+                        if report.entries.len() > rows.len() {
                             lines.push(Line::from(Span::styled(
-                                format!("  … (+{} more qgroups)", report.entries.len() - 6),
+                                format!(
+                                    "  … (+{} more qgroups)",
+                                    report.entries.len() - rows.len()
+                                ),
                                 Style::default().fg(Color::DarkGray),
                             )));
                         }
                     }
                 }
                 Err(err) => {
+                    let msg = format!("  Unavailable: {}", sanitize_control_chars(err));
                     lines.push(Line::from(Span::styled(
-                        format!("  Unavailable: {}", sanitize_control_chars(err)),
+                        crate::fs::entry::truncate_end_by_width(&msg, max_line),
                         Style::default().fg(Color::Yellow),
                     )));
                 }
             }
         }
 
-        lines.push(Line::from(""));
+        if !is_compact {
+            lines.push(Line::from(""));
+        }
         lines.push(Line::from(Span::styled(
             "Extents (filesystem-wide CoW accounting):",
             Style::default()
@@ -1004,24 +1050,26 @@ pub(super) fn render_btrfs_modal(f: &mut Frame, app: &App, screen: Rect) {
         if let Some(extents) = &summary.extents {
             match extents {
                 Ok(report) => {
+                    let data_line = format!(
+                        "  Data: {} extents │ {} total ({} excl, {} shared)",
+                        report.data_extents,
+                        format_size(report.data_total_bytes),
+                        format_size(report.data_exclusive_bytes),
+                        format_size(report.data_shared_bytes)
+                    );
+                    let meta_line = format!(
+                        "  Meta: {} extents │ {} total ({} excl, {} shared)",
+                        report.metadata_extents,
+                        format_size(report.metadata_total_bytes),
+                        format_size(report.metadata_exclusive_bytes),
+                        format_size(report.metadata_shared_bytes)
+                    );
                     lines.push(Line::from(Span::styled(
-                        format!(
-                            "  Data: {} extents │ {} total ({} excl, {} shared)",
-                            report.data_extents,
-                            format_size(report.data_total_bytes),
-                            format_size(report.data_exclusive_bytes),
-                            format_size(report.data_shared_bytes)
-                        ),
+                        crate::fs::entry::truncate_end_by_width(&data_line, max_line),
                         Style::default().fg(Color::White),
                     )));
                     lines.push(Line::from(Span::styled(
-                        format!(
-                            "  Meta: {} extents │ {} total ({} excl, {} shared)",
-                            report.metadata_extents,
-                            format_size(report.metadata_total_bytes),
-                            format_size(report.metadata_exclusive_bytes),
-                            format_size(report.metadata_shared_bytes)
-                        ),
+                        crate::fs::entry::truncate_end_by_width(&meta_line, max_line),
                         Style::default().fg(Color::White),
                     )));
                     lines.push(Line::from(Span::styled(
@@ -1034,8 +1082,9 @@ pub(super) fn render_btrfs_modal(f: &mut Frame, app: &App, screen: Rect) {
                     )));
                 }
                 Err(err) => {
+                    let msg = format!("  Unavailable: {}", sanitize_control_chars(err));
                     lines.push(Line::from(Span::styled(
-                        format!("  Unavailable: {}", sanitize_control_chars(err)),
+                        crate::fs::entry::truncate_end_by_width(&msg, max_line),
                         Style::default().fg(Color::Yellow),
                     )));
                 }
@@ -1043,9 +1092,14 @@ pub(super) fn render_btrfs_modal(f: &mut Frame, app: &App, screen: Rect) {
         }
     }
 
-    lines.push(Line::from(""));
+    if !is_compact {
+        lines.push(Line::from(""));
+    }
     lines.push(Line::from(Span::styled(
-        "Press 'b', 'q', Enter, or Esc to close; 'r' to refresh",
+        crate::fs::entry::truncate_end_by_width(
+            "Press 'b', 'q', Enter, or Esc to close; 'r' to refresh",
+            max_line,
+        ),
         Style::default()
             .fg(Color::DarkGray)
             .add_modifier(Modifier::ITALIC),
@@ -1056,10 +1110,5 @@ pub(super) fn render_btrfs_modal(f: &mut Frame, app: &App, screen: Rect) {
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Cyan))
         .title(" Btrfs Qgroups & Extents ");
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(block)
-            .wrap(Wrap { trim: false }),
-        area,
-    );
+    f.render_widget(Paragraph::new(lines).block(block), area);
 }

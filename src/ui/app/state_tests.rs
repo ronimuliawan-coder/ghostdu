@@ -914,8 +914,13 @@ mod imported_snapshot_tests {
             .contains("Imported snapshot"));
 
         app.imported = false;
+        // Pre-mark in-flight so no real background thread races poll_btrfs under ptrace.
+        app.btrfs_in_flight.store(true, Ordering::Release);
         app.refresh_btrfs_summary();
-        assert!(app.btrfs_summary.as_ref().unwrap().loading);
+        assert_eq!(app.current_status(), Some("Btrfs query already running"));
+        app.btrfs_in_flight.store(false, Ordering::Release);
+        app.btrfs_seq = app.btrfs_seq.wrapping_add(1);
+        app.btrfs_summary = Some(BtrfsSummary::loading(dir.path().to_path_buf()));
         let stale_seq = app.btrfs_seq.wrapping_sub(1);
         let cur_seq = app.btrfs_seq;
         app.btrfs_tx
@@ -944,5 +949,8 @@ mod imported_snapshot_tests {
         assert!(app.poll_btrfs());
         assert!(!app.btrfs_summary.as_ref().unwrap().loading);
         assert_eq!(app.btrfs_summary.as_ref().unwrap().target, sub);
+        // Also cover the live spawn arm cleanly (non-blocking).
+        app.refresh_btrfs_summary();
+        assert!(app.btrfs_summary.as_ref().unwrap().loading);
     }
 }

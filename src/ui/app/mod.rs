@@ -80,8 +80,16 @@ fn spawn_btrfs_query(
     target: PathBuf,
     seq: u64,
     tx: crossbeam_channel::Sender<(u64, BtrfsSummary)>,
+    in_flight: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
+        struct ResetInFlight(Arc<AtomicBool>);
+        impl Drop for ResetInFlight {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = ResetInFlight(in_flight);
         let qgroups = crate::fs::btrfs::query_btrfs_qgroups(&target).map_err(|e| e.to_string());
         let extents = crate::fs::btrfs::query_btrfs_extents(&target).map_err(|e| e.to_string());
         let _ = tx.send((seq, BtrfsSummary::from_results(target, qgroups, extents)));
@@ -366,6 +374,7 @@ pub struct App {
     btrfs_tx: crossbeam_channel::Sender<(u64, BtrfsSummary)>,
     btrfs_rx: crossbeam_channel::Receiver<(u64, BtrfsSummary)>,
     btrfs_seq: u64,
+    btrfs_in_flight: Arc<AtomicBool>,
     tree_epoch: u64,
     visible_cache: RefCell<Option<VisibleChildrenCache>>,
     selection_cache: RefCell<Option<SelectionSummaryCache>>,
@@ -525,6 +534,7 @@ impl App {
             btrfs_tx,
             btrfs_rx,
             btrfs_seq: 0,
+            btrfs_in_flight: Arc::new(AtomicBool::new(false)),
             tree_epoch: 0,
             visible_cache: RefCell::new(None),
             selection_cache: RefCell::new(None),
@@ -611,8 +621,8 @@ impl App {
     }
 
     fn start_btrfs_query(&mut self, target: PathBuf) {
-        self.btrfs_seq = self.btrfs_seq.wrapping_add(1);
         if self.imported {
+            self.btrfs_seq = self.btrfs_seq.wrapping_add(1);
             self.btrfs_summary = Some(BtrfsSummary {
                 target,
                 loading: false,
@@ -622,8 +632,18 @@ impl App {
             });
             return;
         }
+        if self.btrfs_in_flight.swap(true, Ordering::AcqRel) {
+            self.set_status("Btrfs query already running");
+            return;
+        }
+        self.btrfs_seq = self.btrfs_seq.wrapping_add(1);
         self.btrfs_summary = Some(BtrfsSummary::loading(target.clone()));
-        spawn_btrfs_query(target, self.btrfs_seq, self.btrfs_tx.clone());
+        spawn_btrfs_query(
+            target,
+            self.btrfs_seq,
+            self.btrfs_tx.clone(),
+            Arc::clone(&self.btrfs_in_flight),
+        );
     }
 
     /// Apply completed background Btrfs summary results when their sequence

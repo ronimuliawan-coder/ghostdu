@@ -20,6 +20,11 @@ request as the change (and keep the local developer QA checklist in sync).
 - Opt-in on-demand `b` / `B` Btrfs summary modal in the TUI querying subvolume qgroups and
   filesystem-wide extent-tree accounting in a background thread (never run on startup or scan;
   degrades explicitly on non-Btrfs, unprivileged, disabled-quota, or imported views).
+- Glob (`*`, `?`, `**`, `[...]`, `\x`) and ordered negation (`!PATTERN`, last match wins) support
+  for `--exclude`, preserving substring matching for plain patterns without glob metacharacters and
+  failing with exit code `2` on malformed globs. Parent directories matched by an exclude rule are
+  pruned immediately (matching `.gitignore` semantics: use `--exclude 'dir/*' --exclude '!dir/keep'`
+  to re-include descendants).
 
 ---
 
@@ -290,4 +295,5 @@ Known and tracked, not bugs to re-report.
 
 - Snapshot export, import, and streaming `diff` are each capped at 128 MiB per input (`diff` retains
   only a compact path-to-size map for the `before` snapshot while streaming `after`).
-- `--exclude` matches substrings only, with no glob or negation support.
+- Excluded parent directories are pruned immediately without descending for later `!PATTERN`
+  negation rules (matching `.gitignore` semantics).
