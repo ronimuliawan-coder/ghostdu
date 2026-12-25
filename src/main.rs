@@ -1898,15 +1898,24 @@ fn format_trash_text(
     out
 }
 
-fn trash_exit_code(
-    result: &ghostdu::ops::trash::TrashResult,
+fn actuation_exit_code(
+    is_complete: bool,
+    failed_is_empty: bool,
     skipped: &[ghostdu::ops::SkippedPlanItem],
 ) -> i32 {
-    if !result.failed.is_empty() || skipped.iter().any(|entry| entry.is_partial) {
+    if !is_complete || !failed_is_empty || skipped.iter().any(|entry| entry.is_partial) {
         3
     } else {
         0
     }
+}
+
+fn trash_exit_code(
+    is_complete: bool,
+    result: &ghostdu::ops::trash::TrashResult,
+    skipped: &[ghostdu::ops::SkippedPlanItem],
+) -> i32 {
+    actuation_exit_code(is_complete, result.failed.is_empty(), skipped)
 }
 
 #[derive(serde::Serialize)]
@@ -2029,14 +2038,11 @@ fn format_delete_text(
 }
 
 fn delete_exit_code(
+    is_complete: bool,
     result: &ghostdu::ops::delete::DeleteResult,
     skipped: &[ghostdu::ops::SkippedPlanItem],
 ) -> i32 {
-    if !result.failed.is_empty() || skipped.iter().any(|entry| entry.is_partial) {
-        3
-    } else {
-        0
-    }
+    actuation_exit_code(is_complete, result.failed.is_empty(), skipped)
 }
 
 fn run_delete(
@@ -2053,7 +2059,7 @@ fn run_delete(
         let (targets, skipped) =
             ghostdu::ops::collect_delete_targets(&scanned.root_path, &scanned.root, &groups);
         let result = ghostdu::ops::permanently_delete_verified(&targets);
-        let exit_code = delete_exit_code(&result, &skipped);
+        let exit_code = delete_exit_code(scanned.root.is_complete, &result, &skipped);
         if as_json {
             println!(
                 "{}",
@@ -2094,7 +2100,7 @@ fn run_trash(
         let (targets, skipped) =
             ghostdu::ops::collect_trash_targets(&scanned.root_path, &scanned.root, &groups);
         let result = ghostdu::ops::move_verified_to_trash(&targets);
-        let exit_code = trash_exit_code(&result, &skipped);
+        let exit_code = trash_exit_code(scanned.root.is_complete, &result, &skipped);
         if as_json {
             println!(
                 "{}",
@@ -2517,16 +2523,25 @@ mod cli_tests {
             reason: ghostdu::ops::plan::SKIP_PARTIAL_SCAN_REASON,
             is_partial: true,
         }];
-        assert_eq!(trash_exit_code(&result, &skipped), 3);
+        assert_eq!(trash_exit_code(true, &result, &skipped), 3);
         assert_eq!(
             trash_exit_code(
+                true,
                 &ghostdu::ops::trash::TrashResult::default(),
                 &partial_skipped
             ),
             3
         );
         assert_eq!(
-            trash_exit_code(&ghostdu::ops::trash::TrashResult::default(), &skipped),
+            trash_exit_code(
+                false,
+                &ghostdu::ops::trash::TrashResult::default(),
+                &skipped
+            ),
+            3
+        );
+        assert_eq!(
+            trash_exit_code(true, &ghostdu::ops::trash::TrashResult::default(), &skipped),
             0
         );
 
@@ -2846,13 +2861,29 @@ mod cli_tests {
             reason: ghostdu::ops::plan::SKIP_PARTIAL_SCAN_REASON,
             is_partial: true,
         }];
-        assert_eq!(delete_exit_code(&del_result, &del_skipped), 3);
+        assert_eq!(delete_exit_code(true, &del_result, &del_skipped), 3);
         assert_eq!(
-            delete_exit_code(&ghostdu::ops::delete::DeleteResult::default(), &del_partial),
+            delete_exit_code(
+                true,
+                &ghostdu::ops::delete::DeleteResult::default(),
+                &del_partial
+            ),
             3
         );
         assert_eq!(
-            delete_exit_code(&ghostdu::ops::delete::DeleteResult::default(), &del_skipped),
+            delete_exit_code(
+                false,
+                &ghostdu::ops::delete::DeleteResult::default(),
+                &del_skipped
+            ),
+            3
+        );
+        assert_eq!(
+            delete_exit_code(
+                true,
+                &ghostdu::ops::delete::DeleteResult::default(),
+                &del_skipped
+            ),
             0
         );
         let del_json = build_delete_json(

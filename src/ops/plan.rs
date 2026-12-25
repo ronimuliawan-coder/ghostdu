@@ -67,6 +67,8 @@ pub const SKIP_TRASH_DELETE_REASON: &str =
     "trash contents are skipped by unattended --delete --yes; empty Trash explicitly in TUI or trash-empty";
 pub const SKIP_PARTIAL_SCAN_REASON: &str =
     "partial scan; rescan without truncation before trashing";
+pub const SKIP_PARTIAL_DELETE_REASON: &str =
+    "partial scan; rescan without truncation before deleting";
 pub const SKIP_UNVERIFIED_TARGET_REASON: &str =
     "target directory lacks build-tool marker (Cargo.toml, pom.xml, build.sbt, or CACHEDIR.TAG)";
 pub const SKIP_UNVERIFIED_LOG_REASON: &str =
@@ -277,7 +279,13 @@ pub fn collect_trash_targets(
     scope: &FileEntry,
     groups: &[CleanableGroup],
 ) -> (Vec<TrashPlanItem>, Vec<SkippedPlanItem>) {
-    collect_actuation_targets(scope_path, scope, groups, SKIP_TRASH_ONLY_REASON)
+    collect_actuation_targets(
+        scope_path,
+        scope,
+        groups,
+        SKIP_TRASH_ONLY_REASON,
+        SKIP_PARTIAL_SCAN_REASON,
+    )
 }
 
 /// Partition planned cleanable groups for unattended `--delete --yes`.
@@ -288,7 +296,13 @@ pub fn collect_delete_targets(
     scope: &FileEntry,
     groups: &[CleanableGroup],
 ) -> (Vec<TrashPlanItem>, Vec<SkippedPlanItem>) {
-    collect_actuation_targets(scope_path, scope, groups, SKIP_TRASH_DELETE_REASON)
+    collect_actuation_targets(
+        scope_path,
+        scope,
+        groups,
+        SKIP_TRASH_DELETE_REASON,
+        SKIP_PARTIAL_DELETE_REASON,
+    )
 }
 
 fn collect_actuation_targets(
@@ -296,6 +310,7 @@ fn collect_actuation_targets(
     scope: &FileEntry,
     groups: &[CleanableGroup],
     trash_skip_reason: &'static str,
+    partial_skip_reason: &'static str,
 ) -> (Vec<TrashPlanItem>, Vec<SkippedPlanItem>) {
     use std::collections::HashSet;
 
@@ -315,7 +330,7 @@ fn collect_actuation_targets(
             if !item.is_complete {
                 skipped.push(SkippedPlanItem {
                     item: item.clone(),
-                    reason: SKIP_PARTIAL_SCAN_REASON,
+                    reason: partial_skip_reason,
                     is_partial: true,
                 });
                 continue;
@@ -609,6 +624,11 @@ mod tests {
         assert_eq!(skipped.len(), 1);
         assert!(skipped[0].is_partial);
         assert_eq!(skipped[0].reason, SKIP_PARTIAL_SCAN_REASON);
+        let (_, del_partial_skipped) =
+            collect_delete_targets(&rust_target, &partial_entry, &groups);
+        assert_eq!(del_partial_skipped.len(), 1);
+        assert!(del_partial_skipped[0].is_partial);
+        assert_eq!(del_partial_skipped[0].reason, SKIP_PARTIAL_DELETE_REASON);
     }
 
     #[test]

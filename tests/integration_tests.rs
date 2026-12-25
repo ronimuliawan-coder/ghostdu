@@ -1990,7 +1990,25 @@ fn cli_delete_enforces_yes_skips_trash_and_deletes_verified_targets() {
         .output()
         .unwrap();
     assert_eq!(partial.status.code(), Some(3));
+    let partial_val: serde_json::Value = serde_json::from_slice(&partial.stdout).unwrap();
+    assert_eq!(
+        partial_val["skipped"][0]["reason"],
+        ghostdu::ops::plan::SKIP_PARTIAL_DELETE_REASON
+    );
     assert!(partial_target.exists());
+
+    // Even when zero cleanable targets exist, --depth 0 marks the root
+    // incomplete so unattended --delete --yes and --trash --yes must exit 3.
+    let plain_dir = tempfile::tempdir().unwrap();
+    fs::write(plain_dir.path().join("note.txt"), "keep").unwrap();
+    for flag in ["--delete", "--trash"] {
+        let truncated = Command::new(bin)
+            .args([flag, "--yes", "--depth", "0", "--json"])
+            .arg(plain_dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(truncated.status.code(), Some(3), "flag={flag}");
+    }
 
     let executed = Command::new(bin)
         .args(["--delete", "--yes", "--json"])
