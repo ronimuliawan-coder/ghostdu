@@ -30,7 +30,7 @@ Every payload contains:
 | --- | --- | --- |
 | `schema_version` | `integer` | Always `1` for this contract |
 | `tool_version` | `string` | `ghostdu` crate version (`CARGO_PKG_VERSION`) |
-| `mode` | `string` | One of `summary`, `plan`, `trash`, `delete`, `btrfs_qgroups`, `btrfs_extents` |
+| `mode` | `string` | One of `summary`, `plan`, `trash`, `delete`, `btrfs_qgroups`, `btrfs_extents`, or `diff` (error payloads only) |
 
 ## Exit Codes
 
@@ -136,7 +136,7 @@ with an explicit reason.
 | `path_bytes` | `number[]` (optional) | Raw bytes when non-UTF-8 |
 | `subvolume` | `object` | `{ treeid, name, parent_id, generation }` |
 | `status` | `object` | `{ is_enabled, is_inconsistent, is_simple_mode }` |
-| `entries` | `object[]` | Array of `{ qgroupid, id, level, subvol_id, referenced_bytes, exclusive_bytes, shared_bytes }` (`shared_bytes` is `integer \| null`; `null` in `squota` mode) |
+| `entries` | `object[]` | Array of `{ qgroupid, id, level, subvol_id, referenced_bytes, exclusive_bytes, shared_bytes }` (`subvol_id` is `integer \| null`, `null` for `level > 0`; `shared_bytes` is `integer \| null`, `null` in `squota` mode) |
 
 ### 6. `btrfs_extents` (`ghostdu --btrfs-extents --json [PATH]`)
 

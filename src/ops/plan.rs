@@ -179,7 +179,7 @@ pub fn collect_cleanable_groups_with_options(
                         category,
                         display: node_path.to_string_lossy().into_owned(),
                         targets: vec![node_path],
-                        size: node.disk_usage,
+                        size: node.reclaimable,
                         trash_only_delete: trash_only,
                         is_complete: node.is_complete,
                         unattended_skip_reason: skip_reason,
@@ -202,7 +202,7 @@ pub fn collect_cleanable_groups_with_options(
                             all_complete: true,
                         });
                     entry.files.push(node_path.to_path_buf());
-                    entry.size = entry.size.saturating_add(node.disk_usage);
+                    entry.size = entry.size.saturating_add(node.reclaimable);
                     entry.trash_only |= trash_only;
                     entry.all_complete &= node.is_complete;
                     return;
@@ -454,11 +454,14 @@ mod tests {
             DeleteSafety::Safe,
         );
         chrome.disk_usage = 500;
+        chrome.reclaimable = 500;
         let mut pip = FileEntry::new_dir("pip", 1, 4, GhostKind::BuildCache, DeleteSafety::Safe);
         pip.disk_usage = u64::MAX;
+        pip.reclaimable = u64::MAX;
         let mut target =
             FileEntry::new_dir("target", 1, 5, GhostKind::BuildCache, DeleteSafety::Safe);
         target.disk_usage = 10;
+        target.reclaimable = 10;
         cache.children.extend([chrome, pip, target]);
 
         // Trash container must descend and mark rows trash_only_delete.
@@ -466,6 +469,7 @@ mod tests {
         let mut trash_files =
             FileEntry::new_dir("files", 1, 7, GhostKind::Trash, DeleteSafety::Safe);
         trash_files.disk_usage = 200;
+        trash_files.reclaimable = 200;
         trash.children.push(trash_files);
 
         // Loose safe files group by parent and sort target paths.
@@ -636,6 +640,7 @@ mod tests {
         let mut target =
             FileEntry::new_dir("target", 1, 1, GhostKind::BuildCache, DeleteSafety::Safe);
         target.disk_usage = 4096;
+        target.reclaimable = 4096;
         target.is_complete = false;
         // Root excluded when include_root is false, emitted when true.
         let excluded_root = collect_cleanable_groups(Path::new("/proj/target"), &target);
@@ -702,5 +707,41 @@ mod tests {
         assert_eq!(groups[3].items.len(), 1);
         // Keeping FileEntry compact inside the existing 128-byte footprint.
         assert_eq!(std::mem::size_of::<FileEntry>(), 128);
+    }
+
+    #[test]
+    fn hardlinked_entries_report_zero_reclaimable_size() {
+        let mut root = FileEntry::new_dir("alice", 1, 1, GhostKind::None, DeleteSafety::UserData);
+
+        let mut dir_unit = FileEntry::new_dir(
+            "cache-dir",
+            1,
+            2,
+            GhostKind::PackageCache,
+            DeleteSafety::Safe,
+        );
+        dir_unit.disk_usage = 4096;
+        dir_unit.reclaimable = 0;
+
+        let mut linked_log = FileEntry::new_file(
+            "shared.log",
+            1024,
+            1024,
+            false,
+            1,
+            3,
+            GhostKind::LogFiles,
+            DeleteSafety::Safe,
+        );
+        linked_log.reclaimable = 0;
+
+        root.children.extend([dir_unit, linked_log]);
+        let groups = collect_cleanable_groups(Path::new("/home/alice"), &root);
+        assert_eq!(groups[1].items.len(), 1);
+        assert_eq!(groups[1].items[0].size, 0);
+        assert_eq!(groups[1].total_size, 0);
+        assert_eq!(groups[3].items.len(), 1);
+        assert_eq!(groups[3].items[0].size, 0);
+        assert_eq!(groups[3].total_size, 0);
     }
 }
