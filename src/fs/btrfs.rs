@@ -1,11 +1,13 @@
-//! Btrfs CoW extent insight (Feature 4b): report how much of a file's data is
-//! shared with other files (snapshots, reflinks) versus exclusive to it, so
-//! users know whether deleting the file actually reclaims blocks.
+//! Btrfs CoW extent insight (Feature 4b):
+//! - Per-file extent sharing via `FS_IOC_FIEMAP` (unprivileged, `--cow`).
+//! - Subvolume-level exclusive vs shared space accounting via
+//!   `BTRFS_IOC_GET_SUBVOL_INFO` and `BTRFS_IOC_TREE_SEARCH` on the quota tree
+//!   (`CAP_SYS_ADMIN`-gated, `--btrfs-qgroups`).
 //!
-//! The kernel reports per-extent sharing through `FS_IOC_FIEMAP`, which needs
-//! no privileges. qgroup queries and extent-tree walking (which need root)
-//! are deliberately out of scope.
+//! Full extent-tree backref walking (`BTRFS_EXTENT_TREE_OBJECTID`) is
+//! deliberately out of scope.
 
+use std::fmt;
 use std::io;
 use std::path::Path;
 
@@ -218,6 +220,451 @@ fn sum_extents(extents: &[FiemapExtent]) -> (u64, u64) {
         }
     }
     (shared, exclusive)
+}
+
+/// `BTRFS_IOC_TREE_SEARCH`: `_IOWR('B', 17, struct btrfs_ioctl_search_args)`.
+const BTRFS_IOC_TREE_SEARCH: libc::c_ulong = 0xD000_9411;
+/// `BTRFS_IOC_GET_SUBVOL_INFO`: `_IOR('B', 60, struct btrfs_ioctl_get_subvol_info_args)`.
+const BTRFS_IOC_GET_SUBVOL_INFO: libc::c_ulong = 0x81F8_943C;
+/// `BTRFS_QUOTA_TREE_OBJECTID` from `linux/btrfs_tree.h`.
+const BTRFS_QUOTA_TREE_OBJECTID: u64 = 8;
+/// `BTRFS_QGROUP_STATUS_KEY` from `linux/btrfs_tree.h`.
+const BTRFS_QGROUP_STATUS_KEY: u32 = 240;
+/// `BTRFS_QGROUP_INFO_KEY` from `linux/btrfs_tree.h`.
+const BTRFS_QGROUP_INFO_KEY: u32 = 242;
+/// `BTRFS_SEARCH_ARGS_BUFSIZE` (`4096 - sizeof(btrfs_ioctl_search_key)`).
+const BTRFS_SEARCH_ARGS_BUFSIZE: usize = 3992;
+/// `BTRFS_VOL_NAME_MAX` from `linux/btrfs.h`.
+const BTRFS_VOL_NAME_MAX: usize = 255;
+/// `BTRFS_UUID_SIZE` from `linux/btrfs.h`.
+const BTRFS_UUID_SIZE: usize = 16;
+/// `BTRFS_QGROUP_STATUS_FLAG_ON` from `linux/btrfs_tree.h`.
+const BTRFS_QGROUP_STATUS_FLAG_ON: u64 = 1;
+/// `BTRFS_QGROUP_STATUS_FLAG_INCONSISTENT` from `linux/btrfs_tree.h`.
+const BTRFS_QGROUP_STATUS_FLAG_INCONSISTENT: u64 = 4;
+/// `BTRFS_QGROUP_STATUS_FLAG_SIMPLE_MODE` from `linux/btrfs_tree.h`.
+const BTRFS_QGROUP_STATUS_FLAG_SIMPLE_MODE: u64 = 8;
+/// Upper bound on `BTRFS_IOC_TREE_SEARCH` iterations per qgroup query.
+#[cfg(not(tarpaulin_include))]
+const MAX_QGROUP_SEARCH_BATCHES: usize = 256;
+
+/// `struct btrfs_ioctl_search_key` from `linux/btrfs.h` (104 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BtrfsSearchKey {
+    tree_id: u64,
+    min_objectid: u64,
+    max_objectid: u64,
+    min_offset: u64,
+    max_offset: u64,
+    min_transid: u64,
+    max_transid: u64,
+    min_type: u32,
+    max_type: u32,
+    nr_items: u32,
+    unused: u32,
+    unused1: u64,
+    unused2: u64,
+    unused3: u64,
+    unused4: u64,
+}
+
+/// `struct btrfs_ioctl_search_args` from `linux/btrfs.h` (4096 bytes).
+#[repr(C)]
+struct BtrfsSearchArgs {
+    key: BtrfsSearchKey,
+    buf: [u8; BTRFS_SEARCH_ARGS_BUFSIZE],
+}
+
+/// `struct btrfs_ioctl_timespec` from `linux/btrfs.h` (16 bytes with padding).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct BtrfsIoctlTimespec {
+    sec: u64,
+    nsec: u32,
+}
+
+/// `struct btrfs_ioctl_get_subvol_info_args` from `linux/btrfs.h` (504 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct BtrfsSubvolInfoArgs {
+    treeid: u64,
+    name: [u8; BTRFS_VOL_NAME_MAX + 1],
+    parent_id: u64,
+    dirid: u64,
+    generation: u64,
+    flags: u64,
+    uuid: [u8; BTRFS_UUID_SIZE],
+    parent_uuid: [u8; BTRFS_UUID_SIZE],
+    received_uuid: [u8; BTRFS_UUID_SIZE],
+    ctransid: u64,
+    otransid: u64,
+    stransid: u64,
+    rtransid: u64,
+    ctime: BtrfsIoctlTimespec,
+    otime: BtrfsIoctlTimespec,
+    stime: BtrfsIoctlTimespec,
+    rtime: BtrfsIoctlTimespec,
+    reserved: [u64; 8],
+}
+
+const _: () = assert!(std::mem::size_of::<BtrfsSearchKey>() == 104);
+const _: () = assert!(std::mem::size_of::<BtrfsSearchArgs>() == 4096);
+const _: () = assert!(std::mem::offset_of!(BtrfsSearchArgs, buf) == 104);
+const _: () = assert!(std::mem::size_of::<BtrfsIoctlTimespec>() == 16);
+const _: () = assert!(std::mem::size_of::<BtrfsSubvolInfoArgs>() == 504);
+const _: () = assert!(std::mem::offset_of!(BtrfsSubvolInfoArgs, name) == 8);
+const _: () = assert!(std::mem::offset_of!(BtrfsSubvolInfoArgs, parent_id) == 264);
+const _: () = assert!(std::mem::offset_of!(BtrfsSubvolInfoArgs, uuid) == 296);
+const _: () = assert!(std::mem::offset_of!(BtrfsSubvolInfoArgs, ctransid) == 344);
+const _: () = assert!(std::mem::offset_of!(BtrfsSubvolInfoArgs, ctime) == 376);
+const _: () = assert!(std::mem::offset_of!(BtrfsSubvolInfoArgs, reserved) == 440);
+
+/// Decoded header from `btrfs_ioctl_search_args::buf` (32 bytes, unaligned-safe).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SearchHeader {
+    transid: u64,
+    objectid: u64,
+    offset: u64,
+    item_type: u32,
+    len: u32,
+}
+
+/// Decoded `btrfs_qgroup_status_item` flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QgroupStatus {
+    pub is_enabled: bool,
+    pub is_inconsistent: bool,
+    pub is_simple_mode: bool,
+}
+
+/// Subvolume metadata from `BTRFS_IOC_GET_SUBVOL_INFO`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubvolInfo {
+    pub treeid: u64,
+    pub name: String,
+    pub parent_id: u64,
+    pub generation: u64,
+}
+
+/// One qgroup accounting row from `BTRFS_QGROUP_INFO_KEY`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QgroupEntry {
+    pub qgroupid: u64,
+    pub level: u16,
+    pub subvol_id: u64,
+    pub referenced_bytes: u64,
+    pub exclusive_bytes: u64,
+    pub shared_bytes: u64,
+}
+
+/// Combined Btrfs subvolume and qgroup accounting report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QgroupReport {
+    pub subvol: SubvolInfo,
+    pub status: QgroupStatus,
+    pub entries: Vec<QgroupEntry>,
+}
+
+/// Failure modes for privileged Btrfs qgroup queries.
+#[derive(Debug)]
+pub enum BtrfsQgroupError {
+    NotBtrfs,
+    PermissionDenied,
+    QuotasDisabled,
+    Io(io::Error),
+}
+
+impl fmt::Display for BtrfsQgroupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotBtrfs => write!(f, "Path is not on a Btrfs filesystem"),
+            Self::PermissionDenied => write!(
+                f,
+                "Root or CAP_SYS_ADMIN privilege is required to query Btrfs qgroups"
+            ),
+            Self::QuotasDisabled => {
+                write!(f, "Btrfs quotas (qgroups) are disabled on this filesystem")
+            }
+            Self::Io(err) => write!(f, "Btrfs qgroup query failed: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for BtrfsQgroupError {}
+
+/// Formats a packed Btrfs qgroupid as `<level>/<id>`.
+pub fn format_qgroup_id(qgroupid: u64) -> String {
+    let level = qgroupid >> 48;
+    let id = qgroupid & ((1u64 << 48) - 1);
+    format!("{level}/{id}")
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
+    let slice = bytes.get(offset..offset + 8)?;
+    Some(u64::from_le_bytes(slice.try_into().ok()?))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes(slice.try_into().ok()?))
+}
+
+fn decode_search_header(bytes: &[u8]) -> Option<SearchHeader> {
+    Some(SearchHeader {
+        transid: read_u64_le(bytes, 0)?,
+        objectid: read_u64_le(bytes, 8)?,
+        offset: read_u64_le(bytes, 16)?,
+        item_type: read_u32_le(bytes, 24)?,
+        len: read_u32_le(bytes, 28)?,
+    })
+}
+
+/// Decodes `btrfs_qgroup_status_item` (accepts both legacy 32-byte and modern
+/// 40-byte items containing `enable_gen`).
+fn decode_qgroup_status(payload: &[u8]) -> Option<QgroupStatus> {
+    if payload.len() < 32 {
+        return None;
+    }
+    let flags = read_u64_le(payload, 16)?;
+    Some(QgroupStatus {
+        is_enabled: flags & BTRFS_QGROUP_STATUS_FLAG_ON != 0,
+        is_inconsistent: flags & BTRFS_QGROUP_STATUS_FLAG_INCONSISTENT != 0,
+        is_simple_mode: flags & BTRFS_QGROUP_STATUS_FLAG_SIMPLE_MODE != 0,
+    })
+}
+
+/// Decodes `btrfs_qgroup_info_item` (40 bytes: generation, rfer, rfer_cmpr,
+/// excl, excl_cmpr) for one qgroupid key offset.
+fn decode_qgroup_info(qgroupid: u64, payload: &[u8]) -> Option<QgroupEntry> {
+    if payload.len() < 40 {
+        return None;
+    }
+    let referenced_bytes = read_u64_le(payload, 8)?;
+    let exclusive_bytes = read_u64_le(payload, 24)?;
+    let level = (qgroupid >> 48) as u16;
+    let subvol_id = qgroupid & ((1u64 << 48) - 1);
+    Some(QgroupEntry {
+        qgroupid,
+        level,
+        subvol_id,
+        referenced_bytes,
+        exclusive_bytes,
+        shared_bytes: referenced_bytes.saturating_sub(exclusive_bytes),
+    })
+}
+
+/// Decodes a NUL-terminated Btrfs subvolume name buffer lossily.
+fn decode_subvol_name(raw: &[u8]) -> String {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    String::from_utf8_lossy(&raw[..end]).into_owned()
+}
+
+/// Parses `nr_items` packed `(btrfs_ioctl_search_header, payload)` entries from
+/// a `BTRFS_IOC_TREE_SEARCH` buffer without assuming alignment.
+fn parse_qgroup_search_buffer(
+    buf: &[u8],
+    nr_items: u32,
+) -> (Vec<(SearchHeader, &[u8])>, Option<SearchHeader>) {
+    let mut items = Vec::with_capacity(nr_items as usize);
+    let mut cursor = 0usize;
+    let mut last_header = None;
+    for _ in 0..nr_items {
+        let Some(header_bytes) = buf.get(cursor..cursor + 32) else {
+            break;
+        };
+        let Some(header) = decode_search_header(header_bytes) else {
+            break;
+        };
+        cursor += 32;
+        let Some(end) = cursor.checked_add(header.len as usize) else {
+            break;
+        };
+        let Some(payload) = buf.get(cursor..end) else {
+            break;
+        };
+        cursor = end;
+        last_header = Some(header);
+        items.push((header, payload));
+    }
+    (items, last_header)
+}
+
+/// Advances a `BTRFS_IOC_TREE_SEARCH` key strictly past `last` to paginate
+/// through the quota tree without repeating keys.
+fn advance_search_key(key: &mut BtrfsSearchKey, last: SearchHeader) -> bool {
+    if last.offset < u64::MAX {
+        key.min_objectid = last.objectid;
+        key.min_type = last.item_type;
+        key.min_offset = last.offset + 1;
+        true
+    } else if last.item_type < u32::MAX {
+        key.min_objectid = last.objectid;
+        key.min_type = last.item_type + 1;
+        key.min_offset = 0;
+        true
+    } else if last.objectid < u64::MAX {
+        key.min_objectid = last.objectid + 1;
+        key.min_type = 0;
+        key.min_offset = 0;
+        true
+    } else {
+        false
+    }
+}
+
+/// Maps kernel errnos from Btrfs quota-tree ioctls to clear operator errors.
+fn map_qgroup_error(err: io::Error) -> BtrfsQgroupError {
+    match err.raw_os_error() {
+        Some(libc::EPERM | libc::EACCES) => BtrfsQgroupError::PermissionDenied,
+        Some(libc::ENOENT | libc::ENODATA) => BtrfsQgroupError::QuotasDisabled,
+        Some(libc::ENOTTY | libc::EOPNOTSUPP) => BtrfsQgroupError::NotBtrfs,
+        _ => BtrfsQgroupError::Io(err),
+    }
+}
+
+#[cfg(not(tarpaulin_include))]
+fn open_btrfs_dir(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
+    let cpath = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interior NUL"))?;
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+#[cfg(not(tarpaulin_include))]
+fn query_subvol_info_fd(file: &std::fs::File) -> Result<SubvolInfo, BtrfsQgroupError> {
+    use std::os::unix::io::AsRawFd;
+    let mut args = std::mem::MaybeUninit::<BtrfsSubvolInfoArgs>::zeroed();
+    let ret = unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            BTRFS_IOC_GET_SUBVOL_INFO,
+            args.as_mut_ptr(),
+        )
+    };
+    if ret < 0 {
+        return Err(map_qgroup_error(io::Error::last_os_error()));
+    }
+    // SAFETY: `BTRFS_IOC_GET_SUBVOL_INFO` initializes all fields on success.
+    let info = unsafe { args.assume_init() };
+    Ok(SubvolInfo {
+        treeid: info.treeid,
+        name: decode_subvol_name(&info.name),
+        parent_id: info.parent_id,
+        generation: info.generation,
+    })
+}
+
+#[cfg(not(tarpaulin_include))]
+type SearchBatch = (Vec<(SearchHeader, Vec<u8>)>, Option<SearchHeader>);
+
+#[cfg(not(tarpaulin_include))]
+fn tree_search_quota_fd(
+    file: &std::fs::File,
+    key: &mut BtrfsSearchKey,
+) -> Result<SearchBatch, BtrfsQgroupError> {
+    use std::os::unix::io::AsRawFd;
+    let mut args = BtrfsSearchArgs {
+        key: *key,
+        buf: [0u8; BTRFS_SEARCH_ARGS_BUFSIZE],
+    };
+    let fd = file.as_raw_fd();
+    let ptr = &mut args as *mut BtrfsSearchArgs;
+    retry_on_interrupted(|| {
+        let ret = unsafe { libc::ioctl(fd, BTRFS_IOC_TREE_SEARCH, ptr) };
+        if ret < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(ret)
+        }
+    })
+    .map_err(map_qgroup_error)?;
+    let (items, last) = parse_qgroup_search_buffer(&args.buf, args.key.nr_items);
+    let owned = items
+        .into_iter()
+        .map(|(header, payload)| (header, payload.to_vec()))
+        .collect();
+    Ok((owned, last))
+}
+
+/// Query Btrfs subvolume metadata and qgroup (`rfer` / `excl` / `shared`)
+/// accounting for `path`. Requires `CAP_SYS_ADMIN` (typically root) and
+/// enabled Btrfs quotas (`btrfs quota enable`).
+#[cfg(not(tarpaulin_include))]
+pub fn query_btrfs_qgroups(path: &Path) -> Result<QgroupReport, BtrfsQgroupError> {
+    if !is_btrfs(path) {
+        return Err(BtrfsQgroupError::NotBtrfs);
+    }
+    let dir = open_btrfs_dir(path).map_err(map_qgroup_error)?;
+    let subvol = query_subvol_info_fd(&dir)?;
+
+    let mut status_key = BtrfsSearchKey {
+        tree_id: BTRFS_QUOTA_TREE_OBJECTID,
+        min_objectid: 0,
+        max_objectid: 0,
+        min_type: BTRFS_QGROUP_STATUS_KEY,
+        max_type: BTRFS_QGROUP_STATUS_KEY,
+        min_offset: 0,
+        max_offset: 0,
+        min_transid: 0,
+        max_transid: u64::MAX,
+        nr_items: 1,
+        ..Default::default()
+    };
+    let (status_items, _) = tree_search_quota_fd(&dir, &mut status_key)?;
+    let status = status_items
+        .into_iter()
+        .find_map(|(_, payload)| decode_qgroup_status(&payload))
+        .ok_or(BtrfsQgroupError::QuotasDisabled)?;
+    if !status.is_enabled {
+        return Err(BtrfsQgroupError::QuotasDisabled);
+    }
+
+    let mut info_key = BtrfsSearchKey {
+        tree_id: BTRFS_QUOTA_TREE_OBJECTID,
+        min_objectid: 0,
+        max_objectid: 0,
+        min_type: BTRFS_QGROUP_INFO_KEY,
+        max_type: BTRFS_QGROUP_INFO_KEY,
+        min_offset: 0,
+        max_offset: u64::MAX,
+        min_transid: 0,
+        max_transid: u64::MAX,
+        nr_items: 128,
+        ..Default::default()
+    };
+    let mut entries = Vec::new();
+    for _ in 0..MAX_QGROUP_SEARCH_BATCHES {
+        let (items, last) = tree_search_quota_fd(&dir, &mut info_key)?;
+        if items.is_empty() {
+            break;
+        }
+        for (header, payload) in items {
+            if let Some(entry) = decode_qgroup_info(header.offset, &payload) {
+                entries.push(entry);
+            }
+        }
+        match last {
+            Some(header) if advance_search_key(&mut info_key, header) => {}
+            _ => break,
+        }
+    }
+    entries.sort_by_key(|entry| (entry.level, entry.subvol_id));
+    Ok(QgroupReport {
+        subvol,
+        status,
+        entries,
+    })
 }
 
 #[cfg(test)]
@@ -434,5 +881,179 @@ mod tests {
         let (shared, _) = extent_sharing(&a).unwrap();
         assert!(shared > 0, "reflinked extent must report shared");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn push_le64(out: &mut Vec<u8>, v: u64) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn push_le32(out: &mut Vec<u8>, v: u32) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[test]
+    fn qgroup_decoders_handle_headers_status_info_names_and_truncation() {
+        assert_eq!(format_qgroup_id(256), "0/256");
+        assert_eq!(format_qgroup_id((1u64 << 48) | 5), "1/5");
+        assert_eq!(decode_subvol_name(b"@home\0ignored"), "@home");
+        assert_eq!(decode_subvol_name(b"no-nul"), "no-nul");
+
+        // Legacy 32-byte status item (pre-simple-quota kernels) and modern 40-byte item.
+        let mut status = Vec::new();
+        push_le64(&mut status, 1); // version
+        push_le64(&mut status, 99); // generation
+        push_le64(
+            &mut status,
+            BTRFS_QGROUP_STATUS_FLAG_ON
+                | BTRFS_QGROUP_STATUS_FLAG_INCONSISTENT
+                | BTRFS_QGROUP_STATUS_FLAG_SIMPLE_MODE,
+        );
+        push_le64(&mut status, 0); // rescan
+        assert_eq!(
+            decode_qgroup_status(&status),
+            Some(QgroupStatus {
+                is_enabled: true,
+                is_inconsistent: true,
+                is_simple_mode: true,
+            })
+        );
+        assert_eq!(decode_qgroup_status(&status[..16]), None);
+
+        // qgroup info item: rfer=1000, excl=600 => shared=400; excl>rfer saturates shared to 0.
+        let mut info = Vec::new();
+        push_le64(&mut info, 42); // generation
+        push_le64(&mut info, 1000); // rfer
+        push_le64(&mut info, 800); // rfer_cmpr
+        push_le64(&mut info, 600); // excl
+        push_le64(&mut info, 500); // excl_cmpr
+        assert_eq!(
+            decode_qgroup_info((1u64 << 48) | 256, &info),
+            Some(QgroupEntry {
+                qgroupid: (1u64 << 48) | 256,
+                level: 1,
+                subvol_id: 256,
+                referenced_bytes: 1000,
+                exclusive_bytes: 600,
+                shared_bytes: 400,
+            })
+        );
+        assert_eq!(decode_qgroup_info(256, &info[..39]), None);
+
+        // Packed search buffer with two items and truncated trailing header/payload.
+        let mut buf = Vec::new();
+        // Item 1
+        push_le64(&mut buf, 10);
+        push_le64(&mut buf, 0);
+        push_le64(&mut buf, 256);
+        push_le32(&mut buf, BTRFS_QGROUP_INFO_KEY);
+        push_le32(&mut buf, info.len() as u32);
+        buf.extend_from_slice(&info);
+        // Item 2 (truncated payload stops safely)
+        push_le64(&mut buf, 11);
+        push_le64(&mut buf, 0);
+        push_le64(&mut buf, 257);
+        push_le32(&mut buf, BTRFS_QGROUP_INFO_KEY);
+        push_le32(&mut buf, 40);
+        buf.extend_from_slice(&info[..4]);
+        let (parsed, last) = parse_qgroup_search_buffer(&buf, 3);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(last.unwrap().offset, 256);
+        assert_eq!(parse_qgroup_search_buffer(&buf[..10], 1).0.len(), 0);
+        // Overflowing header len terminates safely.
+        let mut overflow = Vec::new();
+        push_le64(&mut overflow, 1);
+        push_le64(&mut overflow, 0);
+        push_le64(&mut overflow, 256);
+        push_le32(&mut overflow, BTRFS_QGROUP_INFO_KEY);
+        push_le32(&mut overflow, u32::MAX);
+        assert!(parse_qgroup_search_buffer(&overflow, 1).0.is_empty());
+        assert_eq!(decode_search_header(&[0u8; 4]), None);
+    }
+
+    #[test]
+    fn search_key_pagination_and_error_mapping() {
+        let mut key = BtrfsSearchKey::default();
+        assert!(advance_search_key(
+            &mut key,
+            SearchHeader {
+                transid: 0,
+                objectid: 0,
+                offset: 256,
+                item_type: BTRFS_QGROUP_INFO_KEY,
+                len: 40,
+            }
+        ));
+        assert_eq!(
+            (key.min_objectid, key.min_type, key.min_offset),
+            (0, 242, 257)
+        );
+        assert!(advance_search_key(
+            &mut key,
+            SearchHeader {
+                transid: 0,
+                objectid: 0,
+                offset: u64::MAX,
+                item_type: BTRFS_QGROUP_INFO_KEY,
+                len: 40,
+            }
+        ));
+        assert_eq!(
+            (key.min_objectid, key.min_type, key.min_offset),
+            (0, 243, 0)
+        );
+        assert!(advance_search_key(
+            &mut key,
+            SearchHeader {
+                transid: 0,
+                objectid: 0,
+                offset: u64::MAX,
+                item_type: u32::MAX,
+                len: 40,
+            }
+        ));
+        assert_eq!((key.min_objectid, key.min_type, key.min_offset), (1, 0, 0));
+        assert!(!advance_search_key(
+            &mut key,
+            SearchHeader {
+                transid: 0,
+                objectid: u64::MAX,
+                offset: u64::MAX,
+                item_type: u32::MAX,
+                len: 40,
+            }
+        ));
+
+        for (errno, expected_substr) in [
+            (libc::EPERM, "CAP_SYS_ADMIN"),
+            (libc::EACCES, "CAP_SYS_ADMIN"),
+            (libc::ENOENT, "disabled"),
+            (libc::ENODATA, "disabled"),
+            (libc::ENOTTY, "not on a Btrfs"),
+            (libc::EOPNOTSUPP, "not on a Btrfs"),
+            (libc::EIO, "query failed"),
+        ] {
+            let err = map_qgroup_error(io::Error::from_raw_os_error(errno));
+            assert!(err.to_string().contains(expected_substr), "{err}");
+        }
+    }
+
+    #[cfg(not(tarpaulin_include))]
+    #[test]
+    fn query_btrfs_qgroups_rejects_non_btrfs_and_handles_unprivileged_btrfs() {
+        assert!(matches!(
+            query_btrfs_qgroups(Path::new("/proc")),
+            Err(BtrfsQgroupError::NotBtrfs)
+        ));
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        if is_btrfs(dir) {
+            // Unprivileged callers must get PermissionDenied; root callers get
+            // QuotasDisabled or a valid report without panicking.
+            let res = query_btrfs_qgroups(dir);
+            if unsafe { libc::geteuid() } != 0 {
+                assert!(matches!(res, Err(BtrfsQgroupError::PermissionDenied)));
+            } else {
+                assert!(matches!(res, Ok(_) | Err(BtrfsQgroupError::QuotasDisabled)));
+            }
+        }
     }
 }

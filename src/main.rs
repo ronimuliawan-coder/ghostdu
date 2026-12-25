@@ -79,6 +79,10 @@ struct Cli {
     #[arg(long)]
     cow: bool,
 
+    /// Query Btrfs subvolume and qgroup exclusive/shared space (requires CAP_SYS_ADMIN and enabled quotas)
+    #[arg(long, conflicts_with_all = ["export", "import"])]
+    btrfs_qgroups: bool,
+
     /// Initial sort order
     #[arg(long, value_enum, value_name = "MODE")]
     sort: Option<SortArg>,
@@ -172,8 +176,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         max_depth: cli.depth,
     };
 
-    if cli.command.is_some() && (cli.export.is_some() || cli.import.is_some()) {
-        return Err("Cannot combine diff with --export or --import".into());
+    if cli.command.is_some() && (cli.export.is_some() || cli.import.is_some() || cli.btrfs_qgroups)
+    {
+        return Err("Cannot combine diff with --export, --import, or --btrfs-qgroups".into());
     }
 
     if let Some(Commands::Diff { before, after }) = &cli.command {
@@ -186,6 +191,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(ref export_file) = cli.export {
         return export_scan(target_path, &scan_options, export_file);
+    }
+
+    if cli.btrfs_qgroups {
+        return run_btrfs_qgroups(&target_path);
     }
 
     // Auto-detect non-interactive terminal (e.g. piped or redirected)
@@ -980,6 +989,68 @@ fn format_ghost_section(deleted_open: &[ghostdu::ghost::DeletedOpenFile]) -> Str
     out
 }
 
+fn format_btrfs_qgroups_text(
+    path: &std::path::Path,
+    report: &ghostdu::fs::btrfs::QgroupReport,
+) -> String {
+    let mut out = String::new();
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out.push_str(&format!(
+        "  ⛁ BTRFS SUBVOLUME & QGROUP ACCOUNTING: {}\n",
+        sanitize_control_chars(&path.to_string_lossy())
+    ));
+    out.push_str(&format!(
+        "  Subvolume: {} (id {}, parent {}, gen {})\n",
+        sanitize_control_chars(&report.subvol.name),
+        report.subvol.treeid,
+        report.subvol.parent_id,
+        report.subvol.generation,
+    ));
+    if report.status.is_inconsistent {
+        out.push_str(
+            "  ⚠ Qgroup accounting marked INCONSISTENT — run 'btrfs quota rescan' before trusting totals\n",
+        );
+    }
+    if report.status.is_simple_mode {
+        out.push_str("  Mode: simple quotas (squota)\n");
+    }
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out.push_str(&format!(
+        "  {:<12} {:<12} {:<12} {:<12}\n",
+        "QGROUP", "REFERENCED", "EXCLUSIVE", "SHARED"
+    ));
+    if report.entries.is_empty() {
+        out.push_str("  No qgroup entries reported.\n");
+    } else {
+        for entry in &report.entries {
+            let marker = if entry.level == 0 && entry.subvol_id == report.subvol.treeid {
+                " *"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "  {:<12} {:<12} {:<12} {:<12}{marker}\n",
+                ghostdu::fs::btrfs::format_qgroup_id(entry.qgroupid),
+                format_size(entry.referenced_bytes),
+                format_size(entry.exclusive_bytes),
+                format_size(entry.shared_bytes),
+            ));
+        }
+    }
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out
+}
+
+#[cfg(not(tarpaulin_include))]
+fn run_btrfs_qgroups(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    let report = ghostdu::fs::btrfs::query_btrfs_qgroups(path)?;
+    print!("{}", format_btrfs_qgroups_text(path, &report));
+    Ok(())
+}
+
 fn run_headless_summary(
     target_path: PathBuf,
     scan_options: &ScannerOptions,
@@ -1178,6 +1249,77 @@ mod cli_tests {
             "ghostdu", "--import", "a.json", "diff", "b.json", "c.json"
         ]))
         .is_err());
+        assert!(Cli::try_parse_from(["ghostdu", "--btrfs-qgroups", "--export", "a.json"]).is_err());
+        assert!(Cli::try_parse_from(["ghostdu", "--btrfs-qgroups", "--import", "a.json"]).is_err());
+        assert!(run(parse(&[
+            "ghostdu",
+            "--btrfs-qgroups",
+            "diff",
+            "b.json",
+            "c.json"
+        ]))
+        .is_err());
+        assert!(parse(&["ghostdu", "--btrfs-qgroups"]).btrfs_qgroups);
+        // Non-Btrfs path fails closed deterministically on any runner without root.
+        let err = run(parse(&["ghostdu", "--btrfs-qgroups", "/proc"])).unwrap_err();
+        assert!(err.to_string().contains("not on a Btrfs"), "{err}");
+    }
+
+    #[test]
+    fn btrfs_qgroups_formatter_covers_status_markers_and_empty_rows() {
+        use ghostdu::fs::btrfs::{QgroupEntry, QgroupReport, QgroupStatus, SubvolInfo};
+        let empty = QgroupReport {
+            subvol: SubvolInfo {
+                treeid: 256,
+                name: "@home\u{1b}!".to_string(),
+                parent_id: 5,
+                generation: 100,
+            },
+            status: QgroupStatus {
+                is_enabled: true,
+                is_inconsistent: true,
+                is_simple_mode: true,
+            },
+            entries: Vec::new(),
+        };
+        let text = format_btrfs_qgroups_text(std::path::Path::new("/home"), &empty);
+        assert!(text.contains("INCONSISTENT"));
+        assert!(text.contains("simple quotas"));
+        assert!(text.contains("No qgroup entries reported."));
+        assert!(!text.contains('\u{1b}'));
+        assert!(text.contains("@home\u{241b}!"));
+
+        let populated = QgroupReport {
+            status: QgroupStatus {
+                is_enabled: true,
+                is_inconsistent: false,
+                is_simple_mode: false,
+            },
+            entries: vec![
+                QgroupEntry {
+                    qgroupid: 256,
+                    level: 0,
+                    subvol_id: 256,
+                    referenced_bytes: 2048,
+                    exclusive_bytes: 512,
+                    shared_bytes: 1536,
+                },
+                QgroupEntry {
+                    qgroupid: (1u64 << 48) | 1,
+                    level: 1,
+                    subvol_id: 1,
+                    referenced_bytes: 4096,
+                    exclusive_bytes: 1024,
+                    shared_bytes: 3072,
+                },
+            ],
+            ..empty
+        };
+        let text = format_btrfs_qgroups_text(std::path::Path::new("/home"), &populated);
+        assert!(text.contains("0/256"));
+        assert!(text.contains("1/1"));
+        assert!(text.contains(" *"));
+        assert!(!text.contains("INCONSISTENT"));
     }
 
     #[test]
@@ -1694,6 +1836,7 @@ mod pty_session_tests {
                 hide_ghost: false,
                 apparent_size: false,
                 cow: false,
+                btrfs_qgroups: false,
                 sort: None,
                 export: None,
                 import: None,
@@ -1800,6 +1943,7 @@ mod interactive_driver_tests {
                 hide_ghost: false,
                 apparent_size: false,
                 cow: false,
+                btrfs_qgroups: false,
                 sort: None,
                 export: None,
                 import: None,

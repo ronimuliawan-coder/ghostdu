@@ -188,6 +188,10 @@ ghostdu --import /tmp/before.json
 
 # Compare two snapshots (growth deltas)
 ghostdu diff /tmp/before.json /tmp/after.json
+
+# Query Btrfs subvolume and qgroup referenced/exclusive/shared bytes
+# (requires root / CAP_SYS_ADMIN and enabled Btrfs quotas)
+sudo ghostdu --btrfs-qgroups /home
 ```
 
 ---
@@ -200,7 +204,7 @@ Run the comprehensive unit and integration test suite:
 cargo test
 ```
 
-All 331 unit and integration tests (plus 2 environment-gated ignored tests) verify:
+All 335 unit and integration tests (plus 2 environment-gated ignored tests) verify:
 - Automatic virtual filesystem exclusion (`/proc`, `/sys`, `/dev`, `/run`)
 - Inode deduplication on hard links
 - Safety tier classification and system deletion guardrails

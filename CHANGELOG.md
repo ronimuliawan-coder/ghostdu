@@ -17,6 +17,10 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ### Added
 
+- Opt-in `--btrfs-qgroups` flag querying `BTRFS_IOC_GET_SUBVOL_INFO` and
+  `BTRFS_IOC_TREE_SEARCH` on the Btrfs quota tree directly in Rust to report per-subvolume
+  referenced, exclusive, and shared bytes (requires `CAP_SYS_ADMIN` and enabled quotas; degrades
+  explicitly on non-Btrfs, `EPERM`, or disabled quotas).
 - CycloneDX 1.5 JSON SBOM asset (`ghostdu-<version>.cdx.json` and `.sha256` sidecar) plus keyless
   `https://cyclonedx.org/bom` SBOM attestation for tagged release archives in
   `.github/workflows/release.yml`. (#51)
