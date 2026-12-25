@@ -1763,7 +1763,7 @@ mod key_jump_tests {
             .unwrap(),
             ClipboardOutcome::Copied
         );
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_millis(500));
 
         // 2b. Oversized (> pipe buffer) payload against a child that closes stdin
         // and exits 0 does not report Copied prematurely; the fallback gets the full payload.
@@ -2031,9 +2031,11 @@ mod key_jump_tests {
             Some("Permanent delete failed: permission denied")
         );
 
-        // 6. Multiple slow-failing helpers share one cumulative UI timeout budget:
-        // use an injected monotonic clock so recorded per-attempt remaining budgets
-        // are exact and immune to host scheduling jitter.
+        // 6. Multiple slow-failing helpers share one cumulative UI timeout budget.
+        // Inject a monotonic clock (called once for `ui_deadline`, then once per
+        // attempt before `poll_child_slot`) with generous 5 s real headroom on
+        // the fast `exit 1` helper and a 200 ms timeout on `sleep 5` so the
+        // budget decrement is asserted exactly without wall-clock sleep jitter.
         let budget_handle = fx.app.begin_clipboard_job();
         let mut observed_budgets = Vec::new();
         let base_instant = Instant::now();
@@ -2041,7 +2043,7 @@ mod key_jump_tests {
         let mut fake_now = || {
             let offset_ms = match clock_calls {
                 0 | 1 => 0,
-                _ => 250,
+                _ => 4800,
             };
             clock_calls += 1;
             base_instant + Duration::from_millis(offset_ms)
@@ -2054,7 +2056,7 @@ mod key_jump_tests {
                 ("sh", &["-c", "sleep 5; exit 1"]),
                 ("sh", &["-c", "cat > /dev/null; exit 0"]),
             ],
-            Duration::from_millis(500),
+            Duration::from_secs(5),
             Duration::from_secs(2),
             budget_handle,
             &mut fake_now,
@@ -2064,7 +2066,7 @@ mod key_jump_tests {
         assert_eq!(budget_outcome, ClipboardOutcome::Pending);
         assert_eq!(
             observed_budgets,
-            vec![Duration::from_millis(500), Duration::from_millis(250)]
+            vec![Duration::from_secs(5), Duration::from_millis(200)]
         );
         fx.app
             .apply_clipboard_start(format!("Copying {}...", target.display()));
