@@ -292,7 +292,7 @@ pub fn parse_journal_disk_usage(output: &str) -> Option<u64> {
 
 /// Runs a short-lived read-only command with a wall-clock timeout and bounded
 /// stdout capture (`MAX_CMD_OUTPUT_BYTES`), killing and reaping on timeout.
-pub(crate) fn run_command_bounded(
+pub fn run_command_bounded(
     bin: &str,
     args: &[&str],
     timeout: Duration,

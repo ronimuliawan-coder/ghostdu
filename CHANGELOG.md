@@ -17,6 +17,10 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ### Added
 
+- Low-space watch / alert mode (`--check-usage <PCT> [PATH]` with optional `--notify` via
+  bounded-timeout `notify-send`). Short-circuits with exit `0` and no scan below threshold, prints
+  top 3 safe cleanup candidates (`ops::plan`) and exits `1` at/above threshold (strictly
+  read-only), and exits `2` on invalid thresholds.
 - Read-only Btrfs snapshot space-holder listing inside the `b` / `B` Btrfs modal and text-only
   `--btrfs-snapshots` CLI flag (reuses mounted subvolume detection and qgroup exclusive/shared
   accounting when available, degrades explicitly without `CAP_SYS_ADMIN` or disabled quotas, and

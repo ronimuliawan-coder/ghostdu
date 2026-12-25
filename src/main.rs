@@ -151,6 +151,14 @@ struct Cli {
     #[arg(long, conflicts_with_all = ["export", "import", "plan", "trash", "delete", "yes", "btrfs_qgroups", "btrfs_extents", "json", "types", "stale_artifacts", "dupes", "diff_tui", "snapshot_save", "since"])]
     btrfs_snapshots: bool,
 
+    /// Check partition use%; exit 0 below threshold (no scan) or 1 at/above with top 3 safe candidates (text only; read-only)
+    #[arg(long, value_name = "PCT", conflicts_with_all = ["export", "import", "plan", "trash", "delete", "yes", "btrfs_qgroups", "btrfs_extents", "btrfs_snapshots", "json", "types", "stale_artifacts", "dupes", "diff_tui", "snapshot_save", "since"])]
+    check_usage: Option<String>,
+
+    /// Send a desktop notification via notify-send when --check-usage triggers (best effort, sanitized)
+    #[arg(long, requires = "check_usage")]
+    notify: bool,
+
     /// Project inactivity threshold in days for --stale-artifacts and Janitor (default: 90)
     #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u64).range(1..))]
     stale_days: Option<u64>,
@@ -283,13 +291,14 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             || cli.diff_tui.is_some()
             || cli.snapshot_save
             || cli.since.is_some()
-            || cli.btrfs_snapshots)
+            || cli.btrfs_snapshots
+            || cli.check_usage.is_some())
     {
         return Ok(emit_cli_error(
             cli.json,
             "diff",
             2,
-            "Cannot combine diff with --export, --import, --plan, --json, --trash, --delete, --yes, --btrfs-qgroups, --btrfs-extents, --types, --stale-artifacts, --dupes, --diff-tui, --snapshot-save, --since, or --btrfs-snapshots",
+            "Cannot combine diff with --export, --import, --plan, --json, --trash, --delete, --yes, --btrfs-qgroups, --btrfs-extents, --types, --stale-artifacts, --dupes, --diff-tui, --snapshot-save, --since, --btrfs-snapshots, or --check-usage",
         ));
     }
 
@@ -346,6 +355,16 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
     }
     if cli.btrfs_snapshots {
         return run_btrfs_snapshots(&target_path);
+    }
+    if let Some(ref threshold_spec) = cli.check_usage {
+        return run_check_usage_with(
+            &target_path,
+            &scan_options,
+            threshold_spec,
+            cli.notify,
+            "notify-send",
+            fs::query_fs_info(&target_path),
+        );
     }
 
     let effective_stale_days = cli.stale_days.unwrap_or(ghostdu::ops::DEFAULT_STALE_DAYS);
@@ -1834,6 +1853,84 @@ fn run_since_in(
     Ok(0)
 }
 
+fn parse_usage_threshold(spec: &str) -> Result<u8, String> {
+    let trimmed = spec.trim().strip_suffix('%').unwrap_or(spec.trim());
+    let pct: u8 = trimmed.parse().map_err(|_| {
+        format!("Invalid usage threshold '{spec}' (expected integer 1-100 or e.g. 85%)")
+    })?;
+    if !(1..=100).contains(&pct) {
+        return Err(format!(
+            "Usage threshold '{spec}' out of range (expected 1-100)"
+        ));
+    }
+    Ok(pct)
+}
+
+fn run_check_usage_with(
+    target_path: &std::path::Path,
+    scan_options: &ScannerOptions,
+    threshold_spec: &str,
+    notify: bool,
+    notify_bin: &str,
+    fs_info: Option<fs::FsMountInfo>,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let threshold = match parse_usage_threshold(threshold_spec) {
+        Ok(pct) => pct,
+        Err(err) => return Ok(emit_cli_error(false, "check_usage", 2, &err)),
+    };
+    let Some(info) = fs_info else {
+        return Ok(emit_cli_error(
+            false,
+            "check_usage",
+            2,
+            "Could not query filesystem usage for target path",
+        ));
+    };
+    if info.use_percent < f64::from(threshold) {
+        return Ok(0);
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let scanned = scan_directory_with_options(target_path, None, stop, scan_options.clone())?;
+    let groups = ghostdu::ops::collect_cleanable_groups(&scanned.root_path, &scanned.root);
+    let mut items: Vec<_> = groups.into_iter().flat_map(|g| g.items).collect();
+    items.sort_by_key(|item| std::cmp::Reverse(item.size));
+    items.truncate(3);
+
+    let root_lossy = scanned.root_path.to_string_lossy();
+    let headline = format!(
+        "Disk usage alert: {} is at {:.1}% (threshold {threshold}%)",
+        sanitize_control_chars(&root_lossy),
+        info.use_percent
+    );
+    println!("{headline}");
+    let mut body = String::new();
+    for (idx, item) in items.iter().enumerate() {
+        let line = format!(
+            "  {}. {} — {}",
+            idx + 1,
+            format_size(item.size),
+            sanitize_control_chars(&item.display)
+        );
+        println!("{line}");
+        body.push_str(&line);
+        body.push('\n');
+    }
+    if notify {
+        let msg = if body.is_empty() {
+            headline.clone()
+        } else {
+            format!("{headline}\n{body}")
+        };
+        let _ = ghostdu::ghost::run_command_bounded(
+            notify_bin,
+            &["ghostdu", &msg],
+            std::time::Duration::from_secs(2),
+            1024,
+        );
+    }
+    Ok(1)
+}
+
 fn run_btrfs_snapshots(target_path: &std::path::Path) -> Result<i32, Box<dyn std::error::Error>> {
     let subvols = std::fs::read("/proc/self/mountinfo")
         .map(|bytes| ghostdu::fs::scanner::parse_btrfs_subvolumes(&bytes))
@@ -1904,6 +2001,8 @@ fn cli_mode(cli: &Cli) -> &'static str {
         "since"
     } else if cli.btrfs_snapshots {
         "btrfs_snapshots"
+    } else if cli.check_usage.is_some() {
+        "check_usage"
     } else {
         "summary"
     }
@@ -3449,6 +3548,88 @@ mod cli_tests {
             cli_mode(&parse(&["ghostdu", "--btrfs-snapshots", &path])),
             "btrfs_snapshots"
         );
+        // Low-space watch: invalid threshold, missing fs_info, below threshold short-circuit,
+        // and at/above threshold with top candidates + missing notify-send fallback.
+        assert_eq!(parse_usage_threshold("85%").unwrap(), 85);
+        assert!(parse_usage_threshold("0").is_err());
+        assert!(parse_usage_threshold("101%").is_err());
+        assert!(parse_usage_threshold("abc").is_err());
+        assert_eq!(
+            run(parse(&["ghostdu", "--check-usage", "bad", &path])).unwrap(),
+            2
+        );
+        assert_eq!(
+            run_check_usage_with(
+                std::path::Path::new(&path),
+                &opts,
+                "80",
+                false,
+                "notify-send",
+                None
+            )
+            .unwrap(),
+            2
+        );
+        let low_info = fs::FsMountInfo {
+            use_percent: 40.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            run_check_usage_with(
+                std::path::Path::new(&path),
+                &opts,
+                "80",
+                false,
+                "notify-send",
+                Some(low_info)
+            )
+            .unwrap(),
+            0
+        );
+        let high_dir = dir.path().join("high_usage");
+        let cache_dir = high_dir.join("proj/target");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(
+            high_dir.join("proj/Cargo.toml"),
+            "[package]\nname = \"x\"\n",
+        )
+        .unwrap();
+        std::fs::write(cache_dir.join("blob.bin"), vec![1u8; 4096]).unwrap();
+        let high_info = fs::FsMountInfo {
+            use_percent: 92.5,
+            ..Default::default()
+        };
+        assert_eq!(
+            run_check_usage_with(
+                &high_dir,
+                &opts,
+                "80%",
+                true,
+                "/nonexistent-ghostdu-notify-send",
+                Some(high_info.clone())
+            )
+            .unwrap(),
+            1
+        );
+        // Also cover empty-candidates notification body arm.
+        let empty_dir = dir.path().join("high_empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        assert_eq!(
+            run_check_usage_with(
+                &empty_dir,
+                &opts,
+                "80",
+                true,
+                "/nonexistent-ghostdu-notify-send",
+                Some(high_info)
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            cli_mode(&parse(&["ghostdu", "--check-usage", "85", &path])),
+            "check_usage"
+        );
     }
 
     #[test]
@@ -4623,6 +4804,8 @@ mod pty_session_tests {
                 snapshot_save: false,
                 since: None,
                 btrfs_snapshots: false,
+                check_usage: None,
+                notify: false,
                 config: None,
                 no_config: true,
                 config_rules: Vec::new(),
@@ -4748,6 +4931,8 @@ mod interactive_driver_tests {
                 snapshot_save: false,
                 since: None,
                 btrfs_snapshots: false,
+                check_usage: None,
+                notify: false,
                 config: None,
                 no_config: true,
                 config_rules: Vec::new(),
