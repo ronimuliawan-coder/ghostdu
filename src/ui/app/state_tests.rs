@@ -290,7 +290,9 @@ mod coverage_gap_tests {
         let trash_files = dir.path().join(".local/share/Trash/files");
         std::fs::create_dir_all(&trash_files).unwrap();
         std::fs::write(trash_files.join("old.txt"), vec![0u8; 1000]).unwrap();
-        std::fs::write(dir.path().join("app.log"), vec![0u8; 1000]).unwrap();
+        let log_dir = dir.path().join(".local/state/logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::write(log_dir.join("app.log"), vec![0u8; 1000]).unwrap();
         let scanned =
             crate::fs::scanner::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)))
                 .unwrap();
@@ -348,7 +350,9 @@ mod coverage_gap_tests {
     fn execute_action_tail_clamps_cursor_and_rebuilds_janitor() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("trash-me.txt"), "x").unwrap();
-        std::fs::write(dir.path().join("app.log"), vec![0u8; 1000]).unwrap();
+        let log_dir = dir.path().join(".local/state/logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::write(log_dir.join("app.log"), vec![0u8; 1000]).unwrap();
         let _xdg = crate::XdgGuard::set(&dir.path().join("xdg"));
         let scanned =
             crate::fs::scanner::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false)))

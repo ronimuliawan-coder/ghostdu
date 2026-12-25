@@ -14,8 +14,8 @@ fn janitor_collects_toggleable_units_and_groups_loose_files() {
     fs::create_dir_all(&chrome).unwrap();
     fs::write(chrome.join("data"), vec![0u8; 10000]).unwrap();
     // Loose cleanable files group under their parent.
-    fs::write(fixture.path().join("app.log"), vec![0u8; 1000]).unwrap();
-    fs::write(fixture.path().join("old.log.1"), vec![0u8; 1000]).unwrap();
+    fs::write(fixture.path().join("a.coredump"), vec![0u8; 1000]).unwrap();
+    fs::write(fixture.path().join("b.coredump"), vec![0u8; 1000]).unwrap();
     // Non-cleanable file must never appear.
     fs::write(fixture.path().join("notes.txt"), "x").unwrap();
     let scanned =
@@ -85,8 +85,8 @@ fn confirm_list_scrolls_through_frozen_batch() {
     let chrome = fixture.path().join(".cache").join("google-chrome");
     fs::create_dir_all(&chrome).unwrap();
     fs::write(chrome.join("data"), vec![0u8; 10000]).unwrap();
-    fs::write(fixture.path().join("a.log"), vec![0u8; 1000]).unwrap();
-    fs::write(fixture.path().join("b.log"), vec![0u8; 1000]).unwrap();
+    fs::write(fixture.path().join("a.coredump"), vec![0u8; 1000]).unwrap();
+    fs::write(fixture.path().join("b.coredump"), vec![0u8; 1000]).unwrap();
     let scanned =
         crate::fs::scanner::scan_directory(fixture.path(), None, Arc::new(AtomicBool::new(false)))
             .unwrap();

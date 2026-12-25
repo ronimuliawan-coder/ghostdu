@@ -34,6 +34,11 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ### Changed
 
+- Bare `target/` directories lacking a build-tool or cache marker (`Cargo.toml`, `pom.xml`,
+  `build.sbt`, or `CACHEDIR.TAG`, and rejecting symlinks or regular files named `target`) and
+  name-only `*.log` files outside recognized log locations (`/var/log`, `.local/state/log(s)`,
+  or `.npm/_logs`) are now classified `RECHECK` instead of `SAFE`, removing them
+  from the TUI `c` filter, Janitor, `--plan`, and unattended CLI cleanup.
 - `--plan` footer and JSON summary now break out `auto_trashable_bytes`, `manual_only_bytes`, and
   `partial_bytes` alongside `trashable_bytes` and `trash_only_bytes`, matching what unattended
   `--trash --yes` actually moves vs skips.
