@@ -1140,6 +1140,62 @@ fn btrfs_modal_renders_all_states() {
 }
 
 #[test]
+fn item_info_shows_safety_reason_and_reclaimable_notes() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path().join("proj");
+    let marked = proj.join("target");
+    std::fs::create_dir_all(&marked).unwrap();
+    std::fs::write(proj.join("Cargo.toml"), "[package]\n").unwrap();
+    let artifact = marked.join("app.bin");
+    std::fs::write(&artifact, vec![1u8; 4096]).unwrap();
+
+    let original = dir.path().join("orig.bin");
+    std::fs::write(&original, vec![2u8; 4096]).unwrap();
+    let hardlink = dir.path().join("link.bin");
+    std::fs::hard_link(&original, &hardlink).unwrap();
+
+    let scanned = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+    let mut app = App::new(scanned.root_path, scanned.root);
+
+    let proj_idx = app
+        .visible_children()
+        .iter()
+        .position(|e| e.name == "proj")
+        .expect("proj visible");
+    app.cursor_index = proj_idx;
+    app.open_item_info();
+    let dir_out = render(&app, 80, 24);
+    assert!(dir_out.contains("Reason:"), "missing Reason:\n{dir_out}");
+    assert!(
+        dir_out.contains("personal data, source code, or config"),
+        "missing dir safety reason:\n{dir_out}"
+    );
+    assert!(
+        dir_out.contains("Safe Reclaim:"),
+        "missing dir Safe Reclaim line:\n{dir_out}"
+    );
+    assert!(
+        dir_out.contains("unique 🟢 Safe bytes; no dir blocks/hardlinks"),
+        "missing Safe payload explanation:\n{dir_out}"
+    );
+    app.cancel_modal();
+
+    let link_idx = app
+        .visible_children()
+        .iter()
+        .position(|e| e.name == "link.bin")
+        .expect("link.bin visible");
+    app.cursor_index = link_idx;
+    app.open_item_info();
+    let link_out = render(&app, 80, 24);
+    assert!(
+        link_out.contains("hardlinked ×2; excluded from 🟢 Safe total"),
+        "missing hardlink Safe Reclaim note:\n{link_out}"
+    );
+    app.cancel_modal();
+}
+
+#[test]
 fn wide_help_modal_fits_all_rows_without_clipping() {
     let mut fx = fixture();
     fx.app.active_view = ActiveView::HelpModal;

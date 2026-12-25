@@ -545,7 +545,7 @@ pub(super) fn render_help_modal(f: &mut Frame, screen: Rect) {
 
 pub(super) fn render_item_info_modal(f: &mut Frame, app: &App, screen: Rect) {
     let popup_width = 76.min(screen.width.saturating_sub(2));
-    let popup_height = 20.min(screen.height.saturating_sub(2));
+    let popup_height = 22.min(screen.height.saturating_sub(2));
 
     let area = Rect {
         x: (screen.width.saturating_sub(popup_width)) / 2,
@@ -561,7 +561,7 @@ pub(super) fn render_item_info_modal(f: &mut Frame, app: &App, screen: Rect) {
         None => return,
     };
 
-    let is_compact = popup_height < 18;
+    let is_compact = popup_height < 19;
     let mut lines = Vec::new();
 
     // Section 1: Item Identification
@@ -674,6 +674,19 @@ pub(super) fn render_item_info_modal(f: &mut Frame, app: &App, screen: Rect) {
         ),
     ]));
 
+    lines.push(Line::from(vec![
+        Span::styled(
+            "Reason:   ",
+            Style::default()
+                .fg(safety_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            info.safety_reason.summary(),
+            Style::default().fg(Color::White),
+        ),
+    ]));
+
     if !is_compact {
         lines.push(Line::from(""));
     }
@@ -744,6 +757,39 @@ pub(super) fn render_item_info_modal(f: &mut Frame, app: &App, screen: Rect) {
             ),
             Span::styled(
                 format_count(info.items_count),
+                Style::default().fg(Color::White),
+            ),
+        ]));
+        if let Some(reclaim) = info.safe_reclaimable_bytes {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "Safe Reclaim:  ",
+                    Style::default()
+                        .fg(Color::LightGreen)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        "{} (unique 🟢 Safe bytes; no dir blocks/hardlinks)",
+                        format_size(reclaim)
+                    ),
+                    Style::default().fg(Color::White),
+                ),
+            ]));
+        }
+    } else if info.nlink > 1 {
+        lines.push(Line::from(vec![
+            Span::styled(
+                "Safe Reclaim:  ",
+                Style::default()
+                    .fg(Color::LightYellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "0 B (hardlinked ×{}; excluded from 🟢 Safe total)",
+                    info.nlink
+                ),
                 Style::default().fg(Color::White),
             ),
         ]));

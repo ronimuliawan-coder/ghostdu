@@ -357,7 +357,7 @@ impl App {
     }
 
     pub(super) fn load_selected_item_info(&mut self) -> bool {
-        let Some((name, items_count, disk_usage, is_complete)) = self
+        let Some((name, items_count, disk_usage, is_complete, safe_reclaimable_bytes)) = self
             .visible_children()
             .get(self.cursor_index)
             .map(|target| {
@@ -366,6 +366,7 @@ impl App {
                     target.items_count,
                     target.disk_usage,
                     target.is_complete,
+                    target.safe_reclaimable_bytes(),
                 )
             })
         else {
@@ -380,6 +381,7 @@ impl App {
         )
         .map(|mut info| {
             info.is_complete = is_complete;
+            info.safe_reclaimable_bytes = Some(safe_reclaimable_bytes);
             info
         });
         true

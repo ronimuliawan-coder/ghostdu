@@ -17,6 +17,12 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ### Added
 
+- `Reason:` line and `Safe Reclaim:` breakdown note in the `i` Item Info modal explaining the
+  exact rule behind each `DeleteSafety` tier (shared with `classify_safety` via
+  `classify_safety_with_reason`), why multiply-linked files report `0 B` reclaimable, and that
+  directory `🟢 Safe` totals sum uniquely-linked `SAFE` payload bytes (excluding directory inode
+  blocks and hardlinks). `schema_version: 1` CLI output and `FileEntry` size (`128` B) are
+  unchanged.
 - Opt-in on-demand `b` / `B` Btrfs summary modal in the TUI querying subvolume qgroups and
   filesystem-wide extent-tree accounting in a background thread (never run on startup or scan;
   degrades explicitly on non-Btrfs, unprivileged, disabled-quota, or imported views).
