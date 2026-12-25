@@ -17,6 +17,10 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ### Added
 
+- Read-only Btrfs snapshot space-holder listing inside the `b` / `B` Btrfs modal and text-only
+  `--btrfs-snapshots` CLI flag (reuses mounted subvolume detection and qgroup exclusive/shared
+  accounting when available, degrades explicitly without `CAP_SYS_ADMIN` or disabled quotas, and
+  never deletes snapshots).
 - Interactive diff TUI (`--diff-tui <BEFORE> <AFTER>`) with `+`/`-` bars, filter/sort cycling, and
   partial-snapshot warnings, plus saved growth snapshots (`--snapshot-save` under
   `$XDG_STATE_HOME/ghostdu/snapshots/` with 10-snapshot retention and atomic staging) and

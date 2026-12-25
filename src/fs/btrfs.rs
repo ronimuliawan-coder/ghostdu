@@ -1081,6 +1081,160 @@ pub fn query_btrfs_extents(path: &Path) -> Result<ExtentReport, BtrfsExtentError
     collect_extent_report(nodesize, |key| tree_search_v2_extent_fd(&dir, key))
 }
 
+/// Read-only summary of a mounted Btrfs subvolume / snapshot space-holder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BtrfsSnapshotHolder {
+    pub mount_path: std::path::PathBuf,
+    pub subvol_name: String,
+    pub is_snapshot_like: bool,
+    pub exclusive_bytes: Option<u64>,
+    pub shared_bytes: Option<u64>,
+}
+
+/// Builds a deterministic read-only list of mounted Btrfs subvolumes, flagging
+/// snapshot-like volumes (`.snapshots`, `@snapshots`, `snapshots`, `timeshift-btrfs`)
+/// first and attaching matching qgroup exclusive/shared accounting when available.
+pub fn collect_btrfs_snapshot_holders(
+    subvols: &std::collections::HashMap<std::path::PathBuf, String>,
+    qgroups: Option<&QgroupReport>,
+) -> Vec<BtrfsSnapshotHolder> {
+    let active_entry = qgroups.and_then(|report| {
+        report
+            .entries
+            .iter()
+            .find(|e| e.level == 0 && e.subvol_id == Some(report.subvol.treeid))
+            .map(|e| {
+                (
+                    report.subvol.name.as_str(),
+                    e.exclusive_bytes,
+                    e.shared_bytes,
+                )
+            })
+    });
+    let mut holders: Vec<BtrfsSnapshotHolder> = subvols
+        .iter()
+        .map(|(mount_path, subvol_name)| {
+            let is_snapshot_like = crate::fs::scanner::is_snapshot_subvol_name(subvol_name);
+            let (exclusive_bytes, shared_bytes) = match active_entry {
+                Some((name, excl, shared)) if name == subvol_name => (Some(excl), shared),
+                _ => (None, None),
+            };
+            BtrfsSnapshotHolder {
+                mount_path: mount_path.clone(),
+                subvol_name: subvol_name.clone(),
+                is_snapshot_like,
+                exclusive_bytes,
+                shared_bytes,
+            }
+        })
+        .collect();
+    holders.sort_by_key(|h| {
+        (
+            std::cmp::Reverse(h.is_snapshot_like),
+            std::cmp::Reverse(h.exclusive_bytes.unwrap_or(0)),
+            h.mount_path.clone(),
+        )
+    });
+    holders
+}
+
+/// Formats a sanitized read-only report for `--btrfs-snapshots`.
+pub fn format_btrfs_snapshots_report(
+    target: &Path,
+    holders: &[BtrfsSnapshotHolder],
+    qgroup_note: Option<&str>,
+) -> String {
+    use crate::fs::entry::{format_size, sanitize_control_chars};
+    let target_lossy = target.to_string_lossy();
+    let mut out = format!(
+        "Btrfs snapshot space-holders for {} (read-only)\n",
+        sanitize_control_chars(&target_lossy)
+    );
+    if let Some(note) = qgroup_note {
+        out.push_str(&format!("Note: {}\n", sanitize_control_chars(note)));
+    }
+    if holders.is_empty() {
+        out.push_str("No mounted Btrfs subvolumes detected.\n");
+        return out;
+    }
+    for h in holders {
+        let tag = if h.is_snapshot_like {
+            "[SNAPSHOT] "
+        } else {
+            ""
+        };
+        let mount_lossy = h.mount_path.to_string_lossy();
+        let excl = h
+            .exclusive_bytes
+            .map(format_size)
+            .unwrap_or_else(|| "n/a".to_string());
+        let shared = h
+            .shared_bytes
+            .map(format_size)
+            .unwrap_or_else(|| "n/a".to_string());
+        out.push_str(&format!(
+            "  {tag}{} ({}) — excl {excl}, shared {shared}\n",
+            sanitize_control_chars(&mount_lossy),
+            sanitize_control_chars(&h.subvol_name),
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod snapshot_holder_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_holders_sort_attach_qgroups_and_sanitize() {
+        let mut subvols = std::collections::HashMap::new();
+        subvols.insert(std::path::PathBuf::from("/"), "@".to_string());
+        subvols.insert(
+            std::path::PathBuf::from("/.snapshots"),
+            "@snapshots".to_string(),
+        );
+        subvols.insert(
+            std::path::PathBuf::from("/timeshift"),
+            "timeshift-btrfs/evil\u{1b}[31m".to_string(),
+        );
+        let qg = QgroupReport {
+            subvol: SubvolInfo {
+                treeid: 256,
+                name: "@snapshots".to_string(),
+                parent_id: 5,
+                generation: 9,
+            },
+            status: QgroupStatus {
+                is_enabled: true,
+                is_inconsistent: false,
+                is_simple_mode: false,
+            },
+            entries: vec![QgroupEntry {
+                qgroupid: 256,
+                level: 0,
+                subvol_id: Some(256),
+                referenced_bytes: 8192,
+                exclusive_bytes: 4096,
+                shared_bytes: Some(4096),
+            }],
+        };
+        let holders = collect_btrfs_snapshot_holders(&subvols, Some(&qg));
+        assert_eq!(holders.len(), 3);
+        assert!(holders[0].is_snapshot_like);
+        assert_eq!(holders[0].exclusive_bytes, Some(4096));
+        assert_eq!(holders[2].subvol_name, "@");
+
+        let text =
+            format_btrfs_snapshots_report(Path::new("/home"), &holders, Some("Quotas unavailable"));
+        assert!(text.contains("[SNAPSHOT]"));
+        assert!(text.contains("Quotas unavailable"));
+        assert!(!text.contains('\u{1b}'));
+
+        let empty = format_btrfs_snapshots_report(Path::new("/tmp"), &[], None);
+        assert!(empty.contains("No mounted Btrfs subvolumes detected."));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

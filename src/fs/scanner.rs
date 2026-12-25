@@ -1024,7 +1024,7 @@ fn decode_mount_path(field: &[u8]) -> PathBuf {
 /// Btrfs subvolume boundaries: mount path -> subvolume name, parsed from the
 /// `subvol=` super-option. Only `btrfs` filesystem lines are considered; all
 /// other lines (wrong fs type, missing option, malformed) are skipped.
-pub(crate) fn parse_btrfs_subvolumes(mountinfo: &[u8]) -> HashMap<PathBuf, String> {
+pub fn parse_btrfs_subvolumes(mountinfo: &[u8]) -> HashMap<PathBuf, String> {
     let mut subvols = HashMap::new();
     for line in mountinfo.split(|&b| b == b'\n') {
         let fields: Vec<&[u8]> = line.split(|&b| b == b' ').collect();
@@ -1052,20 +1052,22 @@ pub(crate) fn parse_btrfs_subvolumes(mountinfo: &[u8]) -> HashMap<PathBuf, Strin
 /// free 0 bytes while snapshots reference the extents. Matches exact path
 /// components of the subvolume name only, so unrelated paths merely
 /// containing those words (e.g. `snapper-notes`) never match.
-pub(crate) fn has_snapshot_subvolumes(subvols: &HashMap<PathBuf, String>) -> bool {
+pub(crate) fn is_snapshot_subvol_name(name: &str) -> bool {
     use std::path::Component;
-    subvols.values().any(|name| {
-        Path::new(name).components().any(|component| {
-            matches!(
-                component,
-                Component::Normal(part)
-                    if matches!(
-                        part.to_str(),
-                        Some("@snapshots" | ".snapshots" | "snapshots" | "timeshift-btrfs")
-                    )
-            )
-        })
+    Path::new(name).components().any(|component| {
+        matches!(
+            component,
+            Component::Normal(part)
+                if matches!(
+                    part.to_str(),
+                    Some("@snapshots" | ".snapshots" | "snapshots" | "timeshift-btrfs")
+                )
+        )
     })
+}
+
+pub(crate) fn has_snapshot_subvolumes(subvols: &HashMap<PathBuf, String>) -> bool {
+    subvols.values().any(|name| is_snapshot_subvol_name(name))
 }
 
 #[cfg(test)]

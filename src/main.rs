@@ -147,6 +147,10 @@ struct Cli {
     #[arg(long, value_name = "DURATION", conflicts_with_all = ["export", "import", "plan", "trash", "delete", "yes", "btrfs_qgroups", "btrfs_extents", "json", "types", "stale_artifacts", "dupes", "diff_tui", "snapshot_save"])]
     since: Option<String>,
 
+    /// List mounted Btrfs snapshot space-holders with qgroup accounting when available (text only; read-only)
+    #[arg(long, conflicts_with_all = ["export", "import", "plan", "trash", "delete", "yes", "btrfs_qgroups", "btrfs_extents", "json", "types", "stale_artifacts", "dupes", "diff_tui", "snapshot_save", "since"])]
+    btrfs_snapshots: bool,
+
     /// Project inactivity threshold in days for --stale-artifacts and Janitor (default: 90)
     #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u64).range(1..))]
     stale_days: Option<u64>,
@@ -278,13 +282,14 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             || cli.dupes
             || cli.diff_tui.is_some()
             || cli.snapshot_save
-            || cli.since.is_some())
+            || cli.since.is_some()
+            || cli.btrfs_snapshots)
     {
         return Ok(emit_cli_error(
             cli.json,
             "diff",
             2,
-            "Cannot combine diff with --export, --import, --plan, --json, --trash, --delete, --yes, --btrfs-qgroups, --btrfs-extents, --types, --stale-artifacts, --dupes, --diff-tui, --snapshot-save, or --since",
+            "Cannot combine diff with --export, --import, --plan, --json, --trash, --delete, --yes, --btrfs-qgroups, --btrfs-extents, --types, --stale-artifacts, --dupes, --diff-tui, --snapshot-save, --since, or --btrfs-snapshots",
         ));
     }
 
@@ -338,6 +343,9 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
 
     if cli.btrfs_extents {
         return run_btrfs_extents(&target_path, cli.json);
+    }
+    if cli.btrfs_snapshots {
+        return run_btrfs_snapshots(&target_path);
     }
 
     let effective_stale_days = cli.stale_days.unwrap_or(ghostdu::ops::DEFAULT_STALE_DAYS);
@@ -1826,6 +1834,24 @@ fn run_since_in(
     Ok(0)
 }
 
+fn run_btrfs_snapshots(target_path: &std::path::Path) -> Result<i32, Box<dyn std::error::Error>> {
+    let subvols = std::fs::read("/proc/self/mountinfo")
+        .map(|bytes| ghostdu::fs::scanner::parse_btrfs_subvolumes(&bytes))
+        .unwrap_or_default();
+    let qg_res = ghostdu::fs::btrfs::query_btrfs_qgroups(target_path).map_err(|e| e.to_string());
+    let holders =
+        ghostdu::fs::btrfs::collect_btrfs_snapshot_holders(&subvols, qg_res.as_ref().ok());
+    print!(
+        "{}",
+        ghostdu::fs::btrfs::format_btrfs_snapshots_report(
+            target_path,
+            &holders,
+            qg_res.as_ref().err().map(String::as_str),
+        )
+    );
+    Ok(0)
+}
+
 fn run_dupes(
     target_path: PathBuf,
     scan_options: &ScannerOptions,
@@ -1876,6 +1902,8 @@ fn cli_mode(cli: &Cli) -> &'static str {
         "snapshot_save"
     } else if cli.since.is_some() {
         "since"
+    } else if cli.btrfs_snapshots {
+        "btrfs_snapshots"
     } else {
         "summary"
     }
@@ -3416,6 +3444,11 @@ mod cli_tests {
             cli_mode(&parse(&["ghostdu", "--since", "7d", &path])),
             "since"
         );
+        run(parse(&["ghostdu", "--btrfs-snapshots", &path])).expect("btrfs snapshots");
+        assert_eq!(
+            cli_mode(&parse(&["ghostdu", "--btrfs-snapshots", &path])),
+            "btrfs_snapshots"
+        );
     }
 
     #[test]
@@ -4589,6 +4622,7 @@ mod pty_session_tests {
                 diff_tui: None,
                 snapshot_save: false,
                 since: None,
+                btrfs_snapshots: false,
                 config: None,
                 no_config: true,
                 config_rules: Vec::new(),
@@ -4713,6 +4747,7 @@ mod interactive_driver_tests {
                 diff_tui: None,
                 snapshot_save: false,
                 since: None,
+                btrfs_snapshots: false,
                 config: None,
                 no_config: true,
                 config_rules: Vec::new(),
