@@ -678,7 +678,8 @@ pub(super) fn render_footer(f: &mut Frame, app: &App, area: Rect) {
 
     let footer_spans: Vec<Span> = match app.active_view {
         ActiveView::Filesystem => {
-            let candidate_keys: Vec<(&str, Color, Color)> = if area.width >= 115 {
+            // Thresholds match each tier's exact rendered chip width (including padding and gaps).
+            let candidate_keys: Vec<(&str, Color, Color)> = if area.width >= 156 {
                 vec![
                     ("[?] Help", Color::White, Color::DarkGray),
                     ("[i] Info", Color::Black, Color::Cyan),
@@ -694,7 +695,7 @@ pub(super) fn render_footer(f: &mut Frame, app: &App, area: Rect) {
                     ("[s] Sort", Color::White, Color::DarkGray),
                     ("[q] Quit", Color::White, Color::DarkGray),
                 ]
-            } else if area.width >= 80 {
+            } else if area.width >= 108 {
                 vec![
                     ("[?] Help", Color::White, Color::DarkGray),
                     ("[i] Info", Color::Black, Color::Cyan),
@@ -706,7 +707,7 @@ pub(super) fn render_footer(f: &mut Frame, app: &App, area: Rect) {
                     ("[Tab] Ghost", Color::Black, Color::Magenta),
                     ("[q] Quit", Color::White, Color::DarkGray),
                 ]
-            } else if area.width >= 55 {
+            } else if area.width >= 69 {
                 vec![
                     ("[?] Help", Color::White, Color::DarkGray),
                     ("[r] Refresh", Color::Black, Color::Green),
@@ -737,7 +738,7 @@ pub(super) fn render_footer(f: &mut Frame, app: &App, area: Rect) {
             spans
         }
         ActiveView::GhostInspector => {
-            let candidate_keys: Vec<(&str, Color, Color)> = if area.width >= 80 {
+            let candidate_keys: Vec<(&str, Color, Color)> = if area.width >= 88 {
                 vec![
                     ("[Tab] Explorer", Color::Black, Color::LightCyan),
                     ("[1/2] Tab", Color::White, Color::DarkGray),
