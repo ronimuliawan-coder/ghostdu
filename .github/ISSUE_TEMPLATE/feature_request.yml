@@ -1,0 +1,29 @@
+name: Feature request
+description: Propose a new feature, CLI option, or UX improvement for ghostdu
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or need
+      description: What task is hard, slow, or missing today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe how you would expect it to work in the TUI or CLI.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any existing flags, tools, or workarounds you tried and why they fell short.
+  - type: textarea
+    id: safety
+    attributes:
+      label: Safety / compatibility considerations
+      description: Does this affect deletion guardrails, Btrfs/Docker permissions, or `schema_version: 1` JSON output?
