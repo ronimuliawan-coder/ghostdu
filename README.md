@@ -3,11 +3,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.99.1-brightgreen.svg)](rust-toolchain.toml)
 [![Platform](https://img.shields.io/badge/platform-Linux-orange.svg)]()
-[![Binary Size](https://img.shields.io/badge/binary-2.2_MiB-purple.svg)]()
+[![Binary Size](https://img.shields.io/badge/binary-2.5_MiB-purple.svg)]()
 
 **Find out what's eating your Linux disk space — and clean it up without guessing what's safe to delete.**
 
-Most disk analyzers hand you a giant tree of folders and wish you luck. `ghostdu` runs in your terminal, points out the junk in plain view, flags the stuff you should double-check, and refuses to delete critical system files. It starts in one command, takes up about 2.2 MiB, and defaults to your normal Trash so you can undo mistakes (permanent delete is always opt-in via `d` or `--delete --yes`).
+Most disk analyzers hand you a giant tree of folders and wish you luck. `ghostdu` runs in your terminal, points out the junk in plain view, flags the stuff you should double-check, and refuses to delete critical system files. It starts in one command, takes up about 2.5 MiB, and defaults to your normal Trash so you can undo mistakes (permanent delete is always opt-in via `d` or `--delete --yes`).
 
 ![ghostdu Explorer showing color-coded safety tiers, category badges, and proportional usage bars](assets/explorer.png)
 
@@ -19,7 +19,7 @@ Most disk analyzers hand you a giant tree of folders and wish you luck. `ghostdu
 - **Safer by default:** Color-coded dots tell you what is usually safe to clear, what deserves a second look, what is personal, and what is hands-off.
 - **Trash instead of panic:** Send files straight to your desktop Wastebin (Dolphin, Nautilus, Thunar, or `trash-cli`) when you want to undo mistakes, or use permanent delete when you're sure.
 - **Finds hidden "ghost" space:** Shows files you already deleted that a running app is still holding open — plus Docker leftovers — in one side panel.
-- **Fast and tiny:** Scans a 72.48 GiB / 1.80M-item home folder in **0.93–0.97 s warm** using 413.4 MiB peak RSS on NVMe Btrfs *(measured 2026-12-25)*.
+- **Fast and tiny:** Scans a 72.57 GiB / 1.80M-item home folder in **0.94–0.97 s warm** (3.61 s cold) using 415.0 MiB peak RSS on NVMe Btrfs *(measured 2026-12-25)*.
 
 ---
 

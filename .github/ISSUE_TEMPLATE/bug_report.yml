@@ -30,7 +30,7 @@ body:
     attributes:
       label: ghostdu version / commit
       description: Output of `ghostdu --version` (or git commit if built from source).
-      placeholder: "ghostdu 0.2.0"
+      placeholder: "ghostdu 0.3.0"
     validations:
       required: true
   - type: input

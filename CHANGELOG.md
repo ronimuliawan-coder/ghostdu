@@ -15,35 +15,49 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ## [Unreleased]
 
+---
+
+## [0.3.0] — 2026-12-25
+
+Automation CLI (`--json`, `--plan`, `--trash --yes`, `--delete --yes`), frozen `schema_version: 1`
+contract, opt-in Btrfs qgroup and extent-tree accounting, CycloneDX SBOM attestations, tightened
+classification safety rules, refreshed documentation, and `jiff` migration.
+
 ### Added
 
 - Frozen `schema_version: 1` CLI JSON specification in `JSON_SCHEMA.md` covering `summary`, `plan`,
   `trash`, `delete`, `btrfs_qgroups`, `btrfs_extents`, and error payloads, backed by key-set
-  contract tests.
+  contract tests. (#64)
 - Opt-in `--btrfs-extents` flag (text or `--json`, `mode: "btrfs_extents"`) walking
   `BTRFS_EXTENT_TREE_OBJECTID` via `BTRFS_IOC_TREE_SEARCH_V2`, `BTRFS_IOC_FS_INFO`, and
   `BTRFS_IOC_GET_FEATURES` for filesystem-wide exclusive vs shared data and metadata extent
-  accounting without requiring Btrfs quotas (requires `CAP_SYS_ADMIN`; rejects extent-tree v2).
+  accounting without requiring Btrfs quotas (requires `CAP_SYS_ADMIN`; rejects extent-tree v2). (#63)
 - Guarded `--delete --yes` CLI mode (text or `--json`, `mode: "delete"`, reusing strict
   `TargetIdentity` + `NO_SYMLINKS` deletion guardrails, skipping Trash contents and partial scans,
   refusing without `--yes`, and returning exit codes `0` success, `1` fatal/refused, `2` usage,
-  `3` partial failure).
+  `3` partial failure). (#62)
 - `--btrfs-qgroups --json` output (`mode: "btrfs_qgroups"`, JSON errors on failures), and clap
-  conflicts rejecting `--btrfs-qgroups` combined with `--plan`, `--trash`, or `--yes`.
+  conflicts rejecting `--btrfs-qgroups` combined with `--plan`, `--trash`, or `--yes`. (#61)
 - Opt-in `--btrfs-qgroups` flag querying `BTRFS_IOC_GET_SUBVOL_INFO` and
   `BTRFS_IOC_TREE_SEARCH` on the Btrfs quota tree directly in Rust to report per-subvolume
   referenced, exclusive, and shared bytes (requires `CAP_SYS_ADMIN` and enabled quotas; degrades
-  explicitly on non-Btrfs, `EPERM`, or disabled quotas).
+  explicitly on non-Btrfs, `EPERM`, or disabled quotas). (#58)
 - Guarded `--trash --yes` CLI mode (text or `--json`, reusing `TargetIdentity` + FreeDesktop Trash
   guardrails, skipping trash-only entries, refusing without `--yes`, and returning exit codes `0`
-  success, `1` fatal/refused, `2` usage, `3` partial failure).
+  success, `1` fatal/refused, `2` usage, `3` partial failure). (#56)
 - Non-interactive `--json` stdout summary (`schema_version: 1`, untruncated direct children,
   `is_complete`, optional live filesystem/Docker/deleted-open data; works with `--import`) and
   `--plan` dry-run cleanup plan (text or `--json`, sharing the TUI Janitor's cleanable-unit
-  collector with zero disk mutations).
+  collector with zero disk mutations). (#55)
 - CycloneDX 1.5 JSON SBOM asset (`ghostdu-<version>.cdx.json` and `.sha256` sidecar) plus keyless
   `https://cyclonedx.org/bom` SBOM attestation for tagged release archives in
   `.github/workflows/release.yml`. (#51)
+- `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, structured YAML issue forms, and pull request template.
+  (#67)
+- Supply-chain policy check (`deny.toml` and pinned `cargo-deny` `0.22.3` CI job) plus fork-PR
+  cache isolation (`save-if` on `Swatinem/rust-cache`). (#69)
+- Dedicated `SAFETY.md` and privacy-free Explorer and System Janitor screenshots under `assets/`.
+  (#66)
 
 ### Changed
 
@@ -51,12 +65,27 @@ request as the change (and keep the local developer QA checklist in sync).
   `build.sbt`, or `CACHEDIR.TAG`, and rejecting symlinks or regular files named `target`) and
   name-only `*.log` files outside recognized log locations (`/var/log`, `.local/state/log(s)`,
   or `.npm/_logs`) are now classified `RECHECK` instead of `SAFE`, removing them
-  from the TUI `c` filter, Janitor, `--plan`, and unattended CLI cleanup.
+  from the TUI `c` filter, Janitor, `--plan`, and unattended CLI cleanup. (#60)
 - `--plan` footer and JSON summary now break out `auto_trashable_bytes`, `manual_only_bytes`, and
   `partial_bytes` alongside `trashable_bytes` and `trash_only_bytes`, matching what unattended
-  `--trash --yes` actually moves vs skips.
-- Updated `SECURITY.md` supported version table (`0.2.x`) and added CycloneDX SBOM and
-  `gh attestation verify --predicate-type https://cyclonedx.org/bom` verification commands. (#51)
+  `--trash --yes` actually moves vs skips. (#59)
+- Replaced unmaintained `chrono 0.4` (`RUSTSEC-2026-0543`) with `jiff 1.1` (system timezone data,
+  no bundled tzdb tables) for item-info timestamps and Trash `DeletionDate`; mtimes outside
+  `-9999..=+9999` display `Unknown`. (#70)
+- Streamlined `README.md` for readability (keeping all 16 category badge descriptions, both
+  source-install snippets, and a collapsed secondary-shortcut table) and updated the contact email
+  to `ronimuliawan@proton.me` across `SECURITY.md`, `Cargo.toml`, and `packaging/*/PKGBUILD`. (#66)
+- Updated `SECURITY.md` supported versions to `0.3.x` (after CycloneDX SBOM verification commands were
+  added in #51).
+- Pinned release workflow toolchain from `rust-toolchain.toml`. (#49)
+
+### Fixed
+
+- Aligned `Filesystem` (`156`/`108`/`69`) and `GhostInspector` (`88`) footer chip breakpoints to
+  each tier's exact rendered width so rightmost chips do not clip at typical terminal widths, and
+  increased fallback background timeouts in clipboard tests to prevent CI flakes. (#68)
+- Pointed `.githooks/commit-msg` at `CONTRIBUTING.md` instead of an untracked local path. (#67)
+- Made clipboard UI-budget test assertions clock-deterministic. (#65)
 
 ---
 
