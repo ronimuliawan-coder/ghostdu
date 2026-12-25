@@ -46,7 +46,7 @@ pub(crate) fn move_to_trash_confirmed(
 /// guarded trash move path.
 pub fn move_verified_to_trash(targets: &[super::plan::TrashPlanItem]) -> TrashResult {
     let mut overall = TrashResult::default();
-    let preflight_failed = super::for_each_verified_batch(targets, |paths, identities| {
+    let preflight_failed = super::for_each_verified_batch(targets, &mut |paths, identities| {
         let batch = move_to_trash_confirmed_strict(paths, identities);
         overall.succeeded.extend(batch.succeeded);
         overall.failed.extend(batch.failed);

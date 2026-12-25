@@ -89,7 +89,7 @@ pub(crate) fn verify_confirmed(
 /// and returns any pre-batch verification failures.
 pub(crate) fn for_each_verified_batch(
     targets: &[TrashPlanItem],
-    mut run_batch: impl FnMut(&[PathBuf], &TargetIdentities),
+    run_batch: &mut dyn FnMut(&[PathBuf], &TargetIdentities),
 ) -> Vec<(PathBuf, String)> {
     const MAX_CLI_BATCH: usize = 128;
     let mut failed = Vec::new();
