@@ -245,7 +245,6 @@ const BTRFS_QGROUP_STATUS_FLAG_INCONSISTENT: u64 = 4;
 /// `BTRFS_QGROUP_STATUS_FLAG_SIMPLE_MODE` from `linux/btrfs_tree.h`.
 const BTRFS_QGROUP_STATUS_FLAG_SIMPLE_MODE: u64 = 8;
 /// Upper bound on `BTRFS_IOC_TREE_SEARCH` iterations per qgroup query.
-#[cfg(not(tarpaulin_include))]
 const MAX_QGROUP_SEARCH_BATCHES: usize = 256;
 
 /// `struct btrfs_ioctl_search_key` from `linux/btrfs.h` (104 bytes).
@@ -355,7 +354,9 @@ pub struct QgroupEntry {
     pub subvol_id: u64,
     pub referenced_bytes: u64,
     pub exclusive_bytes: u64,
-    pub shared_bytes: u64,
+    /// `None` in simple-quota (`squota`) mode, where Btrfs attributes extents
+    /// to the allocating subvolume and does not track shared vs exclusive use.
+    pub shared_bytes: Option<u64>,
 }
 
 /// Combined Btrfs subvolume and qgroup accounting report.
@@ -372,6 +373,7 @@ pub enum BtrfsQgroupError {
     NotBtrfs,
     PermissionDenied,
     QuotasDisabled,
+    QuotaTreeTooLarge,
     Io(io::Error),
 }
 
@@ -386,6 +388,10 @@ impl fmt::Display for BtrfsQgroupError {
             Self::QuotasDisabled => {
                 write!(f, "Btrfs quotas (qgroups) are disabled on this filesystem")
             }
+            Self::QuotaTreeTooLarge => write!(
+                f,
+                "Btrfs quota tree exceeded {MAX_QGROUP_SEARCH_BATCHES} search batches; run 'btrfs qgroup show' for the full listing"
+            ),
             Self::Io(err) => write!(f, "Btrfs qgroup query failed: {err}"),
         }
     }
@@ -435,8 +441,9 @@ fn decode_qgroup_status(payload: &[u8]) -> Option<QgroupStatus> {
 }
 
 /// Decodes `btrfs_qgroup_info_item` (40 bytes: generation, rfer, rfer_cmpr,
-/// excl, excl_cmpr) for one qgroupid key offset.
-fn decode_qgroup_info(qgroupid: u64, payload: &[u8]) -> Option<QgroupEntry> {
+/// excl, excl_cmpr) for one qgroupid key offset. Under simple quotas (`squota`),
+/// Btrfs does not track dynamic sharing, so `shared_bytes` is `None`.
+fn decode_qgroup_info(qgroupid: u64, payload: &[u8], is_simple_mode: bool) -> Option<QgroupEntry> {
     if payload.len() < 40 {
         return None;
     }
@@ -444,13 +451,18 @@ fn decode_qgroup_info(qgroupid: u64, payload: &[u8]) -> Option<QgroupEntry> {
     let exclusive_bytes = read_u64_le(payload, 24)?;
     let level = (qgroupid >> 48) as u16;
     let subvol_id = qgroupid & ((1u64 << 48) - 1);
+    let shared_bytes = if is_simple_mode {
+        None
+    } else {
+        Some(referenced_bytes.saturating_sub(exclusive_bytes))
+    };
     Some(QgroupEntry {
         qgroupid,
         level,
         subvol_id,
         referenced_bytes,
         exclusive_bytes,
-        shared_bytes: referenced_bytes.saturating_sub(exclusive_bytes),
+        shared_bytes,
     })
 }
 
@@ -565,8 +577,45 @@ fn query_subvol_info_fd(file: &std::fs::File) -> Result<SubvolInfo, BtrfsQgroupE
     })
 }
 
-#[cfg(not(tarpaulin_include))]
 type SearchBatch = (Vec<(SearchHeader, Vec<u8>)>, Option<SearchHeader>);
+
+/// Walks `BTRFS_QGROUP_INFO_KEY` pages up to `MAX_QGROUP_SEARCH_BATCHES`,
+/// failing closed with `QuotaTreeTooLarge` if entries remain after the final
+/// batch instead of silently returning a truncated table.
+fn collect_qgroup_entries(
+    is_simple_mode: bool,
+    mut fetch_batch: impl FnMut(&mut BtrfsSearchKey) -> Result<SearchBatch, BtrfsQgroupError>,
+) -> Result<Vec<QgroupEntry>, BtrfsQgroupError> {
+    let mut info_key = BtrfsSearchKey {
+        tree_id: BTRFS_QUOTA_TREE_OBJECTID,
+        min_objectid: 0,
+        max_objectid: 0,
+        min_type: BTRFS_QGROUP_INFO_KEY,
+        max_type: BTRFS_QGROUP_INFO_KEY,
+        min_offset: 0,
+        max_offset: u64::MAX,
+        min_transid: 0,
+        max_transid: u64::MAX,
+        nr_items: 128,
+        ..Default::default()
+    };
+    let mut entries = Vec::new();
+    for _ in 0..MAX_QGROUP_SEARCH_BATCHES {
+        let (items, last) = fetch_batch(&mut info_key)?;
+        let exhausted = items.is_empty()
+            || !last.is_some_and(|header| advance_search_key(&mut info_key, header));
+        for (header, payload) in items {
+            if let Some(entry) = decode_qgroup_info(header.offset, &payload, is_simple_mode) {
+                entries.push(entry);
+            }
+        }
+        if exhausted {
+            entries.sort_by_key(|entry| (entry.level, entry.subvol_id));
+            return Ok(entries);
+        }
+    }
+    Err(BtrfsQgroupError::QuotaTreeTooLarge)
+}
 
 #[cfg(not(tarpaulin_include))]
 fn tree_search_quota_fd(
@@ -602,10 +651,13 @@ fn tree_search_quota_fd(
 /// enabled Btrfs quotas (`btrfs quota enable`).
 #[cfg(not(tarpaulin_include))]
 pub fn query_btrfs_qgroups(path: &Path) -> Result<QgroupReport, BtrfsQgroupError> {
-    if !is_btrfs(path) {
+    // Canonicalize once so symlinked subvolume paths resolve consistently for
+    // both `is_btrfs` and `open_btrfs_dir` while preserving `O_NOFOLLOW`.
+    let canonical = path.canonicalize().map_err(map_qgroup_error)?;
+    if !is_btrfs(&canonical) {
         return Err(BtrfsQgroupError::NotBtrfs);
     }
-    let dir = open_btrfs_dir(path).map_err(map_qgroup_error)?;
+    let dir = open_btrfs_dir(&canonical).map_err(map_qgroup_error)?;
     let subvol = query_subvol_info_fd(&dir)?;
 
     let mut status_key = BtrfsSearchKey {
@@ -630,36 +682,8 @@ pub fn query_btrfs_qgroups(path: &Path) -> Result<QgroupReport, BtrfsQgroupError
         return Err(BtrfsQgroupError::QuotasDisabled);
     }
 
-    let mut info_key = BtrfsSearchKey {
-        tree_id: BTRFS_QUOTA_TREE_OBJECTID,
-        min_objectid: 0,
-        max_objectid: 0,
-        min_type: BTRFS_QGROUP_INFO_KEY,
-        max_type: BTRFS_QGROUP_INFO_KEY,
-        min_offset: 0,
-        max_offset: u64::MAX,
-        min_transid: 0,
-        max_transid: u64::MAX,
-        nr_items: 128,
-        ..Default::default()
-    };
-    let mut entries = Vec::new();
-    for _ in 0..MAX_QGROUP_SEARCH_BATCHES {
-        let (items, last) = tree_search_quota_fd(&dir, &mut info_key)?;
-        if items.is_empty() {
-            break;
-        }
-        for (header, payload) in items {
-            if let Some(entry) = decode_qgroup_info(header.offset, &payload) {
-                entries.push(entry);
-            }
-        }
-        match last {
-            Some(header) if advance_search_key(&mut info_key, header) => {}
-            _ => break,
-        }
-    }
-    entries.sort_by_key(|entry| (entry.level, entry.subvol_id));
+    let entries =
+        collect_qgroup_entries(status.is_simple_mode, |key| tree_search_quota_fd(&dir, key))?;
     Ok(QgroupReport {
         subvol,
         status,
@@ -927,17 +951,22 @@ mod tests {
         push_le64(&mut info, 600); // excl
         push_le64(&mut info, 500); // excl_cmpr
         assert_eq!(
-            decode_qgroup_info((1u64 << 48) | 256, &info),
+            decode_qgroup_info((1u64 << 48) | 256, &info, false),
             Some(QgroupEntry {
                 qgroupid: (1u64 << 48) | 256,
                 level: 1,
                 subvol_id: 256,
                 referenced_bytes: 1000,
                 exclusive_bytes: 600,
-                shared_bytes: 400,
+                shared_bytes: Some(400),
             })
         );
-        assert_eq!(decode_qgroup_info(256, &info[..39]), None);
+        // Simple-quota mode does not track shared vs exclusive extents.
+        assert_eq!(
+            decode_qgroup_info(256, &info, true).unwrap().shared_bytes,
+            None
+        );
+        assert_eq!(decode_qgroup_info(256, &info[..39], false), None);
 
         // Packed search buffer with two items and truncated trailing header/payload.
         let mut buf = Vec::new();
@@ -1035,6 +1064,79 @@ mod tests {
             let err = map_qgroup_error(io::Error::from_raw_os_error(errno));
             assert!(err.to_string().contains(expected_substr), "{err}");
         }
+        assert!(BtrfsQgroupError::QuotaTreeTooLarge
+            .to_string()
+            .contains("search batches"));
+
+        // Exhausting MAX_QGROUP_SEARCH_BATCHES while keys keep advancing fails closed.
+        let mut item = Vec::new();
+        push_le64(&mut item, 1);
+        push_le64(&mut item, 200);
+        push_le64(&mut item, 0);
+        push_le64(&mut item, 100);
+        push_le64(&mut item, 0);
+        let mut calls = 0u64;
+        let overflow = collect_qgroup_entries(false, |_| {
+            let offset = calls;
+            calls += 1;
+            let header = SearchHeader {
+                transid: 0,
+                objectid: 0,
+                offset,
+                item_type: BTRFS_QGROUP_INFO_KEY,
+                len: item.len() as u32,
+            };
+            Ok((vec![(header, item.clone())], Some(header)))
+        });
+        assert!(matches!(overflow, Err(BtrfsQgroupError::QuotaTreeTooLarge)));
+
+        // Pagination completes cleanly on an empty batch and sorts by (level, subvol_id).
+        let mut step = 0;
+        let entries = collect_qgroup_entries(false, |_| {
+            step += 1;
+            match step {
+                1 => {
+                    let h = SearchHeader {
+                        transid: 0,
+                        objectid: 0,
+                        offset: (1u64 << 48) | 5,
+                        item_type: BTRFS_QGROUP_INFO_KEY,
+                        len: item.len() as u32,
+                    };
+                    Ok((vec![(h, item.clone())], Some(h)))
+                }
+                2 => {
+                    let h = SearchHeader {
+                        transid: 0,
+                        objectid: 0,
+                        offset: 256,
+                        item_type: BTRFS_QGROUP_INFO_KEY,
+                        len: item.len() as u32,
+                    };
+                    Ok((vec![(h, item.clone())], Some(h)))
+                }
+                _ => Ok((Vec::new(), None)),
+            }
+        })
+        .unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!((entries[0].level, entries[0].subvol_id), (0, 256));
+        assert_eq!((entries[1].level, entries[1].subvol_id), (1, 5));
+
+        // Reaching the end of the keyspace completes without another batch.
+        let end_entries = collect_qgroup_entries(true, |_| {
+            let h = SearchHeader {
+                transid: 0,
+                objectid: u64::MAX,
+                offset: u64::MAX,
+                item_type: u32::MAX,
+                len: item.len() as u32,
+            };
+            Ok((vec![(h, item.clone())], Some(h)))
+        })
+        .unwrap();
+        assert_eq!(end_entries.len(), 1);
+        assert_eq!(end_entries[0].shared_bytes, None);
     }
 
     #[cfg(not(tarpaulin_include))]
@@ -1046,14 +1148,23 @@ mod tests {
         ));
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         if is_btrfs(dir) {
-            // Unprivileged callers must get PermissionDenied; root callers get
-            // QuotasDisabled or a valid report without panicking.
-            let res = query_btrfs_qgroups(dir);
-            if unsafe { libc::geteuid() } != 0 {
-                assert!(matches!(res, Err(BtrfsQgroupError::PermissionDenied)));
-            } else {
-                assert!(matches!(res, Ok(_) | Err(BtrfsQgroupError::QuotasDisabled)));
+            let scratch = scratch("qgroup-symlink");
+            let link = scratch.join("subvol-link");
+            std::os::unix::fs::symlink(dir, &link).unwrap();
+            // Unprivileged callers must get PermissionDenied (not ELOOP on symlinks);
+            // root callers get QuotasDisabled or a valid report without panicking.
+            for target in [dir, link.as_path()] {
+                let res = query_btrfs_qgroups(target);
+                if unsafe { libc::geteuid() } != 0 {
+                    assert!(
+                        matches!(res, Err(BtrfsQgroupError::PermissionDenied)),
+                        "target={target:?} res={res:?}"
+                    );
+                } else {
+                    assert!(matches!(res, Ok(_) | Err(BtrfsQgroupError::QuotasDisabled)));
+                }
             }
+            let _ = std::fs::remove_dir_all(&scratch);
         }
     }
 }

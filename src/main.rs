@@ -1013,7 +1013,7 @@ fn format_btrfs_qgroups_text(
         );
     }
     if report.status.is_simple_mode {
-        out.push_str("  Mode: simple quotas (squota)\n");
+        out.push_str("  Mode: simple quotas (squota) — shared vs exclusive usage is not tracked\n");
     }
     out.push_str(SECTION_RULE);
     out.push('\n');
@@ -1030,12 +1030,16 @@ fn format_btrfs_qgroups_text(
             } else {
                 ""
             };
+            let shared = entry
+                .shared_bytes
+                .map(format_size)
+                .unwrap_or_else(|| "n/a".to_string());
             out.push_str(&format!(
                 "  {:<12} {:<12} {:<12} {:<12}{marker}\n",
                 ghostdu::fs::btrfs::format_qgroup_id(entry.qgroupid),
                 format_size(entry.referenced_bytes),
                 format_size(entry.exclusive_bytes),
-                format_size(entry.shared_bytes),
+                shared,
             ));
         }
     }
@@ -1302,7 +1306,7 @@ mod cli_tests {
                     subvol_id: 256,
                     referenced_bytes: 2048,
                     exclusive_bytes: 512,
-                    shared_bytes: 1536,
+                    shared_bytes: Some(1536),
                 },
                 QgroupEntry {
                     qgroupid: (1u64 << 48) | 1,
@@ -1310,7 +1314,7 @@ mod cli_tests {
                     subvol_id: 1,
                     referenced_bytes: 4096,
                     exclusive_bytes: 1024,
-                    shared_bytes: 3072,
+                    shared_bytes: None,
                 },
             ],
             ..empty
@@ -1319,6 +1323,7 @@ mod cli_tests {
         assert!(text.contains("0/256"));
         assert!(text.contains("1/1"));
         assert!(text.contains(" *"));
+        assert!(text.contains("n/a"));
         assert!(!text.contains("INCONSISTENT"));
     }
 
