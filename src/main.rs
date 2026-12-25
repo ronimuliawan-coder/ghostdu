@@ -183,7 +183,12 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
     let target_path = cli.path.clone();
 
     if !target_path.exists() {
-        return Err(format!("Path {target_path:?} does not exist").into());
+        return report_or_err(
+            cli.json,
+            cli_mode(&cli),
+            1,
+            format!("Path {target_path:?} does not exist"),
+        );
     }
 
     let scan_options = ScannerOptions {
@@ -200,9 +205,12 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             || cli.trash
             || cli.yes)
     {
-        return Err(
-            "Cannot combine diff with --export, --import, --plan, --json, --trash, or --yes".into(),
-        );
+        return Ok(emit_cli_error(
+            cli.json,
+            "diff",
+            2,
+            "Cannot combine diff with --export, --import, --plan, --json, --trash, or --yes",
+        ));
     }
 
     if let Some(Commands::Diff { before, after }) = &cli.command {
@@ -222,21 +230,23 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
 
     if cli.trash {
         if !cli.yes {
-            return Err(
-                "Refusing to move items to trash without --yes (run with --plan to preview)".into(),
+            return report_or_err(
+                cli.json,
+                "trash",
+                1,
+                "Refusing to move items to trash without --yes (run with --plan to preview)"
+                    .to_string(),
             );
         }
         return run_trash(target_path, &scan_options, cli.json);
     }
 
     if cli.plan {
-        run_plan(target_path, &scan_options, cli.json)?;
-        return Ok(0);
+        return run_plan(target_path, &scan_options, cli.json);
     }
 
     if cli.json {
-        run_headless_json(target_path, &scan_options)?;
-        return Ok(0);
+        return run_headless_json(target_path, &scan_options);
     }
 
     // Auto-detect non-interactive terminal (e.g. piped or redirected)
@@ -1150,6 +1160,76 @@ struct SummaryReportJson {
 }
 
 #[derive(serde::Serialize)]
+struct ErrorReportJson {
+    schema_version: u32,
+    tool_version: &'static str,
+    mode: &'static str,
+    exit_code: i32,
+    error: String,
+}
+
+fn cli_mode(cli: &Cli) -> &'static str {
+    if cli.command.is_some() {
+        "diff"
+    } else if cli.trash {
+        "trash"
+    } else if cli.plan {
+        "plan"
+    } else {
+        "summary"
+    }
+}
+
+fn build_error_json(mode: &'static str, exit_code: i32, message: &str) -> String {
+    let report = ErrorReportJson {
+        schema_version: CLI_JSON_SCHEMA_VERSION,
+        tool_version: env!("CARGO_PKG_VERSION"),
+        mode,
+        exit_code,
+        error: message.to_string(),
+    };
+    serde_json::to_string(&report).expect("error report JSON serialization cannot fail")
+}
+
+fn emit_cli_error(as_json: bool, mode: &'static str, exit_code: i32, message: &str) -> i32 {
+    if as_json {
+        println!("{}", build_error_json(mode, exit_code, message));
+    }
+    eprintln!("ghostdu error: {message}");
+    exit_code
+}
+
+fn report_or_err(
+    as_json: bool,
+    mode: &'static str,
+    exit_code: i32,
+    message: String,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    if as_json {
+        Ok(emit_cli_error(true, mode, exit_code, &message))
+    } else {
+        Err(message.into())
+    }
+}
+
+fn with_cli_scan<F>(
+    target_path: &std::path::Path,
+    scan_options: &ScannerOptions,
+    as_json: bool,
+    mode: &'static str,
+    on_scanned: F,
+) -> Result<i32, Box<dyn std::error::Error>>
+where
+    F: FnOnce(&ghostdu::fs::ScannedTree) -> i32,
+{
+    let stop_signal = Arc::new(AtomicBool::new(false));
+    match scan_directory_with_options(target_path, None, stop_signal, scan_options.clone()) {
+        Ok(scanned) => Ok(on_scanned(&scanned)),
+        Err(error) => report_or_err(as_json, mode, 1, error),
+    }
+}
+
+#[derive(serde::Serialize)]
 struct PlanItemJson {
     display: String,
     targets: Vec<String>,
@@ -1158,6 +1238,8 @@ struct PlanItemJson {
     size: u64,
     trash_only_delete: bool,
     is_complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unattended_skip_reason: Option<&'static str>,
 }
 
 #[derive(serde::Serialize)]
@@ -1339,6 +1421,7 @@ fn build_plan_json(
                     size: item.size,
                     trash_only_delete: item.trash_only_delete,
                     is_complete: item.is_complete,
+                    unattended_skip_reason: item.unattended_skip_reason,
                 })
                 .collect(),
         })
@@ -1408,12 +1491,18 @@ fn format_plan_text(
                 } else {
                     " [partial scan]"
                 };
+                let manual = if item.unattended_skip_reason.is_some() && !item.trash_only_delete {
+                    " [manual selection only]"
+                } else {
+                    ""
+                };
                 out.push_str(&format!(
-                    "    {:<12} {}{}{}\n",
+                    "    {:<12} {}{}{}{}\n",
                     format_size(item.size),
                     sanitize_control_chars(&item.display),
                     marker,
                     partial,
+                    manual,
                 ));
             }
         }
@@ -1442,6 +1531,8 @@ fn format_plan_text(
 #[derive(serde::Serialize)]
 struct TrashIssueJson {
     path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path_bytes: Option<Vec<u8>>,
     reason: String,
 }
 
@@ -1449,6 +1540,8 @@ struct TrashIssueJson {
 struct TrashSkippedJson {
     display: String,
     targets: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    targets_bytes: Option<Vec<Vec<u8>>>,
     size: u64,
     reason: &'static str,
 }
@@ -1460,29 +1553,33 @@ struct TrashReportJson {
     mode: &'static str,
     dry_run: bool,
     root_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_path_bytes: Option<Vec<u8>>,
     is_complete: bool,
     exit_code: i32,
     succeeded: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    succeeded_bytes: Option<Vec<Vec<u8>>>,
     failed: Vec<TrashIssueJson>,
     warnings: Vec<TrashIssueJson>,
     skipped: Vec<TrashSkippedJson>,
 }
 
-const SKIP_TRASH_ONLY_REASON: &str = "trash contents require permanent delete in TUI";
-
 fn build_trash_json(
     root_path: &std::path::Path,
     is_complete: bool,
     result: &ghostdu::ops::trash::TrashResult,
-    skipped: &[ghostdu::ops::CleanableItem],
+    skipped: &[ghostdu::ops::SkippedPlanItem],
     exit_code: i32,
 ) -> String {
+    use std::os::unix::ffi::OsStrExt;
     let report = TrashReportJson {
         schema_version: CLI_JSON_SCHEMA_VERSION,
         tool_version: env!("CARGO_PKG_VERSION"),
         mode: "trash",
         dry_run: false,
         root_path: root_path.to_string_lossy().into_owned(),
+        root_path_bytes: non_utf8_bytes(root_path.as_os_str().as_bytes()),
         is_complete,
         exit_code,
         succeeded: result
@@ -1490,11 +1587,13 @@ fn build_trash_json(
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect(),
+        succeeded_bytes: targets_bytes_if_any(&result.succeeded),
         failed: result
             .failed
             .iter()
             .map(|(p, reason)| TrashIssueJson {
                 path: p.to_string_lossy().into_owned(),
+                path_bytes: non_utf8_bytes(p.as_os_str().as_bytes()),
                 reason: reason.clone(),
             })
             .collect(),
@@ -1503,20 +1602,23 @@ fn build_trash_json(
             .iter()
             .map(|(p, reason)| TrashIssueJson {
                 path: p.to_string_lossy().into_owned(),
+                path_bytes: non_utf8_bytes(p.as_os_str().as_bytes()),
                 reason: reason.clone(),
             })
             .collect(),
         skipped: skipped
             .iter()
-            .map(|item| TrashSkippedJson {
-                display: item.display.clone(),
-                targets: item
+            .map(|entry| TrashSkippedJson {
+                display: entry.item.display.clone(),
+                targets: entry
+                    .item
                     .targets
                     .iter()
                     .map(|p| p.to_string_lossy().into_owned())
                     .collect(),
-                size: item.size,
-                reason: SKIP_TRASH_ONLY_REASON,
+                targets_bytes: targets_bytes_if_any(&entry.item.targets),
+                size: entry.item.size,
+                reason: entry.reason,
             })
             .collect(),
     };
@@ -1527,7 +1629,7 @@ fn format_trash_text(
     root_path: &std::path::Path,
     is_complete: bool,
     result: &ghostdu::ops::trash::TrashResult,
-    skipped: &[ghostdu::ops::CleanableItem],
+    skipped: &[ghostdu::ops::SkippedPlanItem],
 ) -> String {
     let mut out = String::new();
     out.push_str(SECTION_RULE);
@@ -1543,7 +1645,7 @@ fn format_trash_text(
     out.push_str(SECTION_RULE);
     out.push('\n');
     out.push_str(&format!(
-        "  Moved: {} | Failed: {} | Skipped (trash-only): {} | Warnings: {}\n",
+        "  Moved: {} | Failed: {} | Skipped: {} | Warnings: {}\n",
         result.succeeded.len(),
         result.failed.len(),
         skipped.len(),
@@ -1569,11 +1671,11 @@ fn format_trash_text(
             sanitize_control_chars(reason),
         ));
     }
-    for item in skipped {
+    for entry in skipped {
         out.push_str(&format!(
             "  ↷ {} ({})\n",
-            sanitize_control_chars(&item.display),
-            SKIP_TRASH_ONLY_REASON,
+            sanitize_control_chars(&entry.item.display),
+            entry.reason,
         ));
     }
     out.push_str(SECTION_RULE);
@@ -1581,11 +1683,14 @@ fn format_trash_text(
     out
 }
 
-fn trash_exit_code(result: &ghostdu::ops::trash::TrashResult) -> i32 {
-    if result.failed.is_empty() {
-        0
-    } else {
+fn trash_exit_code(
+    result: &ghostdu::ops::trash::TrashResult,
+    skipped: &[ghostdu::ops::SkippedPlanItem],
+) -> i32 {
+    if !result.failed.is_empty() || skipped.iter().any(|entry| entry.is_partial) {
         3
+    } else {
+        0
     }
 }
 
@@ -1594,88 +1699,89 @@ fn run_trash(
     scan_options: &ScannerOptions,
     as_json: bool,
 ) -> Result<i32, Box<dyn std::error::Error>> {
-    let stop_signal = Arc::new(AtomicBool::new(false));
-    let scanned =
-        scan_directory_with_options(&target_path, None, stop_signal, scan_options.clone())?;
-    let groups = ghostdu::ops::collect_cleanable_groups(&scanned.root_path, &scanned.root);
-    let (targets, skipped) =
-        ghostdu::ops::collect_trash_targets(&scanned.root_path, &scanned.root, &groups);
-    let result = ghostdu::ops::move_verified_to_trash(&targets);
-    let exit_code = trash_exit_code(&result);
-    if as_json {
-        println!(
-            "{}",
-            build_trash_json(
-                &scanned.root_path,
-                scanned.root.is_complete,
-                &result,
-                &skipped,
-                exit_code,
-            )
+    with_cli_scan(&target_path, scan_options, as_json, "trash", |scanned| {
+        let groups = ghostdu::ops::collect_cleanable_groups_with_options(
+            &scanned.root_path,
+            &scanned.root,
+            true,
         );
-    } else {
-        print!(
-            "{}",
-            format_trash_text(
-                &scanned.root_path,
-                scanned.root.is_complete,
-                &result,
-                &skipped,
-            )
-        );
-    }
-    Ok(exit_code)
+        let (targets, skipped) =
+            ghostdu::ops::collect_trash_targets(&scanned.root_path, &scanned.root, &groups);
+        let result = ghostdu::ops::move_verified_to_trash(&targets);
+        let exit_code = trash_exit_code(&result, &skipped);
+        if as_json {
+            println!(
+                "{}",
+                build_trash_json(
+                    &scanned.root_path,
+                    scanned.root.is_complete,
+                    &result,
+                    &skipped,
+                    exit_code,
+                )
+            );
+        } else {
+            print!(
+                "{}",
+                format_trash_text(
+                    &scanned.root_path,
+                    scanned.root.is_complete,
+                    &result,
+                    &skipped,
+                )
+            );
+        }
+        exit_code
+    })
 }
 
 fn run_plan(
     target_path: PathBuf,
     scan_options: &ScannerOptions,
     as_json: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let stop_signal = Arc::new(AtomicBool::new(false));
-    let scanned =
-        scan_directory_with_options(&target_path, None, stop_signal, scan_options.clone())?;
-    let groups = ghostdu::ops::collect_cleanable_groups_with_options(
-        &scanned.root_path,
-        &scanned.root,
-        true,
-    );
-    if as_json {
-        println!(
-            "{}",
-            build_plan_json(&scanned.root_path, scanned.root.is_complete, &groups)
+) -> Result<i32, Box<dyn std::error::Error>> {
+    with_cli_scan(&target_path, scan_options, as_json, "plan", |scanned| {
+        let groups = ghostdu::ops::collect_cleanable_groups_with_options(
+            &scanned.root_path,
+            &scanned.root,
+            true,
         );
-    } else {
-        print!(
-            "{}",
-            format_plan_text(&scanned.root_path, scanned.root.is_complete, &groups)
-        );
-    }
-    Ok(())
+        if as_json {
+            println!(
+                "{}",
+                build_plan_json(&scanned.root_path, scanned.root.is_complete, &groups)
+            );
+        } else {
+            print!(
+                "{}",
+                format_plan_text(&scanned.root_path, scanned.root.is_complete, &groups)
+            );
+        }
+        0
+    })
 }
 
 fn run_headless_json(
     target_path: PathBuf,
     scan_options: &ScannerOptions,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let stop_signal = Arc::new(AtomicBool::new(false));
-    let scanned =
-        scan_directory_with_options(&target_path, None, stop_signal, scan_options.clone())?;
-    let fs_info = ghostdu::fs::query_fs_info(&scanned.root_path);
-    let docker_info = ghostdu::ghost::fetch_docker_disk_info();
-    let deleted_open = ghostdu::ghost::scan_deleted_open_files();
-    println!(
-        "{}",
-        build_summary_json(
-            &scanned.root,
-            &scanned.root_path,
-            true,
-            fs_info.as_ref(),
-            Some(&docker_info),
-            Some(&deleted_open),
-        )
-    );
-    Ok(())
+) -> Result<i32, Box<dyn std::error::Error>> {
+    with_cli_scan(&target_path, scan_options, true, "summary", |scanned| {
+        let fs_info = ghostdu::fs::query_fs_info(&scanned.root_path);
+        let docker_info = ghostdu::ghost::fetch_docker_disk_info();
+        let deleted_open = ghostdu::ghost::scan_deleted_open_files();
+        println!(
+            "{}",
+            build_summary_json(
+                &scanned.root,
+                &scanned.root_path,
+                true,
+                fs_info.as_ref(),
+                Some(&docker_info),
+                Some(&deleted_open),
+            )
+        );
+        0
+    })
 }
 
 fn run_headless_summary(
@@ -1875,20 +1981,35 @@ mod cli_tests {
         assert!(Cli::try_parse_from(["ghostdu", "--yes"]).is_err());
         assert!(Cli::try_parse_from(["ghostdu", "--sort", "bogus"]).is_err());
         assert!(Cli::try_parse_from(["ghostdu", "--print-completions", "bogus"]).is_err());
-        assert!(run(parse(&[
-            "ghostdu", "--export", "a.json", "diff", "b.json", "c.json"
-        ]))
-        .is_err());
-        assert!(run(parse(&[
-            "ghostdu", "--import", "a.json", "diff", "b.json", "c.json"
-        ]))
-        .is_err());
-        assert!(run(parse(&["ghostdu", "--plan", "diff", "b.json", "c.json"])).is_err());
-        assert!(run(parse(&["ghostdu", "--json", "diff", "b.json", "c.json"])).is_err());
-        assert!(run(parse(&[
-            "ghostdu", "--trash", "--yes", "diff", "b.json", "c.json"
-        ]))
-        .is_err());
+        assert_eq!(
+            run(parse(&[
+                "ghostdu", "--export", "a.json", "diff", "b.json", "c.json"
+            ]))
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            run(parse(&[
+                "ghostdu", "--import", "a.json", "diff", "b.json", "c.json"
+            ]))
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            run(parse(&["ghostdu", "--plan", "diff", "b.json", "c.json"])).unwrap(),
+            2
+        );
+        assert_eq!(
+            run(parse(&["ghostdu", "--json", "diff", "b.json", "c.json"])).unwrap(),
+            2
+        );
+        assert_eq!(
+            run(parse(&[
+                "ghostdu", "--trash", "--yes", "diff", "b.json", "c.json"
+            ]))
+            .unwrap(),
+            2
+        );
         assert!(parse(&["ghostdu", "--plan", "--json"]).plan);
         assert!(parse(&["ghostdu", "--plan", "--json"]).json);
         let trash_cli = parse(&["ghostdu", "--trash", "--yes", "--json"]);
@@ -1897,10 +2018,41 @@ mod cli_tests {
 
     #[test]
     fn trash_flag_requires_yes_and_formats_reports_and_exit_codes() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_string_lossy().into_owned();
         let err = run(parse(&["ghostdu", "--trash", &path])).unwrap_err();
         assert!(err.to_string().contains("--yes"));
+        assert_eq!(
+            run(parse(&["ghostdu", "--trash", "--json", &path])).unwrap(),
+            1
+        );
+        assert_eq!(
+            run(parse(&["ghostdu", "--json", "/nonexistent-ghostdu-path"])).unwrap(),
+            1
+        );
+        assert_eq!(cli_mode(&parse(&["ghostdu", "--plan", "--json"])), "plan");
+        assert_eq!(cli_mode(&parse(&["ghostdu", "--trash", "--yes"])), "trash");
+        assert_eq!(
+            cli_mode(&parse(&["ghostdu", "--json", "diff", "a.json", "b.json"])),
+            "diff"
+        );
+        assert_eq!(cli_mode(&parse(&["ghostdu", "--json"])), "summary");
+        let missing_scan = with_cli_scan(
+            std::path::Path::new("/nonexistent-ghostdu-scan"),
+            &ScannerOptions::default(),
+            true,
+            "plan",
+            |_| 0,
+        );
+        assert_eq!(missing_scan.unwrap(), 1);
+        let err_json = build_error_json("trash", 1, "boom");
+        let err_val: serde_json::Value = serde_json::from_str(&err_json).unwrap();
+        assert_eq!(err_val["schema_version"], 1);
+        assert_eq!(err_val["mode"], "trash");
+        assert_eq!(err_val["exit_code"], 1);
+        assert_eq!(err_val["error"], "boom");
 
         // Empty directory performs no trash writes and returns exit 0 in both modes.
         assert_eq!(
@@ -1912,32 +2064,59 @@ mod cli_tests {
             0
         );
 
+        let non_utf8 = PathBuf::from(OsStr::from_bytes(b"/r/.cache/\xffbad"));
         let result = ghostdu::ops::trash::TrashResult {
-            succeeded: vec![PathBuf::from("/r/.cache/pip")],
+            succeeded: vec![non_utf8],
             failed: vec![(PathBuf::from("/r/.cache/bad"), "denied\u{1b}!".to_string())],
             warnings: vec![(PathBuf::from("/r/.cache/pip"), "fallback".to_string())],
         };
-        let skipped = vec![ghostdu::ops::CleanableItem {
-            category: ghostdu::ops::PlanCategory::Trash,
-            display: "/r/.local/share/Trash/files".to_string(),
-            targets: vec![PathBuf::from("/r/.local/share/Trash/files")],
-            size: 128,
-            trash_only_delete: true,
+        let skipped = vec![ghostdu::ops::SkippedPlanItem {
+            item: ghostdu::ops::CleanableItem {
+                category: ghostdu::ops::PlanCategory::Trash,
+                display: "/r/.local/share/Trash/files".to_string(),
+                targets: vec![PathBuf::from("/r/.local/share/Trash/files")],
+                size: 128,
+                trash_only_delete: true,
+                is_complete: true,
+                unattended_skip_reason: Some(ghostdu::ops::plan::SKIP_TRASH_ONLY_REASON),
+            },
+            reason: ghostdu::ops::plan::SKIP_TRASH_ONLY_REASON,
+            is_partial: false,
         }];
-        assert_eq!(trash_exit_code(&result), 3);
+        let partial_skipped = vec![ghostdu::ops::SkippedPlanItem {
+            item: ghostdu::ops::CleanableItem {
+                category: ghostdu::ops::PlanCategory::PackageAndBuildCache,
+                display: "/r/proj/target".to_string(),
+                targets: vec![PathBuf::from("/r/proj/target")],
+                size: 512,
+                trash_only_delete: false,
+                is_complete: false,
+                unattended_skip_reason: None,
+            },
+            reason: ghostdu::ops::plan::SKIP_PARTIAL_SCAN_REASON,
+            is_partial: true,
+        }];
+        assert_eq!(trash_exit_code(&result, &skipped), 3);
         assert_eq!(
-            trash_exit_code(&ghostdu::ops::trash::TrashResult::default()),
+            trash_exit_code(
+                &ghostdu::ops::trash::TrashResult::default(),
+                &partial_skipped
+            ),
+            3
+        );
+        assert_eq!(
+            trash_exit_code(&ghostdu::ops::trash::TrashResult::default(), &skipped),
             0
         );
 
         let text = format_trash_text(std::path::Path::new("/r"), false, &result, &skipped);
         assert!(text.contains("PARTIAL SCAN"));
-        assert!(text.contains("Moved: 1 | Failed: 1 | Skipped (trash-only): 1 | Warnings: 1"));
-        assert!(text.contains("✔ /r/.cache/pip"));
+        assert!(text.contains("Moved: 1 | Failed: 1 | Skipped: 1 | Warnings: 1"));
+        assert!(text.contains("✔ /r/.cache/"));
         assert!(text.contains("⚠ /r/.cache/pip: fallback"));
         assert!(text.contains("✗ /r/.cache/bad: denied\u{241b}!"));
         assert!(!text.contains('\u{1b}'));
-        assert!(text.contains(SKIP_TRASH_ONLY_REASON));
+        assert!(text.contains(ghostdu::ops::plan::SKIP_TRASH_ONLY_REASON));
 
         let raw = build_trash_json(std::path::Path::new("/r"), false, &result, &skipped, 3);
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
@@ -1945,10 +2124,13 @@ mod cli_tests {
         assert_eq!(parsed["mode"], "trash");
         assert_eq!(parsed["dry_run"], false);
         assert_eq!(parsed["exit_code"], 3);
-        assert_eq!(parsed["succeeded"][0], "/r/.cache/pip");
+        assert!(parsed.get("succeeded_bytes").is_some());
         assert_eq!(parsed["failed"][0]["path"], "/r/.cache/bad");
         assert_eq!(parsed["warnings"][0]["reason"], "fallback");
-        assert_eq!(parsed["skipped"][0]["reason"], SKIP_TRASH_ONLY_REASON);
+        assert_eq!(
+            parsed["skipped"][0]["reason"],
+            ghostdu::ops::plan::SKIP_TRASH_ONLY_REASON
+        );
     }
 
     #[test]
@@ -2046,6 +2228,7 @@ mod cli_tests {
                     size: 4096,
                     trash_only_delete: false,
                     is_complete: false,
+                    unattended_skip_reason: Some(ghostdu::ops::plan::SKIP_UNVERIFIED_TARGET_REASON),
                 }],
             },
             ghostdu::ops::CleanableGroup {
@@ -2059,6 +2242,7 @@ mod cli_tests {
                     size: 1024,
                     trash_only_delete: true,
                     is_complete: true,
+                    unattended_skip_reason: Some(ghostdu::ops::plan::SKIP_TRASH_ONLY_REASON),
                 }],
             },
         ];
@@ -2067,6 +2251,7 @@ mod cli_tests {
         assert!(plan_text.contains("\u{241b}x"));
         assert!(plan_text.contains("[permanent delete only]"));
         assert!(plan_text.contains("[partial scan]"));
+        assert!(plan_text.contains("[manual selection only]"));
         assert!(plan_text.contains("(2 items, 3 targets)"));
         assert!(plan_text.contains("No changes made (dry run)."));
         let single_text = format_plan_text(

@@ -1,4 +1,7 @@
-use super::delete::{prepare_target_with_mount_roots, protected_dir_identities, verify_identity};
+use super::delete::{
+    prepare_target_strict_with_mount_roots, prepare_target_with_mount_roots,
+    protected_dir_identities, verify_identity,
+};
 use crate::fs::scanner::{parse_mount_points, parse_mount_roots};
 use rustix::fs::{
     mkdirat, openat2, renameat_with, unlinkat, AtFlags, Mode, OFlags, RenameFlags, ResolveFlags,
@@ -66,13 +69,27 @@ pub fn move_verified_to_trash(targets: &[super::plan::TrashPlanItem]) -> TrashRe
             paths.push(item.path.clone());
         }
         if !paths.is_empty() {
-            let batch = move_to_trash_confirmed(&paths, &identities);
+            let batch = move_to_trash_confirmed_strict(&paths, &identities);
             overall.succeeded.extend(batch.succeeded);
             overall.failed.extend(batch.failed);
             overall.warnings.extend(batch.warnings);
         }
     }
     overall
+}
+
+fn move_to_trash_confirmed_strict(
+    paths: &[PathBuf],
+    identities: &super::TargetIdentities,
+) -> TrashResult {
+    trash_with_destination_mode(
+        paths,
+        |path, target| super::verify_confirmed(identities, path, target),
+        trash_directory,
+        fs::read("/proc/self/mountinfo"),
+        protected_dir_identities(),
+        true,
+    )
 }
 
 fn trash_with_verification<P: AsRef<Path>>(
@@ -99,9 +116,20 @@ fn trash_with_destination<P: AsRef<Path>>(
 fn trash_with_destination_impl<P: AsRef<Path>>(
     paths: &[P],
     verify: impl Fn(&Path, &File) -> io::Result<()>,
+    resolve: impl FnMut(&File) -> io::Result<(File, Option<PathBuf>, Option<String>)>,
+    mountinfo: io::Result<Vec<u8>>,
+    protected: Vec<(PathBuf, u64, u64)>,
+) -> TrashResult {
+    trash_with_destination_mode(paths, verify, resolve, mountinfo, protected, false)
+}
+
+fn trash_with_destination_mode<P: AsRef<Path>>(
+    paths: &[P],
+    verify: impl Fn(&Path, &File) -> io::Result<()>,
     mut resolve: impl FnMut(&File) -> io::Result<(File, Option<PathBuf>, Option<String>)>,
     mountinfo: io::Result<Vec<u8>>,
     protected: Vec<(PathBuf, u64, u64)>,
+    strict_no_symlinks: bool,
 ) -> TrashResult {
     let mut result = TrashResult::default();
     // Exactly one mountinfo read per batch (review round 1, Qodo finding 6;
@@ -125,8 +153,11 @@ fn trash_with_destination_impl<P: AsRef<Path>>(
         // The warning is produced by a successful resolve, so it is carried out
         // alongside the move result and only recorded when the move also worked.
         let moved: io::Result<Option<String>> = (|| {
-            let (parent, name, target) =
-                prepare_target_with_mount_roots(path, &mount_roots, &protected)?;
+            let (parent, name, target) = if strict_no_symlinks {
+                prepare_target_strict_with_mount_roots(path, &mount_roots, &protected)?
+            } else {
+                prepare_target_with_mount_roots(path, &mount_roots, &protected)?
+            };
             verify(path, &target)?;
             topology.check_target(&target)?;
             let original = fd_path(&parent)?.join(OsStr::from_bytes(name.to_bytes()));
@@ -2124,5 +2155,53 @@ mod coverage_tests {
         // Empty plan performs no work.
         let empty = move_verified_to_trash(&[]);
         assert!(empty.succeeded.is_empty() && empty.failed.is_empty() && empty.warnings.is_empty());
+    }
+
+    #[test]
+    fn strict_prepare_rejects_parent_swapped_to_symlink_targeting_same_hardlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_a = dir.path().join("dir_a");
+        let dir_b = dir.path().join("dir_b");
+        let dir_a_moved = dir.path().join("dir_a_moved");
+        std::fs::create_dir(&dir_a).unwrap();
+        std::fs::create_dir(&dir_b).unwrap();
+
+        let target_a = dir_a.join("shared.log");
+        let target_b = dir_b.join("shared.log");
+        std::fs::write(&target_a, "payload").unwrap();
+        std::fs::hard_link(&target_a, &target_b).unwrap();
+        let meta = std::fs::symlink_metadata(&target_a).unwrap();
+        let identity = crate::ops::TargetIdentity::capture(&target_a).unwrap();
+
+        // Simulate swapping the parent directory with a symlink to dir_b, which
+        // holds a different link to the exact same (dev, ino).
+        std::fs::rename(&dir_a, &dir_a_moved).unwrap();
+        std::os::unix::fs::symlink(&dir_b, &dir_a).unwrap();
+
+        let mount_roots = parse_mount_roots(&fs::read("/proc/self/mountinfo").unwrap());
+        let protected = protected_dir_identities();
+
+        // Non-strict canonicalizes dir_a -> dir_b and would open the wrong link.
+        let (_, _, followed) =
+            prepare_target_with_mount_roots(&target_a, &mount_roots, &protected).unwrap();
+        let mut ids = crate::ops::TargetIdentities::new();
+        ids.insert(target_a.clone(), identity.clone());
+        assert!(crate::ops::verify_confirmed(&ids, &target_a, &followed).is_ok());
+
+        // Strict preparation refuses the symlinked parent without canonicalizing.
+        assert!(
+            prepare_target_strict_with_mount_roots(&target_a, &mount_roots, &protected).is_err()
+        );
+
+        let result = move_verified_to_trash(&[crate::ops::plan::TrashPlanItem {
+            path: target_a,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            is_dir: false,
+            is_symlink: false,
+        }]);
+        assert!(result.succeeded.is_empty());
+        assert_eq!(result.failed.len(), 1);
+        assert!(target_b.exists(), "alternate hard link must stay untouched");
     }
 }

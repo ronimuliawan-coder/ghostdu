@@ -92,6 +92,26 @@ pub(super) fn prepare_target_with_mount_roots(
     mount_roots: &HashMap<PathBuf, MountRoot>,
     protected: &[(PathBuf, u64, u64)],
 ) -> io::Result<(File, CString, File)> {
+    prepare_target_impl(path, mount_roots, protected, true)
+}
+
+/// Strict variant for already-verified absolute scan paths: skips parent
+/// `canonicalize()` so a parent replaced with a symlink to another directory
+/// containing a matching hard link is rejected by `ResolveFlags::NO_SYMLINKS`.
+pub(super) fn prepare_target_strict_with_mount_roots(
+    path: &Path,
+    mount_roots: &HashMap<PathBuf, MountRoot>,
+    protected: &[(PathBuf, u64, u64)],
+) -> io::Result<(File, CString, File)> {
+    prepare_target_impl(path, mount_roots, protected, false)
+}
+
+fn prepare_target_impl(
+    path: &Path,
+    mount_roots: &HashMap<PathBuf, MountRoot>,
+    protected: &[(PathBuf, u64, u64)],
+    allow_parent_canonicalize: bool,
+) -> io::Result<(File, CString, File)> {
     check_safety(path)?;
     let name = path
         .file_name()
@@ -101,11 +121,15 @@ pub(super) fn prepare_target_with_mount_roots(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let canonical_parent = parent_path.canonicalize()?;
-    // Fail closed if an ancestor becomes a symlink while opening the canonical parent.
+    let expected_parent = if allow_parent_canonicalize {
+        parent_path.canonicalize()?
+    } else {
+        parent_path.to_path_buf()
+    };
+    // Fail closed if an ancestor becomes a symlink while opening the parent.
     let parent = File::from(openat2(
         CWD,
-        &canonical_parent,
+        &expected_parent,
         OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
         ResolveFlags::NO_SYMLINKS,
@@ -116,12 +140,12 @@ pub(super) fn prepare_target_with_mount_roots(
     // open above and this readlink (untestable in-process by construction; the
     // ancestor-redirection test covers the companion threat). The eager
     // `ok_or` keeps every line covered; it only materializes on a real race.
-    (pinned_path == canonical_parent)
+    (pinned_path == expected_parent)
         .then_some(())
         .ok_or(io::Error::other(
             "Target parent changed during verification",
         ))?;
-    check_not_under_protected_mount_alias(&canonical_parent, mount_roots, protected)?;
+    check_not_under_protected_mount_alias(&expected_parent, mount_roots, protected)?;
     check_safety(&pinned_path.join(std::ffi::OsStr::from_bytes(name.to_bytes())))?;
     let target = open_child(&parent, &name)?;
     reject_protected_alias(&target, protected)?;

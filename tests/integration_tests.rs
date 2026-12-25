@@ -1706,24 +1706,47 @@ fn cli_trash_enforces_yes_and_moves_safe_targets_to_isolated_xdg_trash() {
 
     let xdg = tempfile::tempdir().expect("create isolated XDG_DATA_HOME");
     let root = tempfile::tempdir().expect("create scan fixture");
-    let safe_dir = root.path().join("target");
-    fs::create_dir(&safe_dir).unwrap();
+
+    // Verified Rust target (sibling Cargo.toml) moves to Trash.
+    let rust_proj = root.path().join("project");
+    let safe_dir = rust_proj.join("target");
+    fs::create_dir_all(&safe_dir).unwrap();
+    fs::write(rust_proj.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
     fs::write(safe_dir.join("artifact.bin"), "build-output").unwrap();
+
+    // Known log directory entry moves to Trash.
+    let known_log_dir = root.path().join(".local/state/logs");
+    fs::create_dir_all(&known_log_dir).unwrap();
+    let known_log = known_log_dir.join("app.log");
+    fs::write(&known_log, "runtime-log").unwrap();
+
+    // Bare name-only matches must be skipped in unattended --trash --yes.
+    let bare_target = root.path().join("docs/target");
+    fs::create_dir_all(&bare_target).unwrap();
+    fs::write(bare_target.join("keep.txt"), "user-notes").unwrap();
+    let bare_log = root.path().join("docs/notes.log");
+    fs::write(&bare_log, "journal").unwrap();
+
+    // Recheck dir stays untouched.
     let recheck_dir = root.path().join("node_modules");
     fs::create_dir(&recheck_dir).unwrap();
     fs::write(recheck_dir.join("index.js"), "pkg").unwrap();
 
-    // Wait: on systems where /tmp is a separate tmpfs, XDG_DATA_HOME under /tmp
-    // stays on the same filesystem as `root` (also under /tmp).
     let bin = env!("CARGO_BIN_EXE_ghostdu");
 
     let missing_yes = Command::new(bin)
-        .arg("--trash")
+        .args(["--trash", "--json"])
         .arg(root.path())
         .env("XDG_DATA_HOME", xdg.path())
         .output()
         .unwrap();
     assert_eq!(missing_yes.status.code(), Some(1));
+    let missing_yes_json: serde_json::Value = serde_json::from_slice(&missing_yes.stdout).unwrap();
+    assert_eq!(missing_yes_json["exit_code"], 1);
+    assert!(missing_yes_json["error"]
+        .as_str()
+        .unwrap()
+        .contains("--yes"));
     assert!(safe_dir.exists(), "missing --yes must not touch disk");
 
     let dangling_yes = Command::new(bin)
@@ -1733,6 +1756,56 @@ fn cli_trash_enforces_yes_and_moves_safe_targets_to_isolated_xdg_trash() {
         .output()
         .unwrap();
     assert_eq!(dangling_yes.status.code(), Some(2));
+
+    let diff_conflict = Command::new(bin)
+        .args(["--trash", "--yes", "--json", "diff", "a.json", "b.json"])
+        .env("XDG_DATA_HOME", xdg.path())
+        .output()
+        .unwrap();
+    assert_eq!(diff_conflict.status.code(), Some(2));
+    let diff_json: serde_json::Value = serde_json::from_slice(&diff_conflict.stdout).unwrap();
+    assert_eq!(diff_json["exit_code"], 2);
+    assert!(diff_json["error"].as_str().unwrap().contains("diff"));
+
+    let missing_path = Command::new(bin)
+        .args(["--json", "/nonexistent-ghostdu-path-for-test"])
+        .env("XDG_DATA_HOME", xdg.path())
+        .output()
+        .unwrap();
+    assert_eq!(missing_path.status.code(), Some(1));
+    let missing_path_json: serde_json::Value =
+        serde_json::from_slice(&missing_path.stdout).unwrap();
+    assert_eq!(missing_path_json["exit_code"], 1);
+    assert!(missing_path_json["error"]
+        .as_str()
+        .unwrap()
+        .contains("does not exist"));
+
+    // Partial scan refuses to trash incomplete target/ and exits 3.
+    let partial_root = tempfile::tempdir().expect("create partial scan fixture");
+    let partial_proj = partial_root.path().join("partial_proj");
+    let partial_target = partial_proj.join("target");
+    fs::create_dir_all(&partial_target).unwrap();
+    fs::write(partial_proj.join("Cargo.toml"), "[package]\nname = \"p\"\n").unwrap();
+    fs::write(partial_target.join("artifact.bin"), "keep-me").unwrap();
+    let partial_run = Command::new(bin)
+        .args(["--trash", "--yes", "--depth", "1", "--json"])
+        .arg(&partial_proj)
+        .env("XDG_DATA_HOME", xdg.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        partial_run.status.code(),
+        Some(3),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&partial_run.stdout),
+        String::from_utf8_lossy(&partial_run.stderr),
+    );
+    let partial_report: serde_json::Value = serde_json::from_slice(&partial_run.stdout).unwrap();
+    assert_eq!(partial_report["exit_code"], 3);
+    assert_eq!(partial_report["succeeded"].as_array().unwrap().len(), 0);
+    assert_eq!(partial_report["skipped"].as_array().unwrap().len(), 1);
+    assert!(partial_target.exists(), "partial target must stay on disk");
 
     let executed = Command::new(bin)
         .args(["--trash", "--yes", "--json"])
@@ -1754,30 +1827,56 @@ fn cli_trash_enforces_yes_and_moves_safe_targets_to_isolated_xdg_trash() {
     assert_eq!(report["exit_code"], 0);
     assert_eq!(report["failed"].as_array().unwrap().len(), 0);
     let succeeded = report["succeeded"].as_array().unwrap();
-    assert_eq!(succeeded.len(), 1);
-    assert!(succeeded[0].as_str().unwrap().ends_with("/target"));
-    assert!(!safe_dir.exists(), "safe target should move to trash");
+    assert_eq!(succeeded.len(), 2);
+    assert!(succeeded
+        .iter()
+        .any(|v| v.as_str().unwrap().ends_with("/project/target")));
+    assert!(succeeded
+        .iter()
+        .any(|v| v.as_str().unwrap().ends_with("/.local/state/logs")));
+    assert_eq!(report["skipped"].as_array().unwrap().len(), 2);
+    assert!(!safe_dir.exists(), "verified cargo target should move");
+    assert!(!known_log.exists(), "known log file should move");
+    assert!(
+        !known_log_dir.exists(),
+        "known log directory should move as one unit"
+    );
+    assert!(bare_target.exists(), "bare target/ must remain untouched");
+    assert!(bare_log.exists(), "bare *.log must remain untouched");
     assert!(recheck_dir.exists(), "recheck dir must remain untouched");
+
     let info_entries: Vec<_> = fs::read_dir(xdg.path().join("Trash/info"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
-    assert_eq!(info_entries.len(), 1);
-    let info_path = &info_entries[0];
-    let stored = info_path
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .strip_suffix(".trashinfo")
-        .unwrap()
-        .to_string();
-    assert!(xdg
-        .path()
-        .join("Trash/files")
-        .join(&stored)
-        .join("artifact.bin")
-        .exists());
-    let info = fs::read_to_string(info_path).unwrap();
-    assert!(info.contains("[Trash Info]"));
-    assert!(info.contains("/target"));
+    assert_eq!(info_entries.len(), 2);
+    let mut saw_artifact = false;
+    let mut saw_log = false;
+    for info_path in info_entries {
+        let stored = info_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .strip_suffix(".trashinfo")
+            .unwrap()
+            .to_string();
+        let info = fs::read_to_string(&info_path).unwrap();
+        assert!(info.contains("[Trash Info]"));
+        if info.contains("/project/target") {
+            saw_artifact = xdg
+                .path()
+                .join("Trash/files")
+                .join(&stored)
+                .join("artifact.bin")
+                .exists();
+        } else if info.contains("/.local/state/logs") {
+            saw_log = xdg
+                .path()
+                .join("Trash/files")
+                .join(&stored)
+                .join("app.log")
+                .exists();
+        }
+    }
+    assert!(saw_artifact && saw_log);
 }
