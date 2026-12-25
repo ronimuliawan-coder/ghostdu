@@ -1699,3 +1699,85 @@ fn test_temp_and_backup_files_require_recheck_and_hide_under_safe_filter() {
         .collect();
     assert_eq!(safe_names, vec!["daemon.log"]);
 }
+
+#[test]
+fn cli_trash_enforces_yes_and_moves_safe_targets_to_isolated_xdg_trash() {
+    use std::process::Command;
+
+    let xdg = tempfile::tempdir().expect("create isolated XDG_DATA_HOME");
+    let root = tempfile::tempdir().expect("create scan fixture");
+    let safe_dir = root.path().join("target");
+    fs::create_dir(&safe_dir).unwrap();
+    fs::write(safe_dir.join("artifact.bin"), "build-output").unwrap();
+    let recheck_dir = root.path().join("node_modules");
+    fs::create_dir(&recheck_dir).unwrap();
+    fs::write(recheck_dir.join("index.js"), "pkg").unwrap();
+
+    // Wait: on systems where /tmp is a separate tmpfs, XDG_DATA_HOME under /tmp
+    // stays on the same filesystem as `root` (also under /tmp).
+    let bin = env!("CARGO_BIN_EXE_ghostdu");
+
+    let missing_yes = Command::new(bin)
+        .arg("--trash")
+        .arg(root.path())
+        .env("XDG_DATA_HOME", xdg.path())
+        .output()
+        .unwrap();
+    assert_eq!(missing_yes.status.code(), Some(1));
+    assert!(safe_dir.exists(), "missing --yes must not touch disk");
+
+    let dangling_yes = Command::new(bin)
+        .arg("--yes")
+        .arg(root.path())
+        .env("XDG_DATA_HOME", xdg.path())
+        .output()
+        .unwrap();
+    assert_eq!(dangling_yes.status.code(), Some(2));
+
+    let executed = Command::new(bin)
+        .args(["--trash", "--yes", "--json"])
+        .arg(root.path())
+        .env("XDG_DATA_HOME", xdg.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        executed.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&executed.stdout),
+        String::from_utf8_lossy(&executed.stderr),
+    );
+    let report: serde_json::Value = serde_json::from_slice(&executed.stdout).unwrap();
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["mode"], "trash");
+    assert_eq!(report["dry_run"], false);
+    assert_eq!(report["exit_code"], 0);
+    assert_eq!(report["failed"].as_array().unwrap().len(), 0);
+    let succeeded = report["succeeded"].as_array().unwrap();
+    assert_eq!(succeeded.len(), 1);
+    assert!(succeeded[0].as_str().unwrap().ends_with("/target"));
+    assert!(!safe_dir.exists(), "safe target should move to trash");
+    assert!(recheck_dir.exists(), "recheck dir must remain untouched");
+    let info_entries: Vec<_> = fs::read_dir(xdg.path().join("Trash/info"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(info_entries.len(), 1);
+    let info_path = &info_entries[0];
+    let stored = info_path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .strip_suffix(".trashinfo")
+        .unwrap()
+        .to_string();
+    assert!(xdg
+        .path()
+        .join("Trash/files")
+        .join(&stored)
+        .join("artifact.bin")
+        .exists());
+    let info = fs::read_to_string(info_path).unwrap();
+    assert!(info.contains("[Trash Info]"));
+    assert!(info.contains("/target"));
+}

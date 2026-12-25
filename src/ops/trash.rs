@@ -36,6 +36,45 @@ pub(crate) fn move_to_trash_confirmed(
     })
 }
 
+/// Move scanned `TrashPlanItem` targets to FreeDesktop Trash in bounded batches
+/// so open `O_PATH` handles stay capped while sharing one mountinfo snapshot per
+/// chunk. Each target is re-captured via `openat2(..., NO_SYMLINKS)` and checked
+/// against its scanned `(dev, ino, is_dir, is_symlink)` before entering the
+/// guarded trash move path.
+pub fn move_verified_to_trash(targets: &[super::plan::TrashPlanItem]) -> TrashResult {
+    const MAX_CLI_TRASH_BATCH: usize = 128;
+    let mut overall = TrashResult::default();
+    for chunk in targets.chunks(MAX_CLI_TRASH_BATCH) {
+        let mut paths = Vec::with_capacity(chunk.len());
+        let mut identities = super::TargetIdentities::new();
+        for item in chunk {
+            let identity = match super::TargetIdentity::capture(&item.path) {
+                Ok(id) => id,
+                Err(error) => {
+                    overall.failed.push((item.path.clone(), error.to_string()));
+                    continue;
+                }
+            };
+            if !identity.matches_ids(item.dev, item.ino, item.is_dir, item.is_symlink) {
+                overall.failed.push((
+                    item.path.clone(),
+                    "Target changed since scan; run --plan again".to_string(),
+                ));
+                continue;
+            }
+            identities.insert(item.path.clone(), identity);
+            paths.push(item.path.clone());
+        }
+        if !paths.is_empty() {
+            let batch = move_to_trash_confirmed(&paths, &identities);
+            overall.succeeded.extend(batch.succeeded);
+            overall.failed.extend(batch.failed);
+            overall.warnings.extend(batch.warnings);
+        }
+    }
+    overall
+}
+
 fn trash_with_verification<P: AsRef<Path>>(
     paths: &[P],
     verify: impl Fn(&Path, &File) -> io::Result<()>,
@@ -2006,5 +2045,84 @@ mod coverage_tests {
         assert!(message.contains("arrival in the trash"), "{message}");
         assert!(message.contains("boom"), "{message}");
         assert!(message.contains("not guaranteed"), "{message}");
+    }
+
+    #[test]
+    fn move_verified_to_trash_moves_matching_target_and_rejects_drift_and_symlinks() {
+        use std::os::unix::fs::MetadataExt;
+        let xdg = tempfile::tempdir().unwrap();
+        let _guard = crate::XdgGuard::set(xdg.path());
+        let src = tempfile::tempdir().unwrap();
+
+        // Matching file moves cleanly to the isolated temp trash.
+        let good = src.path().join("good.log");
+        std::fs::write(&good, "bye").unwrap();
+        let good_meta = std::fs::symlink_metadata(&good).unwrap();
+
+        // Replaced file (different inode) fails closed and remains untouched.
+        let swapped = src.path().join("swapped.log");
+        std::fs::write(&swapped, "new-content").unwrap();
+        let swapped_meta = std::fs::symlink_metadata(&swapped).unwrap();
+
+        // Missing file fails capture.
+        let missing = src.path().join("missing.log");
+
+        // Intermediate symlink ancestor fails NO_SYMLINKS capture.
+        let real_dir = src.path().join("real");
+        std::fs::create_dir(&real_dir).unwrap();
+        let inner = real_dir.join("inner.log");
+        std::fs::write(&inner, "keep").unwrap();
+        let inner_meta = std::fs::symlink_metadata(&inner).unwrap();
+        let link_dir = src.path().join("link");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        let targets = vec![
+            crate::ops::plan::TrashPlanItem {
+                path: good.clone(),
+                dev: good_meta.dev(),
+                ino: good_meta.ino(),
+                is_dir: false,
+                is_symlink: false,
+            },
+            crate::ops::plan::TrashPlanItem {
+                path: swapped.clone(),
+                dev: swapped_meta.dev(),
+                ino: swapped_meta.ino().wrapping_add(1),
+                is_dir: false,
+                is_symlink: false,
+            },
+            crate::ops::plan::TrashPlanItem {
+                path: missing.clone(),
+                dev: 1,
+                ino: 1,
+                is_dir: false,
+                is_symlink: false,
+            },
+            crate::ops::plan::TrashPlanItem {
+                path: link_dir.join("inner.log"),
+                dev: inner_meta.dev(),
+                ino: inner_meta.ino(),
+                is_dir: false,
+                is_symlink: false,
+            },
+        ];
+        let result = move_verified_to_trash(&targets);
+        assert_eq!(result.succeeded, vec![good.clone()]);
+        assert!(!good.exists());
+        assert_eq!(
+            fs::read_dir(xdg.path().join("Trash/info")).unwrap().count(),
+            1
+        );
+        assert_eq!(result.failed.len(), 3);
+        assert!(swapped.exists(), "replaced file must remain untouched");
+        assert!(
+            inner.exists(),
+            "symlink-traversed file must remain untouched"
+        );
+        assert!(result.failed[0].1.contains("Target changed since scan"));
+
+        // Empty plan performs no work.
+        let empty = move_verified_to_trash(&[]);
+        assert!(empty.succeeded.is_empty() && empty.failed.is_empty() && empty.warnings.is_empty());
     }
 }

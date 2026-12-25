@@ -17,6 +17,9 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ### Added
 
+- Guarded `--trash --yes` CLI mode (text or `--json`, reusing `TargetIdentity` + FreeDesktop Trash
+  guardrails, skipping trash-only entries, refusing without `--yes`, and returning exit codes `0`
+  success, `1` fatal/refused, `2` usage, `3` partial failure).
 - Non-interactive `--json` stdout summary (`schema_version: 1`, untruncated direct children,
   `is_complete`, optional live filesystem/Docker/deleted-open data; works with `--import`) and
   `--plan` dry-run cleanup plan (text or `--json`, sharing the TUI Janitor's cleanable-unit

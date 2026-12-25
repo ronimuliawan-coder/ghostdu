@@ -173,6 +173,93 @@ pub fn collect_cleanable_groups(scope_path: &Path, scope: &FileEntry) -> Vec<Cle
         .collect()
 }
 
+/// A planned filesystem target paired with the identity observed during scan
+/// so actuation can fail closed if the entry was replaced before execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashPlanItem {
+    pub path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+}
+
+/// Partition planned cleanable groups into identity-pinned trashable targets
+/// and skipped trash-only items (FreeDesktop Trash contents cannot be moved
+/// into Trash again). Target paths are deduplicated while preserving order.
+pub fn collect_trash_targets(
+    scope_path: &Path,
+    scope: &FileEntry,
+    groups: &[CleanableGroup],
+) -> (Vec<TrashPlanItem>, Vec<CleanableItem>) {
+    use std::collections::HashSet;
+
+    let mut ordered_paths = Vec::new();
+    let mut seen_paths = HashSet::new();
+    let mut skipped = Vec::new();
+    for group in groups {
+        for item in &group.items {
+            if item.trash_only_delete {
+                skipped.push(item.clone());
+                continue;
+            }
+            for target in &item.targets {
+                if seen_paths.insert(target.clone()) {
+                    ordered_paths.push(target.clone());
+                }
+            }
+        }
+    }
+    let identities = resolve_scanned_identities(scope_path, scope, &seen_paths);
+    let targets = ordered_paths
+        .into_iter()
+        .filter_map(|path| {
+            identities
+                .get(&path)
+                .map(|&(dev, ino, is_dir, is_symlink)| TrashPlanItem {
+                    path,
+                    dev,
+                    ino,
+                    is_dir,
+                    is_symlink,
+                })
+        })
+        .collect();
+    (targets, skipped)
+}
+
+fn resolve_scanned_identities(
+    scope_path: &Path,
+    scope: &FileEntry,
+    wanted: &std::collections::HashSet<PathBuf>,
+) -> HashMap<PathBuf, (u64, u64, bool, bool)> {
+    fn walk(
+        entry: &FileEntry,
+        cursor: &mut PathCursor,
+        wanted: &std::collections::HashSet<PathBuf>,
+        out: &mut HashMap<PathBuf, (u64, u64, bool, bool)>,
+    ) {
+        let path = cursor.as_path();
+        if wanted.contains(path) {
+            out.insert(
+                path.to_path_buf(),
+                (entry.dev, entry.ino, entry.is_dir, entry.is_symlink),
+            );
+        }
+        for child in &entry.children {
+            let saved = cursor.push_entry_name(&child.name);
+            walk(child, cursor, wanted, out);
+            cursor.pop_to(saved);
+        }
+    }
+    let mut out = HashMap::new();
+    if !wanted.is_empty() {
+        let mut cursor = PathCursor::new(scope_path);
+        walk(scope, &mut cursor, wanted, &mut out);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,5 +393,22 @@ mod tests {
             ]
         );
         assert_eq!(groups[3].items[0].size, 50);
+
+        // Partition trashable targets (with scanned identities) vs skipped trash-only items.
+        let (targets, skipped) = collect_trash_targets(Path::new("/home/alice"), &root, &groups);
+        assert_eq!(targets.len(), 5);
+        assert_eq!(
+            targets[0].path,
+            PathBuf::from("/home/alice/.cache/google-chrome")
+        );
+        assert_eq!(
+            (targets[0].dev, targets[0].ino, targets[0].is_dir),
+            (1, 3, true)
+        );
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped[0].trash_only_delete);
+        // Empty wanted set skips walking the tree cleanly.
+        let (no_targets, no_skipped) = collect_trash_targets(Path::new("/home/alice"), &root, &[]);
+        assert!(no_targets.is_empty() && no_skipped.is_empty());
     }
 }
