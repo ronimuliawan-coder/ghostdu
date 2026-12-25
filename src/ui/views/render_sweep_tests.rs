@@ -985,6 +985,34 @@ fn btrfs_modal_renders_all_states() {
     assert!(empty_out.contains("No qgroup entries reported."));
     assert!(empty_out.contains("CAP_SYS_ADMIN required"));
 
+    // Single entry fits without truncation (exercises `entries.len() <= max_rows`).
+    fx.app.btrfs_summary = Some(BtrfsSummary::from_results(
+        fx.app.root_path.clone(),
+        Ok(QgroupReport {
+            subvol: SubvolInfo {
+                treeid: 256,
+                name: "@home".to_string(),
+                parent_id: 5,
+                generation: 10,
+            },
+            status: QgroupStatus {
+                is_enabled: true,
+                is_inconsistent: false,
+                is_simple_mode: false,
+            },
+            entries: vec![QgroupEntry {
+                qgroupid: 256,
+                level: 0,
+                subvol_id: Some(256),
+                referenced_bytes: 4096,
+                exclusive_bytes: 1024,
+                shared_bytes: Some(3072),
+            }],
+        }),
+        Err("CAP_SYS_ADMIN required".to_string()),
+    ));
+    assert!(render(&fx.app, 90, 26).contains("0/256"));
+
     // Populated (>6 rows, inconsistent + squota + level > 0) + extents + error qgroups.
     let mut entries = vec![QgroupEntry {
         qgroupid: 256,
