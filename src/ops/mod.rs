@@ -1,7 +1,12 @@
 pub mod delete;
+pub mod plan;
 pub mod trash;
 
 pub use delete::permanently_delete;
+pub use plan::{
+    collect_cleanable_groups, collect_cleanable_groups_with_options, CleanableGroup, CleanableItem,
+    PlanCategory,
+};
 pub use trash::move_to_trash;
 
 use std::collections::HashMap;

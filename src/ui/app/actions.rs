@@ -424,7 +424,7 @@ impl App {
                             stale.is_complete = false;
                             // Keep this cached node marked as directly unverified so
                             // subsequent descendant edits cannot recompute it back to complete.
-                            stale.own_incomplete = true;
+                            stale.set_own_incomplete(true);
                             updates.insert(path, Some(stale));
                         }
                         None => unverified_orphan = true,
@@ -440,7 +440,7 @@ impl App {
             // No cached entry could carry the marker, so downgrade the root.
             let root_mut = self.root_entry_mut();
             root_mut.is_complete = false;
-            root_mut.own_incomplete = true;
+            root_mut.set_own_incomplete(true);
         }
         self.navigate_to_path(current_path);
         self.discard_changed_selections();
@@ -492,7 +492,14 @@ impl App {
             // complete rescan must clear the ancestor's partial marker. A
             // directory whose own listing failed stays partial regardless.
             entry.is_complete =
-                !entry.own_incomplete && entry.children.iter().all(|child| child.is_complete);
+                !entry.own_incomplete() && entry.children.iter().all(|child| child.is_complete);
+            entry.set_has_excluded_descendant(
+                entry.own_has_excluded()
+                    || entry
+                        .children
+                        .iter()
+                        .any(|child| child.has_excluded_descendant()),
+            );
             // Same newest-content rule as the full scan, reseeded from the
             // directory's own mtime: incremental updates must refresh
             // ancestor staleness in both directions, or a replaced-older
@@ -565,7 +572,7 @@ impl App {
                 Some(replacement) => *root_mut = replacement,
                 None => {
                     root_mut.is_complete = false;
-                    root_mut.own_incomplete = true;
+                    root_mut.set_own_incomplete(true);
                     root_mut.has_err = true;
                 }
             }
