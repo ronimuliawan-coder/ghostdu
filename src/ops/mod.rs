@@ -83,6 +83,44 @@ pub(crate) fn verify_confirmed(
         .verify(target)
 }
 
+/// Shared bounded batch verifier for unattended CLI actuation (`--trash --yes`
+/// and `--delete --yes`). Re-captures each target with `NO_SYMLINKS`, checks
+/// its scanned `(dev, ino, is_dir, is_symlink)` before invoking `run_batch`,
+/// and returns any pre-batch verification failures.
+pub(crate) fn for_each_verified_batch(
+    targets: &[TrashPlanItem],
+    mut run_batch: impl FnMut(&[PathBuf], &TargetIdentities),
+) -> Vec<(PathBuf, String)> {
+    const MAX_CLI_BATCH: usize = 128;
+    let mut failed = Vec::new();
+    for chunk in targets.chunks(MAX_CLI_BATCH) {
+        let mut paths = Vec::with_capacity(chunk.len());
+        let mut identities = TargetIdentities::new();
+        for item in chunk {
+            let identity = match TargetIdentity::capture(&item.path) {
+                Ok(id) => id,
+                Err(error) => {
+                    failed.push((item.path.clone(), error.to_string()));
+                    continue;
+                }
+            };
+            if !identity.matches_ids(item.dev, item.ino, item.is_dir, item.is_symlink) {
+                failed.push((
+                    item.path.clone(),
+                    "Target changed since scan; run --plan again".to_string(),
+                ));
+                continue;
+            }
+            identities.insert(item.path.clone(), identity);
+            paths.push(item.path.clone());
+        }
+        if !paths.is_empty() {
+            run_batch(&paths, &identities);
+        }
+    }
+    failed
+}
+
 #[cfg(test)]
 mod coverage_tests {
     use super::*;

@@ -36,41 +36,19 @@ pub(crate) fn permanently_delete_confirmed(
 /// `(dev, ino, is_dir, is_symlink)`, and skips parent `canonicalize()` so
 /// parent-swap symlink-to-hardlink races fail closed.
 pub fn permanently_delete_verified(targets: &[super::plan::TrashPlanItem]) -> DeleteResult {
-    const MAX_CLI_DELETE_BATCH: usize = 128;
     let mut overall = DeleteResult::default();
-    for chunk in targets.chunks(MAX_CLI_DELETE_BATCH) {
-        let mut paths = Vec::with_capacity(chunk.len());
-        let mut identities = super::TargetIdentities::new();
-        for item in chunk {
-            let identity = match super::TargetIdentity::capture(&item.path) {
-                Ok(id) => id,
-                Err(error) => {
-                    overall.failed.push((item.path.clone(), error.to_string()));
-                    continue;
-                }
-            };
-            if !identity.matches_ids(item.dev, item.ino, item.is_dir, item.is_symlink) {
-                overall.failed.push((
-                    item.path.clone(),
-                    "Target changed since scan; run --plan again".to_string(),
-                ));
-                continue;
-            }
-            identities.insert(item.path.clone(), identity);
-            paths.push(item.path.clone());
-        }
-        if !paths.is_empty() {
-            let batch = delete_with_verification_mode(
-                &paths,
-                |path, target| super::verify_confirmed(&identities, path, target),
-                read_mount_roots(),
-                protected_dir_identities(),
-                true,
-            );
-            overall.succeeded.extend(batch.succeeded);
-            overall.failed.extend(batch.failed);
-        }
-    }
+    let preflight_failed = super::for_each_verified_batch(targets, |paths, identities| {
+        let batch = delete_with_verification_mode(
+            paths,
+            |path, target| super::verify_confirmed(identities, path, target),
+            read_mount_roots(),
+            protected_dir_identities(),
+            true,
+        );
+        overall.succeeded.extend(batch.succeeded);
+        overall.failed.extend(batch.failed);
+    });
+    overall.failed.extend(preflight_failed);
     overall
 }
 

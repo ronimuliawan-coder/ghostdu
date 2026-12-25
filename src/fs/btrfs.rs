@@ -873,6 +873,7 @@ fn advance_extent_search_key(key: &mut BtrfsSearchKey, last: SearchHeader) -> bo
     key.max_type = BTRFS_METADATA_ITEM_KEY;
     key.min_offset = 0;
     key.max_offset = u64::MAX;
+    key.nr_items = u32::MAX;
     true
 }
 
@@ -1040,7 +1041,9 @@ fn tree_search_v2_extent_fd(
             unsafe { std::ptr::read_unaligned(out_raw.as_ptr() as *const BtrfsSearchArgsV2Header) };
         match res {
             Ok(_) => {
-                *key = out_header.key;
+                // Do not overwrite `key` with `out_header.key`: the kernel replaces
+                // `nr_items` with the count returned in this batch, which would
+                // silently cap all later searches to that smaller item count.
                 let (items, last) = parse_qgroup_search_buffer(
                     &out_raw[SEARCH_ARGS_V2_HEADER_SIZE..],
                     out_header.key.nr_items,
@@ -1661,6 +1664,7 @@ mod tests {
         let mut key = BtrfsSearchKey {
             min_offset: 99999,
             max_offset: 100,
+            nr_items: 1,
             ..Default::default()
         };
         assert!(advance_extent_search_key(&mut key, skinny_meta));
@@ -1670,14 +1674,16 @@ mod tests {
                 key.min_type,
                 key.max_type,
                 key.min_offset,
-                key.max_offset
+                key.max_offset,
+                key.nr_items
             ),
             (
                 16001,
                 BTRFS_EXTENT_ITEM_KEY,
                 BTRFS_METADATA_ITEM_KEY,
                 0,
-                u64::MAX
+                u64::MAX,
+                u32::MAX
             )
         );
         assert!(!advance_extent_search_key(
