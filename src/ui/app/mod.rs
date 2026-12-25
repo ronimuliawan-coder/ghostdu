@@ -340,7 +340,8 @@ pub struct App {
     ghost_loaded: bool,
     pub docker_info: DockerDiskInfo,
     pub deleted_open_files: Vec<DeletedOpenFile>,
-    pub ghost_tab_index: usize, // 0 = Docker, 1 = Deleted-Open Files
+    pub hidden_hogs: Vec<crate::ghost::HiddenHogEntry>,
+    pub ghost_tab_index: usize, // 0 = Docker, 1 = Deleted-Open Files, 2 = System Hogs
     pub ghost_cursor_index: usize,
     pub top_files: Vec<TopFile>,
     pub top_cursor: usize,
@@ -352,6 +353,7 @@ pub struct App {
     pub janitor_offset: Cell<usize>,
     pub ghost_docker_scroll_offset: Cell<usize>,
     pub ghost_deleted_scroll_offset: Cell<usize>,
+    pub ghost_hogs_scroll_offset: Cell<usize>,
 
     // Global Filesystem and Detailed Item Info
     pub fs_info: Option<FsMountInfo>,
@@ -548,6 +550,7 @@ impl App {
             ghost_loaded: false,
             docker_info: DockerDiskInfo::default(),
             deleted_open_files: Vec::new(),
+            hidden_hogs: Vec::new(),
             ghost_tab_index: 0,
             ghost_cursor_index: 0,
             top_files: Vec::new(),
@@ -559,6 +562,7 @@ impl App {
             janitor_offset: Cell::new(0),
             ghost_docker_scroll_offset: Cell::new(0),
             ghost_deleted_scroll_offset: Cell::new(0),
+            ghost_hogs_scroll_offset: Cell::new(0),
             fs_info,
             btrfs_subvols,
             cow: false,
@@ -1021,11 +1025,12 @@ impl App {
         }
     }
 
-    /// Refresh Docker and deleted-open ghost file info
+    /// Refresh Docker, deleted-open ghost files, and Linux hidden hogs info
     pub fn refresh_ghost_info(&mut self) {
         self.ghost_loaded = true;
         self.docker_info = fetch_docker_disk_info();
         self.deleted_open_files = scan_deleted_open_files();
+        self.hidden_hogs = crate::ghost::scan_linux_hidden_hogs();
         self.set_status("Refreshed Docker & Ghost files data");
     }
 

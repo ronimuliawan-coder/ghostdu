@@ -654,12 +654,24 @@ fn handle_ghost_keys(app: &mut App, key: KeyEvent) -> EventResult {
         KeyCode::Tab | KeyCode::Char('g') | KeyCode::Esc => {
             app.active_view = ActiveView::Filesystem;
         }
-        KeyCode::Char('1') | KeyCode::Left => {
+        KeyCode::Char('1') => {
             app.ghost_tab_index = 0;
             app.ghost_cursor_index = 0;
         }
-        KeyCode::Char('2') | KeyCode::Right => {
+        KeyCode::Char('2') => {
             app.ghost_tab_index = 1;
+            app.ghost_cursor_index = 0;
+        }
+        KeyCode::Char('3') => {
+            app.ghost_tab_index = 2;
+            app.ghost_cursor_index = 0;
+        }
+        KeyCode::Left => {
+            app.ghost_tab_index = app.ghost_tab_index.saturating_sub(1);
+            app.ghost_cursor_index = 0;
+        }
+        KeyCode::Right => {
+            app.ghost_tab_index = (app.ghost_tab_index + 1).min(2);
             app.ghost_cursor_index = 0;
         }
         KeyCode::Char('j') | KeyCode::Down => {
@@ -1578,6 +1590,9 @@ mod key_view_tests {
         ));
         app.active_view = ActiveView::GhostInspector;
         for code in [
+            KeyCode::Char('1'),
+            KeyCode::Char('2'),
+            KeyCode::Char('3'),
             KeyCode::Char('1'),
             KeyCode::Char('2'),
             KeyCode::Left,

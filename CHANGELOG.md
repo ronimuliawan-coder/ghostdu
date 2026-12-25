@@ -17,6 +17,10 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ### Added
 
+- Read-only Linux hidden-hogs tab (`3. System Hogs`) in Ghost & System Storage Inspector (`Tab`/`g`),
+  lazily reporting Podman rootless socket/storage, Pacman/AUR (`yay`/`paru`) cache totals with
+  keep-2-versions reclaimable estimate, bounded-timeout `journalctl --disk-usage`, and Flatpak
+  user/system/`~/.var/app/*/cache` usage without startup cost or `sudo` elevation.
 - Opt-in duplicate file finder (`f` key in TUI and text-only `--dupes` with `--min-size <BYTES>`,
   default `1 MiB`) using a zero-dependency FIPS 180-4 SHA-256 3-stage pipeline (size → 64 KiB
   head/tail partial hash → full streaming hash) with `NO_SYMLINKS | NOFOLLOW | NONBLOCK`, hardlink

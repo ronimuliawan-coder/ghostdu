@@ -220,14 +220,18 @@ impl App {
             .collect()
     }
 
+    fn ghost_tab_len(&self) -> usize {
+        match self.ghost_tab_index {
+            0 => self.docker_info.items.len(),
+            1 => self.deleted_open_files.len(),
+            _ => self.hidden_hogs.len(),
+        }
+    }
+
     /// Move cursor down
     pub fn cursor_down(&mut self) {
         if self.active_view == ActiveView::GhostInspector {
-            let max = if self.ghost_tab_index == 0 {
-                self.docker_info.items.len()
-            } else {
-                self.deleted_open_files.len()
-            };
+            let max = self.ghost_tab_len();
             if max > 0 && self.ghost_cursor_index + 1 < max {
                 self.ghost_cursor_index += 1;
             }
@@ -257,11 +261,7 @@ impl App {
     /// Page down
     pub fn page_down(&mut self, step: usize) {
         if self.active_view == ActiveView::GhostInspector {
-            let max = if self.ghost_tab_index == 0 {
-                self.docker_info.items.len()
-            } else {
-                self.deleted_open_files.len()
-            };
+            let max = self.ghost_tab_len();
             if max > 0 {
                 self.ghost_cursor_index = (self.ghost_cursor_index + step).min(max - 1);
             }
@@ -296,11 +296,7 @@ impl App {
     /// Jump to end / bottom
     pub fn cursor_to_end(&mut self) {
         if self.active_view == ActiveView::GhostInspector {
-            let max = if self.ghost_tab_index == 0 {
-                self.docker_info.items.len()
-            } else {
-                self.deleted_open_files.len()
-            };
+            let max = self.ghost_tab_len();
             if max > 0 {
                 self.ghost_cursor_index = max - 1;
             }
