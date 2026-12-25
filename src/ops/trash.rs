@@ -45,36 +45,14 @@ pub(crate) fn move_to_trash_confirmed(
 /// against its scanned `(dev, ino, is_dir, is_symlink)` before entering the
 /// guarded trash move path.
 pub fn move_verified_to_trash(targets: &[super::plan::TrashPlanItem]) -> TrashResult {
-    const MAX_CLI_TRASH_BATCH: usize = 128;
     let mut overall = TrashResult::default();
-    for chunk in targets.chunks(MAX_CLI_TRASH_BATCH) {
-        let mut paths = Vec::with_capacity(chunk.len());
-        let mut identities = super::TargetIdentities::new();
-        for item in chunk {
-            let identity = match super::TargetIdentity::capture(&item.path) {
-                Ok(id) => id,
-                Err(error) => {
-                    overall.failed.push((item.path.clone(), error.to_string()));
-                    continue;
-                }
-            };
-            if !identity.matches_ids(item.dev, item.ino, item.is_dir, item.is_symlink) {
-                overall.failed.push((
-                    item.path.clone(),
-                    "Target changed since scan; run --plan again".to_string(),
-                ));
-                continue;
-            }
-            identities.insert(item.path.clone(), identity);
-            paths.push(item.path.clone());
-        }
-        if !paths.is_empty() {
-            let batch = move_to_trash_confirmed_strict(&paths, &identities);
-            overall.succeeded.extend(batch.succeeded);
-            overall.failed.extend(batch.failed);
-            overall.warnings.extend(batch.warnings);
-        }
-    }
+    let preflight_failed = super::for_each_verified_batch(targets, &mut |paths, identities| {
+        let batch = move_to_trash_confirmed_strict(paths, identities);
+        overall.succeeded.extend(batch.succeeded);
+        overall.failed.extend(batch.failed);
+        overall.warnings.extend(batch.warnings);
+    });
+    overall.failed.extend(preflight_failed);
     overall
 }
 

@@ -63,8 +63,12 @@ impl PlanCategory {
 }
 
 pub const SKIP_TRASH_ONLY_REASON: &str = "trash contents require permanent delete in TUI";
+pub const SKIP_TRASH_DELETE_REASON: &str =
+    "trash contents are skipped by unattended --delete --yes; empty Trash explicitly in TUI or trash-empty";
 pub const SKIP_PARTIAL_SCAN_REASON: &str =
     "partial scan; rescan without truncation before trashing";
+pub const SKIP_PARTIAL_DELETE_REASON: &str =
+    "partial scan; rescan without truncation before deleting";
 pub const SKIP_UNVERIFIED_TARGET_REASON: &str =
     "target directory lacks build-tool marker (Cargo.toml, pom.xml, build.sbt, or CACHEDIR.TAG)";
 pub const SKIP_UNVERIFIED_LOG_REASON: &str =
@@ -275,6 +279,39 @@ pub fn collect_trash_targets(
     scope: &FileEntry,
     groups: &[CleanableGroup],
 ) -> (Vec<TrashPlanItem>, Vec<SkippedPlanItem>) {
+    collect_actuation_targets(
+        scope_path,
+        scope,
+        groups,
+        SKIP_TRASH_ONLY_REASON,
+        SKIP_PARTIAL_SCAN_REASON,
+    )
+}
+
+/// Partition planned cleanable groups for unattended `--delete --yes`.
+/// Trash contents remain skipped by default so automated cleanup cannot
+/// permanently empty recoverable items a user placed in Trash.
+pub fn collect_delete_targets(
+    scope_path: &Path,
+    scope: &FileEntry,
+    groups: &[CleanableGroup],
+) -> (Vec<TrashPlanItem>, Vec<SkippedPlanItem>) {
+    collect_actuation_targets(
+        scope_path,
+        scope,
+        groups,
+        SKIP_TRASH_DELETE_REASON,
+        SKIP_PARTIAL_DELETE_REASON,
+    )
+}
+
+fn collect_actuation_targets(
+    scope_path: &Path,
+    scope: &FileEntry,
+    groups: &[CleanableGroup],
+    trash_skip_reason: &'static str,
+    partial_skip_reason: &'static str,
+) -> (Vec<TrashPlanItem>, Vec<SkippedPlanItem>) {
     use std::collections::HashSet;
 
     let mut ordered_paths = Vec::new();
@@ -285,7 +322,7 @@ pub fn collect_trash_targets(
             if item.trash_only_delete {
                 skipped.push(SkippedPlanItem {
                     item: item.clone(),
-                    reason: SKIP_TRASH_ONLY_REASON,
+                    reason: trash_skip_reason,
                     is_partial: false,
                 });
                 continue;
@@ -293,7 +330,7 @@ pub fn collect_trash_targets(
             if !item.is_complete {
                 skipped.push(SkippedPlanItem {
                     item: item.clone(),
-                    reason: SKIP_PARTIAL_SCAN_REASON,
+                    reason: partial_skip_reason,
                     is_partial: true,
                 });
                 continue;
@@ -501,6 +538,10 @@ mod tests {
         // Partition trashable targets (with scanned identities) vs skipped items.
         // Without markers or known log directories, target/ and *.log stay skipped.
         let (targets, skipped) = collect_trash_targets(Path::new("/home/alice"), &root, &groups);
+        let (_, delete_skipped) = collect_delete_targets(Path::new("/home/alice"), &root, &groups);
+        assert!(delete_skipped
+            .iter()
+            .any(|s| s.reason == SKIP_TRASH_DELETE_REASON));
         assert_eq!(targets.len(), 2);
         assert_eq!(
             targets[0].path,
@@ -583,6 +624,11 @@ mod tests {
         assert_eq!(skipped.len(), 1);
         assert!(skipped[0].is_partial);
         assert_eq!(skipped[0].reason, SKIP_PARTIAL_SCAN_REASON);
+        let (_, del_partial_skipped) =
+            collect_delete_targets(&rust_target, &partial_entry, &groups);
+        assert_eq!(del_partial_skipped.len(), 1);
+        assert!(del_partial_skipped[0].is_partial);
+        assert_eq!(del_partial_skipped[0].reason, SKIP_PARTIAL_DELETE_REASON);
     }
 
     #[test]
