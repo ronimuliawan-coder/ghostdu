@@ -11,13 +11,16 @@ separately by `EXPORT_FORMAT_VERSION` (`2`).
 - **Additive evolution:** New optional fields may be added under `schema_version: 1`. Consumers
   should ignore unknown fields.
 - **Formatting:** Every `--json` invocation prints one compact, untruncated JSON object to stdout.
-  Human-readable error lines go to stderr while fatal/refused errors under `--json` also emit an
-  `error` JSON object on stdout.
-- **Non-UTF-8 Linux paths:** String path fields use lossy UTF-8 conversion (`U+FFFD`). Whenever any
-  path string in a field (or target list) contains non-UTF-8 bytes, a sibling `*_bytes` field is
-  emitted with the exact raw OS byte arrays (`number[]` or `number[][]`) so consumers can
-  distinguish invalid UTF-8 from literal `U+FFFD`. When all paths are valid UTF-8, `*_bytes` fields
-  are omitted.
+  Human-readable error lines go to stderr while runtime/refused failures (including unreadable or
+  malformed `--import FILE --json` snapshots) and `diff` conflicts under `--json` also emit an
+  `error` JSON object on stdout. Argument-parse errors rejected by clap before dispatch (exit `2`,
+  such as `--json --export FILE`) write to stderr only.
+- **Non-UTF-8 Linux paths:** String path fields use lossy UTF-8 conversion (`U+FFFD`). Whenever
+  scanned, planned, actuation, or filesystem mount-point path fields contain non-UTF-8 bytes, a
+  sibling `*_bytes` field is emitted with the exact raw OS byte arrays (`number[]` or `number[][]`)
+  so consumers can distinguish invalid UTF-8 from literal `U+FFFD`. When valid UTF-8, `*_bytes`
+  fields are omitted. Note: `deleted_open.files[].original_path` is decoded lossily from
+  `/proc/<pid>/fd` `readlink` and has no raw-byte companion.
 
 ## Common Header
 
@@ -36,7 +39,7 @@ Every payload contains:
 | `0` | Success (including empty plans and unattended skips of Trash-only or non-`SAFE` entries) |
 | `1` | Fatal runtime/scan error, missing path, kernel/privilege failure, or `--trash`/`--delete` refused without `--yes` |
 | `2` | CLI argument conflict or invalid usage (emitted by clap, or JSON `error` on `diff` combinations) |
-| `3` | Partial completion (`--trash --yes` or `--delete --yes` had at least one failed target or skipped a partially scanned subtree) |
+| `3` | Partial completion (`--trash --yes` or `--delete --yes` had at least one failed target, skipped a partially scanned subtree, or scanned an incomplete root such as `--depth 0`) |
 
 ---
 
@@ -67,7 +70,7 @@ Every payload contains:
 (`integer`), `items_count` (`integer`), `safe_items` (`integer`), `is_complete` (`boolean`),
 `mtime_secs` (`integer`), `ghost_kind` (`string`), `delete_safety` (`string`).
 
-`filesystem` fields: `device`, `mount_point`, `fs_type` (`string`); `total_bytes`, `used_bytes`,
+`filesystem` fields: `device`, `mount_point`, `mount_point_bytes?` (`number[]`), `fs_type` (`string`); `total_bytes`, `used_bytes`,
 `free_bytes`, `avail_bytes` (`integer`); `use_percent` (`number`).
 
 `docker` fields: `is_available` (`boolean`), `error_message?` (`string`), `total_size`,
@@ -76,7 +79,7 @@ Every payload contains:
 `volumes_count` (`integer`).
 
 `deleted_open` fields: `total_held_bytes` (`integer`), `count` (`integer`), `files` (array of
-`{ pid, process_name, size, original_path, fd }`).
+`{ pid, process_name, size, original_path, fd }`; `original_path` is lossy UTF-8 without `*_bytes`).
 
 ### 2. `plan` (`ghostdu --plan --json [PATH]`)
 
