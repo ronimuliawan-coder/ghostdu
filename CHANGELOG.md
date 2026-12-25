@@ -17,6 +17,10 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ### Added
 
+- Guarded `--delete --yes` CLI mode (text or `--json`, `mode: "delete"`, reusing strict
+  `TargetIdentity` + `NO_SYMLINKS` deletion guardrails, skipping Trash contents and partial scans,
+  refusing without `--yes`, and returning exit codes `0` success, `1` fatal/refused, `2` usage,
+  `3` partial failure).
 - `--btrfs-qgroups --json` output (`mode: "btrfs_qgroups"`, JSON errors on failures), and clap
   conflicts rejecting `--btrfs-qgroups` combined with `--plan`, `--trash`, or `--yes`.
 - Opt-in `--btrfs-qgroups` flag querying `BTRFS_IOC_GET_SUBVOL_INFO` and

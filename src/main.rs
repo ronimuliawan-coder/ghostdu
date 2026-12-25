@@ -80,7 +80,7 @@ struct Cli {
     cow: bool,
 
     /// Query Btrfs subvolume and qgroup exclusive/shared space (requires CAP_SYS_ADMIN and enabled quotas)
-    #[arg(long, conflicts_with_all = ["export", "import", "plan", "trash", "yes"])]
+    #[arg(long, conflicts_with_all = ["export", "import", "plan", "trash", "delete", "yes"])]
     btrfs_qgroups: bool,
 
     /// Initial sort order
@@ -95,7 +95,7 @@ struct Cli {
     #[arg(long, value_name = "FILE", conflicts_with = "export")]
     import: Option<PathBuf>,
 
-    /// Emit machine-readable JSON to stdout (summary, --import, --plan, --trash, or --btrfs-qgroups)
+    /// Emit machine-readable JSON to stdout (summary, --import, --plan, --trash, --delete, or --btrfs-qgroups)
     #[arg(long, conflicts_with = "export")]
     json: bool,
 
@@ -104,11 +104,15 @@ struct Cli {
     plan: bool,
 
     /// Move planned safe-to-clean items to FreeDesktop Trash (requires --yes)
-    #[arg(long, conflicts_with_all = ["export", "import", "plan"])]
+    #[arg(long, group = "actuate", conflicts_with_all = ["export", "import", "plan", "delete"])]
     trash: bool,
 
-    /// Confirm executing --trash without interactive prompts
-    #[arg(long, requires = "trash")]
+    /// Permanently delete planned safe-to-clean items without Trash (requires --yes; skips Trash contents)
+    #[arg(long, group = "actuate", conflicts_with_all = ["export", "import", "plan", "trash"])]
+    delete: bool,
+
+    /// Confirm executing --trash or --delete without interactive prompts
+    #[arg(long, requires = "actuate")]
     yes: bool,
 
     /// Snapshot subcommand (compare two exports)
@@ -207,6 +211,7 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             || cli.plan
             || cli.json
             || cli.trash
+            || cli.delete
             || cli.yes
             || cli.btrfs_qgroups)
     {
@@ -214,7 +219,7 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             cli.json,
             "diff",
             2,
-            "Cannot combine diff with --export, --import, --plan, --json, --trash, --yes, or --btrfs-qgroups",
+            "Cannot combine diff with --export, --import, --plan, --json, --trash, --delete, --yes, or --btrfs-qgroups",
         ));
     }
 
@@ -244,6 +249,19 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             );
         }
         return run_trash(target_path, &scan_options, cli.json);
+    }
+
+    if cli.delete {
+        if !cli.yes {
+            return report_or_err(
+                cli.json,
+                "delete",
+                1,
+                "Refusing to permanently delete items without --yes (run with --plan to preview)"
+                    .to_string(),
+            );
+        }
+        return run_delete(target_path, &scan_options, cli.json);
     }
 
     if cli.plan {
@@ -1337,6 +1355,8 @@ fn cli_mode(cli: &Cli) -> &'static str {
         "diff"
     } else if cli.trash {
         "trash"
+    } else if cli.delete {
+        "delete"
     } else if cli.plan {
         "plan"
     } else if cli.btrfs_qgroups {
@@ -1889,6 +1909,177 @@ fn trash_exit_code(
     }
 }
 
+#[derive(serde::Serialize)]
+struct DeleteReportJson {
+    schema_version: u32,
+    tool_version: &'static str,
+    mode: &'static str,
+    dry_run: bool,
+    root_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_path_bytes: Option<Vec<u8>>,
+    is_complete: bool,
+    exit_code: i32,
+    succeeded: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    succeeded_bytes: Option<Vec<Vec<u8>>>,
+    failed: Vec<TrashIssueJson>,
+    skipped: Vec<TrashSkippedJson>,
+}
+
+fn build_delete_json(
+    root_path: &std::path::Path,
+    is_complete: bool,
+    result: &ghostdu::ops::delete::DeleteResult,
+    skipped: &[ghostdu::ops::SkippedPlanItem],
+    exit_code: i32,
+) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let report = DeleteReportJson {
+        schema_version: CLI_JSON_SCHEMA_VERSION,
+        tool_version: env!("CARGO_PKG_VERSION"),
+        mode: "delete",
+        dry_run: false,
+        root_path: root_path.to_string_lossy().into_owned(),
+        root_path_bytes: non_utf8_bytes(root_path.as_os_str().as_bytes()),
+        is_complete,
+        exit_code,
+        succeeded: result
+            .succeeded
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        succeeded_bytes: targets_bytes_if_any(&result.succeeded),
+        failed: result
+            .failed
+            .iter()
+            .map(|(p, reason)| TrashIssueJson {
+                path: p.to_string_lossy().into_owned(),
+                path_bytes: non_utf8_bytes(p.as_os_str().as_bytes()),
+                reason: reason.clone(),
+            })
+            .collect(),
+        skipped: skipped
+            .iter()
+            .map(|entry| TrashSkippedJson {
+                display: entry.item.display.clone(),
+                targets: entry
+                    .item
+                    .targets
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+                targets_bytes: targets_bytes_if_any(&entry.item.targets),
+                size: entry.item.size,
+                reason: entry.reason,
+            })
+            .collect(),
+    };
+    serde_json::to_string(&report).expect("delete report JSON serialization cannot fail")
+}
+
+fn format_delete_text(
+    root_path: &std::path::Path,
+    is_complete: bool,
+    result: &ghostdu::ops::delete::DeleteResult,
+    skipped: &[ghostdu::ops::SkippedPlanItem],
+) -> String {
+    let mut out = String::new();
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out.push_str("  🧹 PERMANENT DELETE EXECUTION REPORT\n");
+    out.push_str(&format!(
+        "  📂 PATH: {}\n",
+        sanitize_control_chars(&root_path.to_string_lossy())
+    ));
+    if !is_complete {
+        out.push_str("  ⚠ PARTIAL SCAN: totals cover scanned entries only\n");
+    }
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out.push_str(&format!(
+        "  Deleted: {} | Failed: {} | Skipped: {}\n",
+        result.succeeded.len(),
+        result.failed.len(),
+        skipped.len(),
+    ));
+    for path in &result.succeeded {
+        out.push_str(&format!(
+            "  ✔ {}\n",
+            sanitize_control_chars(&path.to_string_lossy())
+        ));
+    }
+    for (path, reason) in &result.failed {
+        out.push_str(&format!(
+            "  ✗ {}: {}\n",
+            sanitize_control_chars(&path.to_string_lossy()),
+            sanitize_control_chars(reason),
+        ));
+    }
+    for entry in skipped {
+        out.push_str(&format!(
+            "  ↷ {} ({})\n",
+            sanitize_control_chars(&entry.item.display),
+            entry.reason,
+        ));
+    }
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out
+}
+
+fn delete_exit_code(
+    result: &ghostdu::ops::delete::DeleteResult,
+    skipped: &[ghostdu::ops::SkippedPlanItem],
+) -> i32 {
+    if !result.failed.is_empty() || skipped.iter().any(|entry| entry.is_partial) {
+        3
+    } else {
+        0
+    }
+}
+
+fn run_delete(
+    target_path: PathBuf,
+    scan_options: &ScannerOptions,
+    as_json: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    with_cli_scan(&target_path, scan_options, as_json, "delete", |scanned| {
+        let groups = ghostdu::ops::collect_cleanable_groups_with_options(
+            &scanned.root_path,
+            &scanned.root,
+            true,
+        );
+        let (targets, skipped) =
+            ghostdu::ops::collect_delete_targets(&scanned.root_path, &scanned.root, &groups);
+        let result = ghostdu::ops::permanently_delete_verified(&targets);
+        let exit_code = delete_exit_code(&result, &skipped);
+        if as_json {
+            println!(
+                "{}",
+                build_delete_json(
+                    &scanned.root_path,
+                    scanned.root.is_complete,
+                    &result,
+                    &skipped,
+                    exit_code,
+                )
+            );
+        } else {
+            print!(
+                "{}",
+                format_delete_text(
+                    &scanned.root_path,
+                    scanned.root.is_complete,
+                    &result,
+                    &skipped,
+                )
+            );
+        }
+        exit_code
+    })
+}
+
 fn run_trash(
     target_path: PathBuf,
     scan_options: &ScannerOptions,
@@ -2247,6 +2438,10 @@ mod cli_tests {
         assert_eq!(cli_mode(&parse(&["ghostdu", "--plan", "--json"])), "plan");
         assert_eq!(cli_mode(&parse(&["ghostdu", "--trash", "--yes"])), "trash");
         assert_eq!(
+            cli_mode(&parse(&["ghostdu", "--delete", "--yes"])),
+            "delete"
+        );
+        assert_eq!(
             cli_mode(&parse(&["ghostdu", "--json", "diff", "a.json", "b.json"])),
             "diff"
         );
@@ -2273,6 +2468,20 @@ mod cli_tests {
         );
         assert_eq!(
             run(parse(&["ghostdu", "--trash", "--yes", "--json", &path])).unwrap(),
+            0
+        );
+        let del_err = run(parse(&["ghostdu", "--delete", &path])).unwrap_err();
+        assert!(del_err.to_string().contains("--yes"));
+        assert_eq!(
+            run(parse(&["ghostdu", "--delete", "--json", &path])).unwrap(),
+            1
+        );
+        assert_eq!(
+            run(parse(&["ghostdu", "--delete", "--yes", &path])).unwrap(),
+            0
+        );
+        assert_eq!(
+            run(parse(&["ghostdu", "--delete", "--yes", "--json", &path])).unwrap(),
             0
         );
 
@@ -2605,6 +2814,67 @@ mod cli_tests {
         assert!(text.contains(" *"));
         assert!(text.contains("n/a"));
         assert!(!text.contains("INCONSISTENT"));
+
+        let del_non_utf8 = PathBuf::from(std::ffi::OsStr::from_bytes(b"/r/.cache/\xffdel"));
+        let del_result = ghostdu::ops::delete::DeleteResult {
+            succeeded: vec![del_non_utf8],
+            failed: vec![(PathBuf::from("/r/.cache/bad"), "denied\u{1b}!".to_string())],
+        };
+        let del_skipped = vec![ghostdu::ops::SkippedPlanItem {
+            item: ghostdu::ops::CleanableItem {
+                category: ghostdu::ops::PlanCategory::Trash,
+                display: "/r/.local/share/Trash/files".to_string(),
+                targets: vec![PathBuf::from("/r/.local/share/Trash/files")],
+                size: 128,
+                trash_only_delete: true,
+                is_complete: true,
+                unattended_skip_reason: Some(ghostdu::ops::plan::SKIP_TRASH_DELETE_REASON),
+            },
+            reason: ghostdu::ops::plan::SKIP_TRASH_DELETE_REASON,
+            is_partial: false,
+        }];
+        let del_partial = vec![ghostdu::ops::SkippedPlanItem {
+            item: ghostdu::ops::CleanableItem {
+                category: ghostdu::ops::PlanCategory::PackageAndBuildCache,
+                display: "/r/proj/target".to_string(),
+                targets: vec![PathBuf::from("/r/proj/target")],
+                size: 512,
+                trash_only_delete: false,
+                is_complete: false,
+                unattended_skip_reason: None,
+            },
+            reason: ghostdu::ops::plan::SKIP_PARTIAL_SCAN_REASON,
+            is_partial: true,
+        }];
+        assert_eq!(delete_exit_code(&del_result, &del_skipped), 3);
+        assert_eq!(
+            delete_exit_code(&ghostdu::ops::delete::DeleteResult::default(), &del_partial),
+            3
+        );
+        assert_eq!(
+            delete_exit_code(&ghostdu::ops::delete::DeleteResult::default(), &del_skipped),
+            0
+        );
+        let del_json = build_delete_json(
+            std::path::Path::new("/r"),
+            false,
+            &del_result,
+            &del_skipped,
+            3,
+        );
+        let del_val: serde_json::Value = serde_json::from_str(&del_json).unwrap();
+        assert_eq!(del_val["schema_version"], 1);
+        assert_eq!(del_val["mode"], "delete");
+        assert_eq!(del_val["dry_run"], false);
+        assert_eq!(del_val["exit_code"], 3);
+        assert!(del_val.get("succeeded_bytes").is_some());
+        assert_eq!(del_val["skipped"].as_array().unwrap().len(), 1);
+        let del_text =
+            format_delete_text(std::path::Path::new("/r"), false, &del_result, &del_skipped);
+        assert!(del_text.contains("PERMANENT DELETE EXECUTION REPORT"));
+        assert!(del_text.contains("PARTIAL SCAN"));
+        assert!(del_text.contains("Deleted: 1 | Failed: 1 | Skipped: 1"));
+        assert!(!del_text.contains('\u{1b}'));
 
         use std::os::unix::ffi::OsStrExt;
         let raw_path = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/mnt/\xffsubvol"));
@@ -3160,6 +3430,7 @@ mod pty_session_tests {
                 json: false,
                 plan: false,
                 trash: false,
+                delete: false,
                 yes: false,
                 command: None,
                 print_completions: None,
@@ -3271,6 +3542,7 @@ mod interactive_driver_tests {
                 json: false,
                 plan: false,
                 trash: false,
+                delete: false,
                 yes: false,
                 command: None,
                 print_completions: None,

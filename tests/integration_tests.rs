@@ -1927,3 +1927,100 @@ fn cli_btrfs_qgroups_conflicts_and_json_errors() {
     assert_eq!(parsed["exit_code"], 1);
     assert!(parsed["error"].as_str().unwrap().contains("Btrfs"));
 }
+
+#[test]
+fn cli_delete_enforces_yes_skips_trash_and_deletes_verified_targets() {
+    use std::process::Command;
+
+    let root = tempfile::tempdir().expect("create delete fixture");
+    let rust_proj = root.path().join("project");
+    let safe_dir = rust_proj.join("target");
+    fs::create_dir_all(&safe_dir).unwrap();
+    fs::write(rust_proj.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    fs::write(safe_dir.join("artifact.bin"), "build-output").unwrap();
+
+    let log_dir = root.path().join(".local/state/logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    fs::write(log_dir.join("app.log"), "runtime-log").unwrap();
+
+    let trash_files = root.path().join(".local/share/Trash/files");
+    fs::create_dir_all(&trash_files).unwrap();
+    let trashed_item = trash_files.join("keep.txt");
+    fs::write(&trashed_item, "recoverable").unwrap();
+
+    let bare_target = root.path().join("docs/target");
+    fs::create_dir_all(&bare_target).unwrap();
+    fs::write(bare_target.join("keep.txt"), "user-notes").unwrap();
+    let bare_log = root.path().join("docs/notes.log");
+    fs::write(&bare_log, "journal").unwrap();
+
+    let recheck_dir = root.path().join("node_modules");
+    fs::create_dir(&recheck_dir).unwrap();
+    fs::write(recheck_dir.join("index.js"), "pkg").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_ghostdu");
+
+    let missing_yes = Command::new(bin)
+        .args(["--delete", "--json"])
+        .arg(root.path())
+        .output()
+        .unwrap();
+    assert_eq!(missing_yes.status.code(), Some(1));
+    let missing_yes_json: serde_json::Value = serde_json::from_slice(&missing_yes.stdout).unwrap();
+    assert_eq!(missing_yes_json["mode"], "delete");
+    assert_eq!(missing_yes_json["exit_code"], 1);
+    assert!(safe_dir.exists(), "missing --yes must not delete");
+
+    let conflict = Command::new(bin)
+        .args(["--delete", "--trash", "--yes"])
+        .arg(root.path())
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
+
+    let partial_root = tempfile::tempdir().unwrap();
+    let partial_proj = partial_root.path().join("p");
+    let partial_target = partial_proj.join("target");
+    fs::create_dir_all(&partial_target).unwrap();
+    fs::write(partial_proj.join("Cargo.toml"), "[package]\n").unwrap();
+    fs::write(partial_target.join("a.bin"), "x").unwrap();
+    let partial = Command::new(bin)
+        .args(["--delete", "--yes", "--depth", "1", "--json"])
+        .arg(&partial_proj)
+        .output()
+        .unwrap();
+    assert_eq!(partial.status.code(), Some(3));
+    assert!(partial_target.exists());
+
+    let executed = Command::new(bin)
+        .args(["--delete", "--yes", "--json"])
+        .arg(root.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        executed.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&executed.stdout),
+        String::from_utf8_lossy(&executed.stderr),
+    );
+    let report: serde_json::Value = serde_json::from_slice(&executed.stdout).unwrap();
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["mode"], "delete");
+    assert_eq!(report["dry_run"], false);
+    assert_eq!(report["exit_code"], 0);
+    assert_eq!(report["succeeded"].as_array().unwrap().len(), 2);
+    assert_eq!(report["failed"].as_array().unwrap().len(), 0);
+    let skipped = report["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(
+        skipped[0]["reason"],
+        ghostdu::ops::plan::SKIP_TRASH_DELETE_REASON
+    );
+    assert!(!safe_dir.exists());
+    assert!(!log_dir.exists());
+    assert!(trashed_item.exists(), "Trash contents must stay skipped");
+    assert!(bare_target.exists());
+    assert!(bare_log.exists());
+    assert!(recheck_dir.exists());
+}
