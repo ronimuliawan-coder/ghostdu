@@ -182,9 +182,21 @@ ghostdu /
 # Non-interactive summary report (or when piped to cat / grep)
 ghostdu --summary ~
 
+# Machine-readable JSON summary (untruncated, schema_version 1)
+ghostdu --json ~
+
+# Dry-run safe cleanup plan (human text or JSON; modifies nothing)
+ghostdu --plan ~
+ghostdu --plan --json ~
+
+# Move planned safe-to-clean items to FreeDesktop Trash (exit 0 ok, 1 fatal/refused, 2 usage, 3 partial)
+ghostdu --trash --yes ~
+ghostdu --trash --yes --json ~
+
 # Export a scan to a snapshot file, browse it later read-only
 ghostdu --export /tmp/before.json /var
 ghostdu --import /tmp/before.json
+ghostdu --import /tmp/before.json --json
 
 # Compare two snapshots (growth deltas)
 ghostdu diff /tmp/before.json /tmp/after.json
@@ -204,7 +216,7 @@ Run the comprehensive unit and integration test suite:
 cargo test
 ```
 
-All 335 unit and integration tests (plus 2 environment-gated ignored tests) verify:
+All 345 unit and integration tests (plus 2 environment-gated ignored tests) verify:
 - Automatic virtual filesystem exclusion (`/proc`, `/sys`, `/dev`, `/run`)
 - Inode deduplication on hard links
 - Safety tier classification and system deletion guardrails

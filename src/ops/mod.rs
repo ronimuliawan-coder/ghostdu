@@ -1,8 +1,14 @@
 pub mod delete;
+pub mod plan;
 pub mod trash;
 
 pub use delete::permanently_delete;
-pub use trash::move_to_trash;
+pub use plan::{
+    collect_cleanable_groups, collect_cleanable_groups_with_options, collect_trash_targets,
+    unattended_skip_reason, CleanableGroup, CleanableItem, PlanCategory, SkippedPlanItem,
+    TrashPlanItem,
+};
+pub use trash::{move_to_trash, move_verified_to_trash};
 
 use std::collections::HashMap;
 use std::fs::File;

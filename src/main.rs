@@ -95,6 +95,22 @@ struct Cli {
     #[arg(long, value_name = "FILE", conflicts_with = "export")]
     import: Option<PathBuf>,
 
+    /// Emit machine-readable JSON to stdout (summary, --import, or --plan)
+    #[arg(long, conflicts_with = "export")]
+    json: bool,
+
+    /// Print safe-to-clean items without modifying disk (dry run)
+    #[arg(long, conflicts_with_all = ["export", "import"])]
+    plan: bool,
+
+    /// Move planned safe-to-clean items to FreeDesktop Trash (requires --yes)
+    #[arg(long, conflicts_with_all = ["export", "import", "plan"])]
+    trash: bool,
+
+    /// Confirm executing --trash without interactive prompts
+    #[arg(long, requires = "trash")]
+    yes: bool,
+
     /// Snapshot subcommand (compare two exports)
     #[command(subcommand)]
     command: Option<Commands>,
@@ -143,31 +159,40 @@ enum SortArg {
 #[cfg(not(tarpaulin_include))]
 fn main() {
     let cli = Cli::parse();
-    if let Err(error) = run(cli) {
-        eprintln!("ghostdu error: {error}");
-        std::process::exit(1);
+    match run(cli) {
+        Ok(0) => {}
+        Ok(code) => std::process::exit(code),
+        Err(error) => {
+            eprintln!("ghostdu error: {error}");
+            std::process::exit(1);
+        }
     }
 }
 
-fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
     use clap::CommandFactory;
 
     if let Some(shell) = cli.print_completions {
         let mut command = Cli::command();
         clap_complete::generate(shell, &mut command, "ghostdu", &mut io::stdout());
-        return Ok(());
+        return Ok(0);
     }
     if cli.print_manpage {
         let command = Cli::command();
         let man = clap_mangen::Man::new(command);
         man.render(&mut io::stdout())?;
-        return Ok(());
+        return Ok(0);
     }
 
     let target_path = cli.path.clone();
 
     if !target_path.exists() {
-        return Err(format!("Path {target_path:?} does not exist").into());
+        return report_or_err(
+            cli.json,
+            cli_mode(&cli),
+            1,
+            format!("Path {target_path:?} does not exist"),
+        );
     }
 
     let scan_options = ScannerOptions {
@@ -176,25 +201,61 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         max_depth: cli.depth,
     };
 
-    if cli.command.is_some() && (cli.export.is_some() || cli.import.is_some() || cli.btrfs_qgroups)
+    if cli.command.is_some()
+        && (cli.export.is_some()
+            || cli.import.is_some()
+            || cli.plan
+            || cli.json
+            || cli.trash
+            || cli.yes
+            || cli.btrfs_qgroups)
     {
-        return Err("Cannot combine diff with --export, --import, or --btrfs-qgroups".into());
+        return Ok(emit_cli_error(
+            cli.json,
+            "diff",
+            2,
+            "Cannot combine diff with --export, --import, --plan, --json, --trash, --yes, or --btrfs-qgroups",
+        ));
     }
 
     if let Some(Commands::Diff { before, after }) = &cli.command {
-        return run_diff(before, after);
+        run_diff(before, after)?;
+        return Ok(0);
     }
 
     if let Some(ref import_file) = cli.import {
-        return run_imported(import_file, &cli, &scan_options);
+        run_imported(import_file, &cli, &scan_options)?;
+        return Ok(0);
     }
 
     if let Some(ref export_file) = cli.export {
-        return export_scan(target_path, &scan_options, export_file);
+        export_scan(target_path, &scan_options, export_file)?;
+        return Ok(0);
+    }
+
+    if cli.trash {
+        if !cli.yes {
+            return report_or_err(
+                cli.json,
+                "trash",
+                1,
+                "Refusing to move items to trash without --yes (run with --plan to preview)"
+                    .to_string(),
+            );
+        }
+        return run_trash(target_path, &scan_options, cli.json);
+    }
+
+    if cli.plan {
+        return run_plan(target_path, &scan_options, cli.json);
+    }
+
+    if cli.json {
+        return run_headless_json(target_path, &scan_options);
     }
 
     if cli.btrfs_qgroups {
-        return run_btrfs_qgroups(&target_path);
+        return run_btrfs_qgroups(&target_path).map(|()| 0);
     }
 
     // Auto-detect non-interactive terminal (e.g. piped or redirected)
@@ -202,7 +263,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     if !is_interactive {
         run_headless_summary(target_path, &scan_options)?;
-        return Ok(());
+        return Ok(0);
     }
 
     // Interactive sessions need a real terminal, which ptrace-based coverage
@@ -210,7 +271,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(tarpaulin_include))]
     {
         install_panic_hook();
-        run_interactive(target_path, &cli, &scan_options, None)
+        run_interactive(target_path, &cli, &scan_options, None).map(|()| 0)
     }
     #[cfg(tarpaulin_include)]
     {
@@ -768,6 +829,13 @@ fn run_imported(
     scan_options: &ScannerOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let tree = load_snapshot(import_file)?;
+    if cli.json {
+        println!(
+            "{}",
+            build_summary_json(&tree.root, &tree.root_path, false, None, None, None)
+        );
+        return Ok(());
+    }
     if !(io::stdout().is_terminal() && io::stdin().is_terminal() && !cli.summary) {
         print_headless_report(&tree.root, &tree.root_path, false);
         return Ok(());
@@ -1055,6 +1123,742 @@ fn run_btrfs_qgroups(path: &std::path::Path) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+/// Schema version for `--json` summary and `--plan --json` stdout payloads.
+const CLI_JSON_SCHEMA_VERSION: u32 = 1;
+
+#[derive(serde::Serialize)]
+struct FsInfoJson {
+    device: String,
+    mount_point: String,
+    fs_type: String,
+    total_bytes: u64,
+    used_bytes: u64,
+    free_bytes: u64,
+    avail_bytes: u64,
+    use_percent: f64,
+}
+
+fn non_utf8_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    std::str::from_utf8(bytes).is_err().then(|| bytes.to_vec())
+}
+
+fn targets_bytes_if_any(targets: &[PathBuf]) -> Option<Vec<Vec<u8>>> {
+    use std::os::unix::ffi::OsStrExt;
+    let has_non_utf8 = targets
+        .iter()
+        .any(|path| std::str::from_utf8(path.as_os_str().as_bytes()).is_err());
+    has_non_utf8.then(|| {
+        targets
+            .iter()
+            .map(|path| path.as_os_str().as_bytes().to_vec())
+            .collect()
+    })
+}
+
+#[derive(serde::Serialize)]
+struct SummaryChildJson {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name_bytes: Option<Vec<u8>>,
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path_bytes: Option<Vec<u8>>,
+    is_dir: bool,
+    is_symlink: bool,
+    disk_usage: u64,
+    apparent_size: u64,
+    reclaimable: u64,
+    safe_reclaimable: u64,
+    items_count: usize,
+    safe_items: usize,
+    is_complete: bool,
+    mtime_secs: i64,
+    ghost_kind: fs::GhostKind,
+    delete_safety: fs::DeleteSafety,
+}
+
+#[derive(serde::Serialize)]
+struct DockerJson {
+    is_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_message: Option<String>,
+    total_size: u64,
+    total_reclaimable_size: u64,
+    images_reclaimable_size: u64,
+    containers_reclaimable_size: u64,
+    volumes_reclaimable_size: u64,
+    build_cache_reclaimable_size: u64,
+    images_count: usize,
+    containers_count: usize,
+    volumes_count: usize,
+}
+
+#[derive(serde::Serialize)]
+struct DeletedOpenFileJson {
+    pid: u32,
+    process_name: String,
+    size: u64,
+    original_path: String,
+    fd: String,
+}
+
+#[derive(serde::Serialize)]
+struct DeletedOpenJson {
+    total_held_bytes: u64,
+    count: usize,
+    files: Vec<DeletedOpenFileJson>,
+}
+
+#[derive(serde::Serialize)]
+struct SummaryReportJson {
+    schema_version: u32,
+    tool_version: &'static str,
+    mode: &'static str,
+    live: bool,
+    root_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_path_bytes: Option<Vec<u8>>,
+    is_complete: bool,
+    disk_usage: u64,
+    apparent_size: u64,
+    reclaimable: u64,
+    safe_reclaimable: u64,
+    items_count: usize,
+    safe_items: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    filesystem: Option<FsInfoJson>,
+    children: Vec<SummaryChildJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    docker: Option<DockerJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deleted_open: Option<DeletedOpenJson>,
+}
+
+#[derive(serde::Serialize)]
+struct ErrorReportJson {
+    schema_version: u32,
+    tool_version: &'static str,
+    mode: &'static str,
+    exit_code: i32,
+    error: String,
+}
+
+fn cli_mode(cli: &Cli) -> &'static str {
+    if cli.command.is_some() {
+        "diff"
+    } else if cli.trash {
+        "trash"
+    } else if cli.plan {
+        "plan"
+    } else {
+        "summary"
+    }
+}
+
+fn build_error_json(mode: &'static str, exit_code: i32, message: &str) -> String {
+    let report = ErrorReportJson {
+        schema_version: CLI_JSON_SCHEMA_VERSION,
+        tool_version: env!("CARGO_PKG_VERSION"),
+        mode,
+        exit_code,
+        error: message.to_string(),
+    };
+    serde_json::to_string(&report).expect("error report JSON serialization cannot fail")
+}
+
+fn emit_cli_error(as_json: bool, mode: &'static str, exit_code: i32, message: &str) -> i32 {
+    if as_json {
+        println!("{}", build_error_json(mode, exit_code, message));
+    }
+    eprintln!("ghostdu error: {message}");
+    exit_code
+}
+
+fn report_or_err(
+    as_json: bool,
+    mode: &'static str,
+    exit_code: i32,
+    message: String,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    if as_json {
+        Ok(emit_cli_error(true, mode, exit_code, &message))
+    } else {
+        Err(message.into())
+    }
+}
+
+fn with_cli_scan<F>(
+    target_path: &std::path::Path,
+    scan_options: &ScannerOptions,
+    as_json: bool,
+    mode: &'static str,
+    on_scanned: F,
+) -> Result<i32, Box<dyn std::error::Error>>
+where
+    F: FnOnce(&ghostdu::fs::ScannedTree) -> i32,
+{
+    let stop_signal = Arc::new(AtomicBool::new(false));
+    match scan_directory_with_options(target_path, None, stop_signal, scan_options.clone()) {
+        Ok(scanned) => Ok(on_scanned(&scanned)),
+        Err(error) => report_or_err(as_json, mode, 1, error),
+    }
+}
+
+#[derive(serde::Serialize)]
+struct PlanItemJson {
+    display: String,
+    targets: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    targets_bytes: Option<Vec<Vec<u8>>>,
+    size: u64,
+    trash_only_delete: bool,
+    is_complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unattended_skip_reason: Option<&'static str>,
+}
+
+#[derive(serde::Serialize)]
+struct PlanCategoryJson {
+    id: &'static str,
+    title: &'static str,
+    total_size: u64,
+    items: Vec<PlanItemJson>,
+}
+
+#[derive(serde::Serialize)]
+struct PlanReportJson {
+    schema_version: u32,
+    tool_version: &'static str,
+    mode: &'static str,
+    dry_run: bool,
+    root_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_path_bytes: Option<Vec<u8>>,
+    is_complete: bool,
+    total_items: usize,
+    total_targets: usize,
+    total_bytes: u64,
+    trashable_bytes: u64,
+    trash_only_bytes: u64,
+    categories: Vec<PlanCategoryJson>,
+}
+
+fn summarize_plan_totals(groups: &[ghostdu::ops::CleanableGroup]) -> (usize, usize, u64, u64, u64) {
+    let mut total_items = 0usize;
+    let mut total_targets = 0usize;
+    let mut total_bytes = 0u64;
+    let mut trashable_bytes = 0u64;
+    let mut trash_only_bytes = 0u64;
+    for group in groups {
+        for item in &group.items {
+            total_items += 1;
+            total_targets += item.targets.len();
+            total_bytes = total_bytes.saturating_add(item.size);
+            if item.trash_only_delete {
+                trash_only_bytes = trash_only_bytes.saturating_add(item.size);
+            } else {
+                trashable_bytes = trashable_bytes.saturating_add(item.size);
+            }
+        }
+    }
+    (
+        total_items,
+        total_targets,
+        total_bytes,
+        trashable_bytes,
+        trash_only_bytes,
+    )
+}
+
+/// Builds the untruncated machine-readable summary JSON payload. Paths use
+/// lossy UTF-8 conversion so non-UTF-8 entries never abort JSON output.
+fn build_summary_json(
+    root_entry: &fs::FileEntry,
+    root_path: &std::path::Path,
+    live: bool,
+    fs_info: Option<&fs::FsMountInfo>,
+    docker_info: Option<&ghostdu::ghost::DockerDiskInfo>,
+    deleted_open: Option<&[ghostdu::ghost::DeletedOpenFile]>,
+) -> String {
+    let filesystem = fs_info.map(|info| FsInfoJson {
+        device: info.device.clone(),
+        mount_point: info.mount_point.to_string_lossy().into_owned(),
+        fs_type: info.fs_type.clone(),
+        total_bytes: info.total_bytes,
+        used_bytes: info.used_bytes,
+        free_bytes: info.free_bytes,
+        avail_bytes: info.avail_bytes,
+        use_percent: info.use_percent,
+    });
+    let children = root_entry
+        .children
+        .iter()
+        .map(|entry| {
+            use std::os::unix::ffi::OsStrExt;
+            let full_path = root_path.join(entry.name.as_os_str());
+            SummaryChildJson {
+                name: entry.name.to_string(),
+                name_bytes: non_utf8_bytes(entry.name.as_os_bytes()),
+                path: full_path.to_string_lossy().into_owned(),
+                path_bytes: non_utf8_bytes(full_path.as_os_str().as_bytes()),
+                is_dir: entry.is_dir,
+                is_symlink: entry.is_symlink,
+                disk_usage: entry.disk_usage,
+                apparent_size: entry.size,
+                reclaimable: entry.reclaimable,
+                safe_reclaimable: entry.safe_reclaimable_bytes(),
+                items_count: entry.items_count,
+                safe_items: entry.safe_items_count(),
+                is_complete: entry.is_complete,
+                mtime_secs: entry.mtime_secs,
+                ghost_kind: entry.ghost_kind,
+                delete_safety: entry.delete_safety,
+            }
+        })
+        .collect();
+    let docker = docker_info.map(|info| DockerJson {
+        is_available: info.is_available,
+        error_message: info.error_message.clone(),
+        total_size: info.total_size(),
+        total_reclaimable_size: info.total_reclaimable_size(),
+        images_reclaimable_size: info.images_reclaimable_size,
+        containers_reclaimable_size: info.containers_reclaimable_size,
+        volumes_reclaimable_size: info.volumes_reclaimable_size,
+        build_cache_reclaimable_size: info.build_cache_reclaimable_size,
+        images_count: info.images_count,
+        containers_count: info.containers_count,
+        volumes_count: info.volumes_count,
+    });
+    let deleted_open = deleted_open.map(|rows| DeletedOpenJson {
+        total_held_bytes: ghostdu::ghost::total_held_bytes(rows),
+        count: rows.len(),
+        files: rows
+            .iter()
+            .map(|row| DeletedOpenFileJson {
+                pid: row.pid,
+                process_name: row.process_name.clone(),
+                size: row.size,
+                original_path: row.original_path.clone(),
+                fd: row.fd.clone(),
+            })
+            .collect(),
+    });
+    let report = SummaryReportJson {
+        schema_version: CLI_JSON_SCHEMA_VERSION,
+        tool_version: env!("CARGO_PKG_VERSION"),
+        mode: "summary",
+        live,
+        root_path: root_path.to_string_lossy().into_owned(),
+        root_path_bytes: {
+            use std::os::unix::ffi::OsStrExt;
+            non_utf8_bytes(root_path.as_os_str().as_bytes())
+        },
+        is_complete: root_entry.is_complete,
+        disk_usage: root_entry.disk_usage,
+        apparent_size: root_entry.size,
+        reclaimable: root_entry.reclaimable,
+        safe_reclaimable: root_entry.safe_reclaimable_bytes(),
+        items_count: root_entry.items_count,
+        safe_items: root_entry.safe_items_count(),
+        filesystem,
+        children,
+        docker,
+        deleted_open,
+    };
+    serde_json::to_string(&report).expect("summary report JSON serialization cannot fail")
+}
+
+/// Builds the machine-readable dry-run cleanup plan JSON payload.
+fn build_plan_json(
+    root_path: &std::path::Path,
+    is_complete: bool,
+    groups: &[ghostdu::ops::CleanableGroup],
+) -> String {
+    let (total_items, total_targets, total_bytes, trashable_bytes, trash_only_bytes) =
+        summarize_plan_totals(groups);
+    let categories = groups
+        .iter()
+        .map(|group| PlanCategoryJson {
+            id: group.category.id(),
+            title: group.title,
+            total_size: group.total_size,
+            items: group
+                .items
+                .iter()
+                .map(|item| PlanItemJson {
+                    display: item.display.clone(),
+                    targets: item
+                        .targets
+                        .iter()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .collect(),
+                    targets_bytes: targets_bytes_if_any(&item.targets),
+                    size: item.size,
+                    trash_only_delete: item.trash_only_delete,
+                    is_complete: item.is_complete,
+                    unattended_skip_reason: item.unattended_skip_reason,
+                })
+                .collect(),
+        })
+        .collect();
+    let report = PlanReportJson {
+        schema_version: CLI_JSON_SCHEMA_VERSION,
+        tool_version: env!("CARGO_PKG_VERSION"),
+        mode: "plan",
+        dry_run: true,
+        root_path: root_path.to_string_lossy().into_owned(),
+        root_path_bytes: {
+            use std::os::unix::ffi::OsStrExt;
+            non_utf8_bytes(root_path.as_os_str().as_bytes())
+        },
+        is_complete,
+        total_items,
+        total_targets,
+        total_bytes,
+        trashable_bytes,
+        trash_only_bytes,
+        categories,
+    };
+    serde_json::to_string(&report).expect("plan report JSON serialization cannot fail")
+}
+
+/// Formats a human-readable dry-run cleanup plan without touching disk.
+fn format_plan_text(
+    root_path: &std::path::Path,
+    is_complete: bool,
+    groups: &[ghostdu::ops::CleanableGroup],
+) -> String {
+    let (total_items, total_targets, total_bytes, trashable_bytes, trash_only_bytes) =
+        summarize_plan_totals(groups);
+    let mut out = String::new();
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out.push_str("  🧹 CLEANUP PLAN (DRY RUN — no files modified)\n");
+    out.push_str(&format!(
+        "  📂 PATH: {}\n",
+        sanitize_control_chars(&root_path.to_string_lossy())
+    ));
+    if !is_complete {
+        out.push_str("  ⚠ PARTIAL SCAN: totals cover scanned entries only\n");
+    }
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    if total_items == 0 {
+        out.push_str("  No safe-to-clean items found.\n");
+    } else {
+        for group in groups {
+            if group.items.is_empty() {
+                continue;
+            }
+            out.push_str(&format!(
+                "  {} ({})\n",
+                group.title,
+                format_size(group.total_size)
+            ));
+            for item in &group.items {
+                let marker = if item.trash_only_delete {
+                    " [permanent delete only]"
+                } else {
+                    ""
+                };
+                let partial = if item.is_complete {
+                    ""
+                } else {
+                    " [partial scan]"
+                };
+                let manual = if item.unattended_skip_reason.is_some() && !item.trash_only_delete {
+                    " [manual selection only]"
+                } else {
+                    ""
+                };
+                out.push_str(&format!(
+                    "    {:<12} {}{}{}{}\n",
+                    format_size(item.size),
+                    sanitize_control_chars(&item.display),
+                    marker,
+                    partial,
+                    manual,
+                ));
+            }
+        }
+    }
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out.push_str(&format!(
+        "  Total: {} ({}, {} {}) | Trashable: {} | Trash-only: {}\n",
+        format_size(total_bytes),
+        format_count(total_items),
+        ghostdu::fs::format_count_short(total_targets),
+        if total_targets == 1 {
+            "target"
+        } else {
+            "targets"
+        },
+        format_size(trashable_bytes),
+        format_size(trash_only_bytes),
+    ));
+    out.push_str("  No changes made (dry run). Pass --trash --yes to move trashable items to FreeDesktop Trash.\n");
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out
+}
+
+#[derive(serde::Serialize)]
+struct TrashIssueJson {
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path_bytes: Option<Vec<u8>>,
+    reason: String,
+}
+
+#[derive(serde::Serialize)]
+struct TrashSkippedJson {
+    display: String,
+    targets: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    targets_bytes: Option<Vec<Vec<u8>>>,
+    size: u64,
+    reason: &'static str,
+}
+
+#[derive(serde::Serialize)]
+struct TrashReportJson {
+    schema_version: u32,
+    tool_version: &'static str,
+    mode: &'static str,
+    dry_run: bool,
+    root_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_path_bytes: Option<Vec<u8>>,
+    is_complete: bool,
+    exit_code: i32,
+    succeeded: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    succeeded_bytes: Option<Vec<Vec<u8>>>,
+    failed: Vec<TrashIssueJson>,
+    warnings: Vec<TrashIssueJson>,
+    skipped: Vec<TrashSkippedJson>,
+}
+
+fn build_trash_json(
+    root_path: &std::path::Path,
+    is_complete: bool,
+    result: &ghostdu::ops::trash::TrashResult,
+    skipped: &[ghostdu::ops::SkippedPlanItem],
+    exit_code: i32,
+) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let report = TrashReportJson {
+        schema_version: CLI_JSON_SCHEMA_VERSION,
+        tool_version: env!("CARGO_PKG_VERSION"),
+        mode: "trash",
+        dry_run: false,
+        root_path: root_path.to_string_lossy().into_owned(),
+        root_path_bytes: non_utf8_bytes(root_path.as_os_str().as_bytes()),
+        is_complete,
+        exit_code,
+        succeeded: result
+            .succeeded
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        succeeded_bytes: targets_bytes_if_any(&result.succeeded),
+        failed: result
+            .failed
+            .iter()
+            .map(|(p, reason)| TrashIssueJson {
+                path: p.to_string_lossy().into_owned(),
+                path_bytes: non_utf8_bytes(p.as_os_str().as_bytes()),
+                reason: reason.clone(),
+            })
+            .collect(),
+        warnings: result
+            .warnings
+            .iter()
+            .map(|(p, reason)| TrashIssueJson {
+                path: p.to_string_lossy().into_owned(),
+                path_bytes: non_utf8_bytes(p.as_os_str().as_bytes()),
+                reason: reason.clone(),
+            })
+            .collect(),
+        skipped: skipped
+            .iter()
+            .map(|entry| TrashSkippedJson {
+                display: entry.item.display.clone(),
+                targets: entry
+                    .item
+                    .targets
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+                targets_bytes: targets_bytes_if_any(&entry.item.targets),
+                size: entry.item.size,
+                reason: entry.reason,
+            })
+            .collect(),
+    };
+    serde_json::to_string(&report).expect("trash report JSON serialization cannot fail")
+}
+
+fn format_trash_text(
+    root_path: &std::path::Path,
+    is_complete: bool,
+    result: &ghostdu::ops::trash::TrashResult,
+    skipped: &[ghostdu::ops::SkippedPlanItem],
+) -> String {
+    let mut out = String::new();
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out.push_str("  🗑️ TRASH EXECUTION REPORT\n");
+    out.push_str(&format!(
+        "  📂 PATH: {}\n",
+        sanitize_control_chars(&root_path.to_string_lossy())
+    ));
+    if !is_complete {
+        out.push_str("  ⚠ PARTIAL SCAN: totals cover scanned entries only\n");
+    }
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out.push_str(&format!(
+        "  Moved: {} | Failed: {} | Skipped: {} | Warnings: {}\n",
+        result.succeeded.len(),
+        result.failed.len(),
+        skipped.len(),
+        result.warnings.len(),
+    ));
+    for path in &result.succeeded {
+        out.push_str(&format!(
+            "  ✔ {}\n",
+            sanitize_control_chars(&path.to_string_lossy())
+        ));
+    }
+    for (path, reason) in &result.warnings {
+        out.push_str(&format!(
+            "  ⚠ {}: {}\n",
+            sanitize_control_chars(&path.to_string_lossy()),
+            sanitize_control_chars(reason),
+        ));
+    }
+    for (path, reason) in &result.failed {
+        out.push_str(&format!(
+            "  ✗ {}: {}\n",
+            sanitize_control_chars(&path.to_string_lossy()),
+            sanitize_control_chars(reason),
+        ));
+    }
+    for entry in skipped {
+        out.push_str(&format!(
+            "  ↷ {} ({})\n",
+            sanitize_control_chars(&entry.item.display),
+            entry.reason,
+        ));
+    }
+    out.push_str(SECTION_RULE);
+    out.push('\n');
+    out
+}
+
+fn trash_exit_code(
+    result: &ghostdu::ops::trash::TrashResult,
+    skipped: &[ghostdu::ops::SkippedPlanItem],
+) -> i32 {
+    if !result.failed.is_empty() || skipped.iter().any(|entry| entry.is_partial) {
+        3
+    } else {
+        0
+    }
+}
+
+fn run_trash(
+    target_path: PathBuf,
+    scan_options: &ScannerOptions,
+    as_json: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    with_cli_scan(&target_path, scan_options, as_json, "trash", |scanned| {
+        let groups = ghostdu::ops::collect_cleanable_groups_with_options(
+            &scanned.root_path,
+            &scanned.root,
+            true,
+        );
+        let (targets, skipped) =
+            ghostdu::ops::collect_trash_targets(&scanned.root_path, &scanned.root, &groups);
+        let result = ghostdu::ops::move_verified_to_trash(&targets);
+        let exit_code = trash_exit_code(&result, &skipped);
+        if as_json {
+            println!(
+                "{}",
+                build_trash_json(
+                    &scanned.root_path,
+                    scanned.root.is_complete,
+                    &result,
+                    &skipped,
+                    exit_code,
+                )
+            );
+        } else {
+            print!(
+                "{}",
+                format_trash_text(
+                    &scanned.root_path,
+                    scanned.root.is_complete,
+                    &result,
+                    &skipped,
+                )
+            );
+        }
+        exit_code
+    })
+}
+
+fn run_plan(
+    target_path: PathBuf,
+    scan_options: &ScannerOptions,
+    as_json: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    with_cli_scan(&target_path, scan_options, as_json, "plan", |scanned| {
+        let groups = ghostdu::ops::collect_cleanable_groups_with_options(
+            &scanned.root_path,
+            &scanned.root,
+            true,
+        );
+        if as_json {
+            println!(
+                "{}",
+                build_plan_json(&scanned.root_path, scanned.root.is_complete, &groups)
+            );
+        } else {
+            print!(
+                "{}",
+                format_plan_text(&scanned.root_path, scanned.root.is_complete, &groups)
+            );
+        }
+        0
+    })
+}
+
+fn run_headless_json(
+    target_path: PathBuf,
+    scan_options: &ScannerOptions,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    with_cli_scan(&target_path, scan_options, true, "summary", |scanned| {
+        let fs_info = ghostdu::fs::query_fs_info(&scanned.root_path);
+        let docker_info = ghostdu::ghost::fetch_docker_disk_info();
+        let deleted_open = ghostdu::ghost::scan_deleted_open_files();
+        println!(
+            "{}",
+            build_summary_json(
+                &scanned.root,
+                &scanned.root_path,
+                true,
+                fs_info.as_ref(),
+                Some(&docker_info),
+                Some(&deleted_open),
+            )
+        );
+        0
+    })
+}
+
 fn run_headless_summary(
     target_path: PathBuf,
     scan_options: &ScannerOptions,
@@ -1243,30 +2047,355 @@ mod cli_tests {
         assert!(
             Cli::try_parse_from(["ghostdu", "--export", "a.json", "--import", "b.json"]).is_err()
         );
+        assert!(Cli::try_parse_from(["ghostdu", "--json", "--export", "a.json"]).is_err());
+        assert!(Cli::try_parse_from(["ghostdu", "--plan", "--export", "a.json"]).is_err());
+        assert!(Cli::try_parse_from(["ghostdu", "--plan", "--import", "a.json"]).is_err());
+        assert!(Cli::try_parse_from(["ghostdu", "--trash", "--plan"]).is_err());
+        assert!(Cli::try_parse_from(["ghostdu", "--trash", "--export", "a.json"]).is_err());
+        assert!(Cli::try_parse_from(["ghostdu", "--trash", "--import", "a.json"]).is_err());
+        assert!(Cli::try_parse_from(["ghostdu", "--yes"]).is_err());
         assert!(Cli::try_parse_from(["ghostdu", "--sort", "bogus"]).is_err());
         assert!(Cli::try_parse_from(["ghostdu", "--print-completions", "bogus"]).is_err());
-        assert!(run(parse(&[
-            "ghostdu", "--export", "a.json", "diff", "b.json", "c.json"
-        ]))
-        .is_err());
-        assert!(run(parse(&[
-            "ghostdu", "--import", "a.json", "diff", "b.json", "c.json"
-        ]))
-        .is_err());
         assert!(Cli::try_parse_from(["ghostdu", "--btrfs-qgroups", "--export", "a.json"]).is_err());
         assert!(Cli::try_parse_from(["ghostdu", "--btrfs-qgroups", "--import", "a.json"]).is_err());
-        assert!(run(parse(&[
-            "ghostdu",
-            "--btrfs-qgroups",
-            "diff",
-            "b.json",
-            "c.json"
-        ]))
-        .is_err());
+        assert_eq!(
+            run(parse(&[
+                "ghostdu",
+                "--btrfs-qgroups",
+                "diff",
+                "b.json",
+                "c.json"
+            ]))
+            .unwrap(),
+            2
+        );
         assert!(parse(&["ghostdu", "--btrfs-qgroups"]).btrfs_qgroups);
         // Non-Btrfs path fails closed deterministically on any runner without root.
         let err = run(parse(&["ghostdu", "--btrfs-qgroups", "/proc"])).unwrap_err();
         assert!(err.to_string().contains("not on a Btrfs"), "{err}");
+        assert_eq!(
+            run(parse(&[
+                "ghostdu", "--export", "a.json", "diff", "b.json", "c.json"
+            ]))
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            run(parse(&[
+                "ghostdu", "--import", "a.json", "diff", "b.json", "c.json"
+            ]))
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            run(parse(&["ghostdu", "--plan", "diff", "b.json", "c.json"])).unwrap(),
+            2
+        );
+        assert_eq!(
+            run(parse(&["ghostdu", "--json", "diff", "b.json", "c.json"])).unwrap(),
+            2
+        );
+        assert_eq!(
+            run(parse(&[
+                "ghostdu", "--trash", "--yes", "diff", "b.json", "c.json"
+            ]))
+            .unwrap(),
+            2
+        );
+        assert!(parse(&["ghostdu", "--plan", "--json"]).plan);
+        assert!(parse(&["ghostdu", "--plan", "--json"]).json);
+        let trash_cli = parse(&["ghostdu", "--trash", "--yes", "--json"]);
+        assert!(trash_cli.trash && trash_cli.yes && trash_cli.json);
+    }
+
+    #[test]
+    fn trash_flag_requires_yes_and_formats_reports_and_exit_codes() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        let err = run(parse(&["ghostdu", "--trash", &path])).unwrap_err();
+        assert!(err.to_string().contains("--yes"));
+        assert_eq!(
+            run(parse(&["ghostdu", "--trash", "--json", &path])).unwrap(),
+            1
+        );
+        assert_eq!(
+            run(parse(&["ghostdu", "--json", "/nonexistent-ghostdu-path"])).unwrap(),
+            1
+        );
+        assert_eq!(cli_mode(&parse(&["ghostdu", "--plan", "--json"])), "plan");
+        assert_eq!(cli_mode(&parse(&["ghostdu", "--trash", "--yes"])), "trash");
+        assert_eq!(
+            cli_mode(&parse(&["ghostdu", "--json", "diff", "a.json", "b.json"])),
+            "diff"
+        );
+        assert_eq!(cli_mode(&parse(&["ghostdu", "--json"])), "summary");
+        let missing_scan = with_cli_scan(
+            std::path::Path::new("/nonexistent-ghostdu-scan"),
+            &ScannerOptions::default(),
+            true,
+            "plan",
+            |_| 0,
+        );
+        assert_eq!(missing_scan.unwrap(), 1);
+        let err_json = build_error_json("trash", 1, "boom");
+        let err_val: serde_json::Value = serde_json::from_str(&err_json).unwrap();
+        assert_eq!(err_val["schema_version"], 1);
+        assert_eq!(err_val["mode"], "trash");
+        assert_eq!(err_val["exit_code"], 1);
+        assert_eq!(err_val["error"], "boom");
+
+        // Empty directory performs no trash writes and returns exit 0 in both modes.
+        assert_eq!(
+            run(parse(&["ghostdu", "--trash", "--yes", &path])).unwrap(),
+            0
+        );
+        assert_eq!(
+            run(parse(&["ghostdu", "--trash", "--yes", "--json", &path])).unwrap(),
+            0
+        );
+
+        let non_utf8 = PathBuf::from(OsStr::from_bytes(b"/r/.cache/\xffbad"));
+        let result = ghostdu::ops::trash::TrashResult {
+            succeeded: vec![non_utf8],
+            failed: vec![(PathBuf::from("/r/.cache/bad"), "denied\u{1b}!".to_string())],
+            warnings: vec![(PathBuf::from("/r/.cache/pip"), "fallback".to_string())],
+        };
+        let skipped = vec![ghostdu::ops::SkippedPlanItem {
+            item: ghostdu::ops::CleanableItem {
+                category: ghostdu::ops::PlanCategory::Trash,
+                display: "/r/.local/share/Trash/files".to_string(),
+                targets: vec![PathBuf::from("/r/.local/share/Trash/files")],
+                size: 128,
+                trash_only_delete: true,
+                is_complete: true,
+                unattended_skip_reason: Some(ghostdu::ops::plan::SKIP_TRASH_ONLY_REASON),
+            },
+            reason: ghostdu::ops::plan::SKIP_TRASH_ONLY_REASON,
+            is_partial: false,
+        }];
+        let partial_skipped = vec![ghostdu::ops::SkippedPlanItem {
+            item: ghostdu::ops::CleanableItem {
+                category: ghostdu::ops::PlanCategory::PackageAndBuildCache,
+                display: "/r/proj/target".to_string(),
+                targets: vec![PathBuf::from("/r/proj/target")],
+                size: 512,
+                trash_only_delete: false,
+                is_complete: false,
+                unattended_skip_reason: None,
+            },
+            reason: ghostdu::ops::plan::SKIP_PARTIAL_SCAN_REASON,
+            is_partial: true,
+        }];
+        assert_eq!(trash_exit_code(&result, &skipped), 3);
+        assert_eq!(
+            trash_exit_code(
+                &ghostdu::ops::trash::TrashResult::default(),
+                &partial_skipped
+            ),
+            3
+        );
+        assert_eq!(
+            trash_exit_code(&ghostdu::ops::trash::TrashResult::default(), &skipped),
+            0
+        );
+
+        let text = format_trash_text(std::path::Path::new("/r"), false, &result, &skipped);
+        assert!(text.contains("PARTIAL SCAN"));
+        assert!(text.contains("Moved: 1 | Failed: 1 | Skipped: 1 | Warnings: 1"));
+        assert!(text.contains("✔ /r/.cache/"));
+        assert!(text.contains("⚠ /r/.cache/pip: fallback"));
+        assert!(text.contains("✗ /r/.cache/bad: denied\u{241b}!"));
+        assert!(!text.contains('\u{1b}'));
+        assert!(text.contains(ghostdu::ops::plan::SKIP_TRASH_ONLY_REASON));
+
+        let raw = build_trash_json(std::path::Path::new("/r"), false, &result, &skipped, 3);
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["mode"], "trash");
+        assert_eq!(parsed["dry_run"], false);
+        assert_eq!(parsed["exit_code"], 3);
+        assert!(parsed.get("succeeded_bytes").is_some());
+        assert_eq!(parsed["failed"][0]["path"], "/r/.cache/bad");
+        assert_eq!(parsed["warnings"][0]["reason"], "fallback");
+        assert_eq!(
+            parsed["skipped"][0]["reason"],
+            ghostdu::ops::plan::SKIP_TRASH_ONLY_REASON
+        );
+    }
+
+    #[test]
+    fn json_summary_and_plan_emit_untruncated_versioned_output() {
+        use ghostdu::fs::{DeleteSafety, FileEntry, FsMountInfo, GhostKind};
+        use ghostdu::ghost::{DeletedOpenFile, DockerDiskInfo};
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut root = FileEntry::new_dir("r", 1, 1, GhostKind::None, DeleteSafety::UserData);
+        for i in 0..25 {
+            root.children.push(FileEntry::new_file(
+                format!("f{i:02}.txt"),
+                10,
+                16,
+                false,
+                1,
+                100 + i,
+                GhostKind::None,
+                DeleteSafety::UserData,
+            ));
+        }
+        root.items_count = 26;
+        root.is_complete = false;
+
+        let fs_info = FsMountInfo {
+            device: "/dev/sda1".to_string(),
+            mount_point: PathBuf::from("/"),
+            fs_type: "ext4".to_string(),
+            total_bytes: 1000,
+            used_bytes: 400,
+            free_bytes: 600,
+            avail_bytes: 550,
+            use_percent: 40.0,
+        };
+        let docker = DockerDiskInfo {
+            is_available: true,
+            images_total_size: 200,
+            images_reclaimable_size: 100,
+            ..Default::default()
+        };
+        let deleted = vec![DeletedOpenFile {
+            pid: 42,
+            process_name: "app".to_string(),
+            original_path: "/tmp/gone".to_string(),
+            size: 512,
+            fd: "3".to_string(),
+            start_time: Some(1),
+        }];
+        let live_json = build_summary_json(
+            &root,
+            std::path::Path::new("/r"),
+            true,
+            Some(&fs_info),
+            Some(&docker),
+            Some(&deleted),
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&live_json).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["mode"], "summary");
+        assert_eq!(parsed["live"], true);
+        assert_eq!(parsed["is_complete"], false);
+        assert_eq!(parsed["children"].as_array().unwrap().len(), 25);
+        assert_eq!(parsed["filesystem"]["device"], "/dev/sda1");
+        assert_eq!(parsed["docker"]["total_reclaimable_size"], 100);
+        assert_eq!(parsed["deleted_open"]["count"], 1);
+
+        let imported_json =
+            build_summary_json(&root, std::path::Path::new("/r"), false, None, None, None);
+        let imported: serde_json::Value = serde_json::from_str(&imported_json).unwrap();
+        assert_eq!(imported["live"], false);
+        assert!(imported.get("filesystem").is_none());
+        assert!(imported.get("docker").is_none());
+        assert!(imported.get("deleted_open").is_none());
+
+        // Plan formatting covers empty, partial, trashable, trash-only, control chars, and non-UTF-8.
+        let empty = ghostdu::ops::collect_cleanable_groups(std::path::Path::new("/r"), &root);
+        let empty_text = format_plan_text(std::path::Path::new("/r"), false, &empty);
+        assert!(empty_text.contains("DRY RUN"));
+        assert!(empty_text.contains("PARTIAL SCAN"));
+        assert!(empty_text.contains("No safe-to-clean items found."));
+        assert!(empty_text.contains("(0 items, 0 targets)"));
+
+        let non_utf8 = PathBuf::from(OsStr::from_bytes(b"/r/.cache/\xffbad"));
+        let replacement = PathBuf::from("/r/.cache/\u{fffd}bad");
+        let groups = vec![
+            ghostdu::ops::CleanableGroup {
+                category: ghostdu::ops::PlanCategory::PackageAndBuildCache,
+                title: ghostdu::ops::PlanCategory::PackageAndBuildCache.title(),
+                total_size: 4096,
+                items: vec![ghostdu::ops::CleanableItem {
+                    category: ghostdu::ops::PlanCategory::PackageAndBuildCache,
+                    display: "/r/.cache/pip\u{1b}x".to_string(),
+                    targets: vec![non_utf8, replacement],
+                    size: 4096,
+                    trash_only_delete: false,
+                    is_complete: false,
+                    unattended_skip_reason: Some(ghostdu::ops::plan::SKIP_UNVERIFIED_TARGET_REASON),
+                }],
+            },
+            ghostdu::ops::CleanableGroup {
+                category: ghostdu::ops::PlanCategory::Trash,
+                title: ghostdu::ops::PlanCategory::Trash.title(),
+                total_size: 1024,
+                items: vec![ghostdu::ops::CleanableItem {
+                    category: ghostdu::ops::PlanCategory::Trash,
+                    display: "/r/.local/share/Trash/files".to_string(),
+                    targets: vec![PathBuf::from("/r/.local/share/Trash/files")],
+                    size: 1024,
+                    trash_only_delete: true,
+                    is_complete: true,
+                    unattended_skip_reason: Some(ghostdu::ops::plan::SKIP_TRASH_ONLY_REASON),
+                }],
+            },
+        ];
+        let plan_text = format_plan_text(std::path::Path::new("/r"), true, &groups);
+        assert!(!plan_text.contains('\u{1b}'));
+        assert!(plan_text.contains("\u{241b}x"));
+        assert!(plan_text.contains("[permanent delete only]"));
+        assert!(plan_text.contains("[partial scan]"));
+        assert!(plan_text.contains("[manual selection only]"));
+        assert!(plan_text.contains("(2 items, 3 targets)"));
+        assert!(plan_text.contains("No changes made (dry run)."));
+        let single_text = format_plan_text(
+            std::path::Path::new("/r"),
+            true,
+            &[ghostdu::ops::CleanableGroup {
+                items: vec![groups[1].items[0].clone()],
+                ..groups[1].clone()
+            }],
+        );
+        assert!(single_text.contains("(1 item, 1 target)"));
+
+        let plan_json = build_plan_json(std::path::Path::new("/r"), true, &groups);
+        let plan_val: serde_json::Value = serde_json::from_str(&plan_json).unwrap();
+        assert_eq!(plan_val["schema_version"], 1);
+        assert_eq!(plan_val["mode"], "plan");
+        assert_eq!(plan_val["dry_run"], true);
+        assert_eq!(plan_val["total_items"], 2);
+        assert_eq!(plan_val["total_targets"], 3);
+        assert_eq!(plan_val["total_bytes"], 5120);
+        assert_eq!(plan_val["trashable_bytes"], 4096);
+        assert_eq!(plan_val["trash_only_bytes"], 1024);
+        assert_eq!(plan_val["categories"][0]["id"], "package_and_build_cache");
+        assert_eq!(plan_val["categories"][0]["items"][0]["is_complete"], false);
+        assert_eq!(plan_val["categories"][1]["items"][0]["is_complete"], true);
+        assert!(plan_val["categories"][0]["items"][0]
+            .get("targets_bytes")
+            .is_some());
+        assert_ne!(
+            plan_val["categories"][0]["items"][0]["targets_bytes"][0],
+            plan_val["categories"][0]["items"][0]["targets_bytes"][1],
+            "invalid UTF-8 and literal U+FFFD must remain distinguishable in JSON"
+        );
+        assert!(plan_val["categories"][1]["items"][0]
+            .get("targets_bytes")
+            .is_none());
+    }
+
+    #[test]
+    fn run_json_plan_and_import_json_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("target")).unwrap();
+        std::fs::write(dir.path().join("target/a.bin"), "x").unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        let snap = dir.path().join("snap.json");
+        let snap_str = snap.to_string_lossy().into_owned();
+
+        run(parse(&["ghostdu", "--json", &path])).expect("json summary");
+        run(parse(&["ghostdu", "--plan", &path])).expect("plan text");
+        run(parse(&["ghostdu", "--plan", "--json", &path])).expect("plan json");
+        run(parse(&["ghostdu", "--export", &snap_str, &path])).expect("export");
+        run(parse(&["ghostdu", "--import", &snap_str, "--json"])).expect("import json");
     }
 
     #[test]
@@ -1845,6 +2974,10 @@ mod pty_session_tests {
                 sort: None,
                 export: None,
                 import: None,
+                json: false,
+                plan: false,
+                trash: false,
+                yes: false,
                 command: None,
                 print_completions: None,
                 print_manpage: false,
@@ -1952,6 +3085,10 @@ mod interactive_driver_tests {
                 sort: None,
                 export: None,
                 import: None,
+                json: false,
+                plan: false,
+                trash: false,
+                yes: false,
                 command: None,
                 print_completions: None,
                 print_manpage: false,

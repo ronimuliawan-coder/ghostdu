@@ -1,5 +1,6 @@
-use crate::fs::entry::{DeleteSafety, FileEntry, GhostKind, PathCursor};
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use crate::fs::entry::{FileEntry, PathCursor};
+use crate::ops::plan::collect_cleanable_groups;
+use std::collections::{BinaryHeap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::{
@@ -352,103 +353,33 @@ impl App {
     }
 
     /// Janitor category of a cleanable entry, if it belongs in the view.
-    pub(super) fn janitor_group(kind: GhostKind) -> Option<(&'static str, usize)> {
-        match kind {
-            GhostKind::BrowserCache => Some(("🌐 Browser Caches", 0)),
-            GhostKind::BuildCache | GhostKind::PackageCache => {
-                Some(("📦 Package & Build Caches", 1))
-            }
-            GhostKind::Trash => Some(("🗑️ FreeDesktop Trash", 2)),
-            GhostKind::LogFiles | GhostKind::CoreDump => Some(("📜 Logs & Crash Dumps", 3)),
-            _ => None,
-        }
+    #[cfg(test)]
+    pub(super) fn janitor_group(
+        kind: crate::fs::entry::GhostKind,
+    ) -> Option<(&'static str, usize)> {
+        crate::ops::plan::PlanCategory::classify(kind)
+            .map(|category| (category.title(), category.slot()))
     }
 
-    /// Collect toggleable janitor rows under `scope`: cleanable Safe units become
-    /// single rows covering their subtree; loose cleanable files group by parent
-    /// so only the listed files are ever targeted.
+    /// Collect toggleable janitor rows under `scope` using the shared planner.
     fn collect_janitor(scope_path: &Path, scope: &FileEntry) -> Vec<JanitorCategory> {
-        const TITLES: [&str; 4] = [
-            "🌐 Browser Caches",
-            "📦 Package & Build Caches",
-            "🗑️ FreeDesktop Trash",
-            "📜 Logs & Crash Dumps",
-        ];
-        let mut groups: [Vec<JanitorItem>; 4] = Default::default();
-        // (parent, category slot) -> (files, bytes, trash_only).
-        let mut loose: HashMap<(PathBuf, usize), (Vec<PathBuf>, u64, bool)> = HashMap::new();
-        fn walk(
-            node: &FileEntry,
-            cursor: &mut PathCursor,
-            is_scope_root: bool,
-            groups: &mut [Vec<JanitorItem>; 4],
-            loose: &mut HashMap<(PathBuf, usize), (Vec<PathBuf>, u64, bool)>,
-        ) {
-            if !is_scope_root && node.delete_safety == DeleteSafety::Safe {
-                if let Some((_, slot)) = App::janitor_group(node.ghost_kind) {
-                    let trash_only = node.ghost_kind == GhostKind::Trash;
-                    // Generic containers group distinct apps (per-app rows under
-                    // ~/.cache, files/ + info/ under Trash); everything else is
-                    // one unit covering its subtree.
-                    let is_container = node.name == ".cache" || node.name == "Trash";
-                    if node.is_dir && !node.is_symlink && !is_container {
-                        let node_path = cursor.as_path().to_path_buf();
-                        groups[slot].push(JanitorItem {
-                            display: node_path.to_string_lossy().into_owned(),
-                            targets: vec![node_path],
-                            size: node.disk_usage,
-                            trash_only_delete: trash_only,
-                            selected: false,
-                        });
-                        return; // Unit covers its subtree; do not descend.
-                    }
-                    if !node.is_dir {
-                        let node_path = cursor.as_path();
-                        let parent = node_path
-                            .parent()
-                            .map(|p| p.to_path_buf())
-                            .unwrap_or_else(|| node_path.to_path_buf());
-                        let entry = loose
-                            .entry((parent, slot))
-                            .or_insert((Vec::new(), 0, false));
-                        entry.0.push(node_path.to_path_buf());
-                        entry.1 += node.disk_usage;
-                        entry.2 |= trash_only;
-                        return;
-                    }
-                }
-            }
-            for child in &node.children {
-                let saved = cursor.push_entry_name(&child.name);
-                walk(child, cursor, false, groups, loose);
-                cursor.pop_to(saved);
-            }
-        }
-        let mut cursor = PathCursor::new(scope_path);
-        walk(scope, &mut cursor, true, &mut groups, &mut loose);
-        for ((parent, slot), (mut files, bytes, trash_only)) in loose {
-            files.sort();
-            groups[slot].push(JanitorItem {
-                display: format!("{} ({} files)", parent.display(), files.len()),
-                targets: files,
-                size: bytes,
-                trash_only_delete: trash_only,
-                selected: false,
-            });
-        }
-        TITLES
+        collect_cleanable_groups(scope_path, scope)
             .into_iter()
-            .enumerate()
-            .map(|(index, title)| {
-                let mut items = std::mem::take(&mut groups[index]);
-                items.sort_by_key(|item| std::cmp::Reverse(item.size));
-                let total = items.iter().map(|item| item.size).sum();
-                JanitorCategory {
-                    title,
-                    items,
-                    expanded: true,
-                    total,
-                }
+            .map(|group| JanitorCategory {
+                title: group.title,
+                items: group
+                    .items
+                    .into_iter()
+                    .map(|item| JanitorItem {
+                        display: item.display,
+                        targets: item.targets,
+                        size: item.size,
+                        trash_only_delete: item.trash_only_delete,
+                        selected: false,
+                    })
+                    .collect(),
+                expanded: true,
+                total: group.total_size,
             })
             .collect()
     }
