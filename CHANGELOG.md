@@ -17,6 +17,10 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ### Added
 
+- Non-interactive `--json` stdout summary (`schema_version: 1`, untruncated direct children,
+  `is_complete`, optional live filesystem/Docker/deleted-open data; works with `--import`) and
+  `--plan` dry-run cleanup plan (text or `--json`, sharing the TUI Janitor's cleanable-unit
+  collector with zero disk mutations).
 - CycloneDX 1.5 JSON SBOM asset (`ghostdu-<version>.cdx.json` and `.sha256` sidecar) plus keyless
   `https://cyclonedx.org/bom` SBOM attestation for tagged release archives in
   `.github/workflows/release.yml`. (#51)
