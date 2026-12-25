@@ -14,7 +14,7 @@ single-maintainer project; older releases are not backpatched.
 
 **Please do not open a public issue for a security problem.**
 
-Email **ronimuliawan12@gmail.com** with:
+Email **ronimuliawan@proton.me** with:
 
 - the affected version (`ghostdu --version`),
 - what an attacker gains, and the conditions required,
@@ -45,14 +45,14 @@ that matter most:
 ## Security model
 
 The threat model, the guarantees the project makes, and the guarantees it
-explicitly does **not** make are documented in the README:
+explicitly does **not** make are documented in [SAFETY.md](SAFETY.md):
 
-- "Safety model" and identity-verification notes — deletion guardrails, the
-  bound on open handles, and the concurrent-writer boundary.
-- "Docker authority" — direct `/var/run/docker.sock` use, no privilege
-  elevation, no CLI context switching.
-- Trash/recovery notes — orphan metadata handling and what is not swept
-  automatically.
+- [Safety model](SAFETY.md#safety-model) — deletion guardrails, the bound on
+  open handles, and the concurrent-writer boundary.
+- [Docker authority](SAFETY.md#docker-authority) — direct `/var/run/docker.sock`
+  use, no privilege elevation, no CLI context switching.
+- [Trash interruption and recovery](SAFETY.md#trash-interruption-and-recovery) —
+  orphan metadata handling and what is not swept automatically.
 
 Read those before reporting a behavior that is documented as an accepted
 limitation; it may already be intentional.

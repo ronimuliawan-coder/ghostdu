@@ -6,7 +6,7 @@ edition = "2021"
 # and tests against (rust-toolchain.toml), not a guessed older floor: an MSRV
 # nobody tests is a promise the project cannot keep.
 rust-version = "1.99.1"
-authors = ["Roni Muliawan <ronimuliawan12@gmail.com>"]
+authors = ["Roni Muliawan <ronimuliawan@proton.me>"]
 license = "MIT"
 description = "Modern, native Linux disk usage & ghost file analyzer with wastebin support"
 repository = "https://github.com/ronimuliawan-coder/ghostdu"
