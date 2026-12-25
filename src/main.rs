@@ -51,7 +51,7 @@ struct Cli {
     #[arg(long, visible_alias = "cm")]
     cross_mounts: bool,
 
-    /// Skip paths matching PATTERN (substring, glob `*`/`?`/`**`/`[...]`, or `!` negation; repeatable, last match wins)
+    /// Skip paths matching PATTERN (substring, glob `*`/`?`/`**`/`[...]`, or `!` negation; repeatable, last match wins, excluded dirs are pruned)
     #[arg(long, value_name = "PATTERN")]
     exclude: Vec<String>,
 

@@ -53,7 +53,6 @@ enum RuleKind {
     Substring(String),
     Glob {
         tokens: Vec<GlobToken>,
-        anchored: bool,
         match_basename: bool,
     },
 }
@@ -83,22 +82,9 @@ impl ExcludeRule {
             RuleKind::Substring(needle) => path_str.contains(needle.as_str()),
             RuleKind::Glob {
                 tokens,
-                anchored: true,
-                ..
-            } => dp_match(tokens, path_str),
-            RuleKind::Glob {
-                tokens,
                 match_basename: true,
-                ..
             } => dp_match(tokens, basename),
-            RuleKind::Glob { tokens, .. } => {
-                if dp_match(tokens, path_str) {
-                    return true;
-                }
-                path_str
-                    .match_indices('/')
-                    .any(|(idx, _)| dp_match(tokens, &path_str[idx + 1..]))
-            }
+            RuleKind::Glob { tokens, .. } => dp_match(tokens, path_str),
         }
     }
 }
@@ -125,13 +111,18 @@ fn parse_exclude_rule(raw: &str) -> Result<ExcludeRule, String> {
         });
     }
     let anchored = body.starts_with('/');
-    let (tokens, has_slash) = parse_glob_tokens(body)?;
+    let (mut tokens, has_slash) = parse_glob_tokens(body)?;
+    let match_basename = !anchored && !has_slash;
+    // Match unanchored path-style globs after any `/` boundary in a single DP pass
+    // rather than retrying every path suffix.
+    if !anchored && !match_basename && !matches!(tokens.first(), Some(GlobToken::DoubleStarSlash)) {
+        tokens.insert(0, GlobToken::DoubleStarSlash);
+    }
     Ok(ExcludeRule {
         negated,
         kind: RuleKind::Glob {
             tokens,
-            anchored,
-            match_basename: !anchored && !has_slash,
+            match_basename,
         },
     })
 }

@@ -901,6 +901,8 @@ pub(crate) fn rescan_entry(
     options: &ScannerOptions,
     base_depth: usize,
 ) -> std::io::Result<FileEntry> {
+    let exclude_matcher = ExcludeMatcher::compile(&options.excludes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let meta = fs::symlink_metadata(path)?;
     let name = entry_name_for_path(path);
     if !meta.is_dir() {
@@ -922,8 +924,6 @@ pub(crate) fn rescan_entry(
         && options.max_depth.is_none_or(|max| base_depth < max)
         && seen_inodes.insert((meta.dev(), meta.ino()))
     {
-        let exclude_matcher = ExcludeMatcher::compile(&options.excludes)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         let dummy_files = AtomicU64::new(0);
         let dummy_bytes = AtomicU64::new(0);
         let dummy_last = Mutex::new(None);
@@ -1724,6 +1724,20 @@ mod race_tests {
         .root;
         assert!(glob_scan.children.iter().any(|c| c.name == "keep.log"));
         assert!(glob_scan.children.iter().all(|c| c.name != "drop.log"));
+
+        let bad_file = glob_dir.path().join("keep.log");
+        let err = rescan_entry(
+            &bad_file,
+            fs::symlink_metadata(&bad_file).unwrap().dev(),
+            &mut HashSet::new(),
+            &ScannerOptions {
+                excludes: vec!["[bad".to_string()],
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 
         let dev = fs::symlink_metadata(&sub_a).unwrap().dev();
         let nested = sub_a.join("nested");
