@@ -446,7 +446,15 @@ fn depth_error() -> io::Error {
 /// stack frame per level, so a sufficiently deep tree overflowed the stack and
 /// aborted the process instead of reporting a failure.
 pub(super) fn inspect_tree(target: &File) -> io::Result<()> {
-    if !target.metadata()?.is_dir() {
+    visit_tree(target, &mut |_| {})
+}
+
+/// Share the bounded, descriptor-relative walk with Trash size accounting.
+/// The visitor sees each entry's own metadata, including the root and links.
+pub(super) fn visit_tree(target: &File, visit: &mut dyn FnMut(&fs::Metadata)) -> io::Result<()> {
+    let meta = target.metadata()?;
+    visit(&meta);
+    if !meta.is_dir() {
         return Ok(());
     }
     let root = open_directory_for_read(target)?;
@@ -471,7 +479,9 @@ pub(super) fn inspect_tree(target: &File) -> io::Result<()> {
                     let (dir, _, _) = stack.last().expect("checked non-empty");
                     open_child(dir, &name)?
                 };
-                if child.metadata()?.is_dir() {
+                let meta = child.metadata()?;
+                visit(&meta);
+                if meta.is_dir() {
                     if stack.len() >= MAX_TRAVERSAL_DEPTH {
                         return Err(depth_error());
                     }
@@ -493,7 +503,7 @@ pub(super) fn verify_identity(parent: &File, name: &CStr, target: &File) -> io::
     let current = open_child(parent, name)?.metadata()?;
     let checked = target.metadata()?;
     if (current.dev(), current.ino()) != (checked.dev(), checked.ino()) {
-        return Err(io::Error::other("Target changed during deletion"));
+        return Err(io::Error::other("Target changed during operation"));
     }
     Ok(())
 }

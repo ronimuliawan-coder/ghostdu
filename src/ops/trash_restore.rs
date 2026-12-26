@@ -1,12 +1,13 @@
 use super::trash::{data_home_path, open_directory, sync_directory, validate_private};
 use super::{delete, FileStamp};
-use crate::fs::scanner::parse_mount_points;
+use crate::fs::scanner::decode_mount_path;
 use rustix::fs::{renameat_with, unlinkat, AtFlags, RenameFlags};
-use std::ffi::OsString;
+use std::collections::HashSet;
+use std::ffi::{CString, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -19,7 +20,8 @@ pub struct TrashEntry {
     pub entry_name: String,
     pub original_path: PathBuf,
     pub deletion_date: String,
-    pub size: u64,
+    /// Allocated bytes including descendants, or None if the walk was incomplete.
+    pub size: Option<u64>,
     pub exists_at_dest: bool,
     pub orphaned: bool,
     sidecar: FileStamp,
@@ -77,7 +79,7 @@ pub fn decode_trash_path(encoded: &str) -> Result<PathBuf, String> {
 
 /// Parses a bounded FreeDesktop `.trashinfo` document.
 /// Home Trash (`topdir = None`) requires an absolute `Path=`; mount-local
-/// `.Trash-<uid>` (`topdir = Some(root)`) accepts relative paths resolved under `root`.
+/// `.Trash-<uid>` (`topdir = Some(root)`) requires relative paths resolved under `root`.
 pub fn parse_trashinfo(bytes: &[u8], topdir: Option<&Path>) -> Result<(PathBuf, String), String> {
     if bytes.len() as u64 > MAX_TRASHINFO_BYTES {
         return Err(".trashinfo exceeds size limit".to_string());
@@ -107,7 +109,10 @@ pub fn parse_trashinfo(bytes: &[u8], topdir: Option<&Path>) -> Result<(PathBuf, 
     }
     let decoded = decode_trash_path(raw_path.ok_or_else(|| "Missing Path= entry".to_string())?)?;
     let original_path = match topdir {
-        Some(root) if !decoded.is_absolute() => root.join(decoded),
+        Some(_) if decoded.is_absolute() => {
+            return Err("Mount-local Trash Path must be relative".to_string());
+        }
+        Some(root) => root.join(decoded),
         None if !decoded.is_absolute() => {
             return Err("Home Trash Path must be absolute".to_string());
         }
@@ -117,7 +122,9 @@ pub fn parse_trashinfo(bytes: &[u8], topdir: Option<&Path>) -> Result<(PathBuf, 
         return Err("Invalid restore target path".to_string());
     }
     let date = deletion_date
-        .filter(|s| !s.is_empty())
+        .filter(|s| {
+            s.len() == 19 && jiff::civil::DateTime::strptime("%Y-%m-%dT%H:%M:%S", s).is_ok()
+        })
         .unwrap_or("Unknown")
         .to_string();
     Ok((original_path, date))
@@ -177,16 +184,71 @@ pub struct TrashListing {
 }
 
 pub fn list_trash_entries() -> TrashListing {
+    let job = trash_listing_job();
+    job()
+}
+
+/// Capture the configured home on the caller, keeping all filesystem access
+/// (including reading the mount table) on the worker.
+pub(crate) fn trash_listing_job() -> impl FnOnce() -> TrashListing {
     let home = data_home_path().ok();
-    let mounts = fs::read("/proc/self/mountinfo").ok();
     #[cfg(test)]
-    let mounts = mounts.map(|mut data| {
-        if super::trash::has_test_data_home_override() {
-            data.clear();
-        }
-        data
-    });
-    list_trash_entries_from(home.as_deref(), mounts.as_deref())
+    let isolated = super::trash::has_test_data_home_override();
+    move || {
+        let mounts = fs::read("/proc/self/mountinfo").ok();
+        #[cfg(test)]
+        let mounts = mounts.map(|mut data| {
+            if isolated {
+                data.clear();
+            }
+            data
+        });
+        list_trash_entries_from(home.as_deref(), mounts.as_deref())
+    }
+}
+
+// Skip known network and virtual filesystems before the first path lookup.
+// Even a metadata probe can trigger an automount.
+const SKIP_TRASH_FS: &[&[u8]] = &[
+    b"autofs",
+    b"nfs",
+    b"nfs4",
+    b"cifs",
+    b"smb3",
+    b"9p",
+    b"ceph",
+    b"fuse.sshfs",
+    b"fuse.gvfsd-fuse",
+    b"fuse.portal",
+    b"fusectl",
+    b"sysfs",
+    b"debugfs",
+    b"tracefs",
+    b"proc",
+    b"devtmpfs",
+    b"devpts",
+    b"cgroup",
+    b"cgroup2",
+    b"securityfs",
+    b"configfs",
+    b"pstore",
+    b"mqueue",
+    b"bpf",
+    b"hugetlbfs",
+    b"nsfs",
+];
+
+fn local_trash_mounts(mounts: &[u8]) -> HashSet<PathBuf> {
+    mounts
+        .split(|&b| b == b'\n')
+        .filter_map(|line| {
+            let mut fields = line.split(|&b| b == b' ');
+            let point = fields.nth(4)?;
+            fields.find(|&field| field == b"-")?;
+            let kind = fields.next()?;
+            (!SKIP_TRASH_FS.contains(&kind)).then(|| decode_mount_path(point))
+        })
+        .collect()
 }
 
 fn list_trash_entries_from(home: Option<&Path>, mounts: Option<&[u8]>) -> TrashListing {
@@ -200,31 +262,57 @@ fn list_trash_entries_from(home: Option<&Path>, mounts: Option<&[u8]>) -> TrashL
         &mut listing.entries,
     ) {
         Ok(skipped) => listing.incomplete |= skipped,
-        Err(e) => listing.incomplete |= e.kind() != io::ErrorKind::NotFound,
+        Err(e) => {
+            // A missing home Trash is normal. A discovered Trash missing
+            // either of its subdirectories could hide recoverable data.
+            listing.incomplete |= top.is_some()
+                || e.kind() != io::ErrorKind::NotFound
+                || dir.symlink_metadata().is_ok();
+        }
     };
     if let Some(home) = home {
         add(&home.join("Trash"), None);
     }
-    let uid = unsafe { libc::geteuid() };
-    for mount in parse_mount_points(mounts.unwrap_or_default()) {
-        if mount.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+    let uid = unsafe { libc::geteuid() }.to_string();
+    let private = format!(".Trash-{uid}");
+    for mount in local_trash_mounts(mounts.unwrap_or_default()) {
+        // An unsearchable mount is not evidence of a broken Trash. Report
+        // failures once an actual per-user entry has been discovered.
+        let Ok(top) = open_directory_from_path(&mount) else {
             continue;
+        };
+        if open_entry(&top, &private).is_ok() {
+            add(&mount.join(&private), Some(&mount));
         }
-        add(&mount.join(format!(".Trash-{uid}")), Some(&mount));
-        let shared = mount.join(".Trash");
-        if open_directory_from_path(&shared)
-            .and_then(|d| d.metadata())
-            .is_ok_and(|m| m.mode() & 0o1000 != 0)
-        {
-            add(&shared.join(uid.to_string()), Some(&mount));
+        if let Ok(shared) = open_directory(&top, Path::new(".Trash"), true) {
+            if shared.metadata().is_ok_and(|m| m.mode() & 0o1000 != 0)
+                && open_entry(&shared, &uid).is_ok()
+            {
+                add(&mount.join(".Trash").join(&uid), Some(&mount));
+            }
         }
     }
     listing.entries.sort_by(|a, b| {
-        b.deletion_date
-            .cmp(&a.deletion_date)
+        (a.deletion_date == "Unknown")
+            .cmp(&(b.deletion_date == "Unknown"))
+            .then_with(|| b.deletion_date.cmp(&a.deletion_date))
             .then_with(|| a.entry_name.cmp(&b.entry_name))
+            .then_with(|| a.trash_root.cmp(&b.trash_root))
     });
     listing
+}
+
+/// Count disk blocks once per inode. A failed walk leaves the entry
+/// selectable with an unknown size rather than a misleading subtotal.
+fn payload_size(payload: &File) -> io::Result<u64> {
+    let mut size = 0u64;
+    let mut links = HashSet::new();
+    delete::visit_tree(payload, &mut |meta| {
+        if meta.is_dir() || meta.nlink() <= 1 || links.insert((meta.dev(), meta.ino())) {
+            size = size.saturating_add(meta.blocks().saturating_mul(512));
+        }
+    })?;
+    Ok(size)
 }
 
 /// Read only regular metadata through the pinned inode. Never open a FIFO or device for I/O.
@@ -246,18 +334,18 @@ fn read_entry(
         .take(MAX_TRASHINFO_BYTES + 1)
         .read_to_end(&mut buf)?;
     let (original_path, deletion_date) = parse_trashinfo(&buf, top).map_err(io::Error::other)?;
-    let payload = payload_at(files, name)?.map(|f| f.metadata()).transpose()?;
+    let file = payload_at(files, name)?;
+    let payload = file.as_ref().map(stamp).transpose()?;
+    let size = file.as_ref().map_or(Some(0), |f| payload_size(f).ok());
     Ok(TrashEntry {
         trash_root: root.to_path_buf(),
         entry_name: name.to_string(),
         exists_at_dest: fs::symlink_metadata(&original_path).is_ok(),
         original_path,
         deletion_date,
-        size: payload
-            .as_ref()
-            .map_or(0, |m| m.blocks().saturating_mul(512)),
+        size,
         orphaned: payload.is_none(),
-        payload: payload.as_ref().map(FileStamp::from_meta),
+        payload,
         sidecar: FileStamp::from_meta(&meta),
     })
 }
@@ -276,7 +364,10 @@ pub fn collect_trash_entries_in(
             continue;
         };
         match read_entry(root, top, &info, &files, name) {
-            Ok(entry) => out.push(entry),
+            Ok(entry) => {
+                skipped |= entry.size.is_none();
+                out.push(entry);
+            }
             Err(_) => skipped = true,
         }
     }
@@ -293,6 +384,7 @@ fn check_entry(condition: bool) -> io::Result<()> {
 fn act(
     entry: &TrashEntry,
     dest: Option<(&File, &std::ffi::OsStr)>,
+    after_pin: &dyn Fn(),
 ) -> io::Result<Option<io::Error>> {
     validate_entry_name(&entry.entry_name)?;
     let (_, files, info) = open_trash_dirs(&entry.trash_root)?;
@@ -304,8 +396,17 @@ fn act(
         stamp(&metadata)? == entry.sidecar
             && payload.as_ref().map(stamp).transpose()? == entry.payload,
     )?;
+    after_pin();
+    let sidecar = CString::new(info_name.as_bytes())?;
     if let Some((parent, target)) = dest {
-        check_entry(payload.is_some())?;
+        let file = payload
+            .as_ref()
+            .ok_or(io::Error::other("Trash payload is missing"))?;
+        // Pinning keeps the inode alive, not its name. Recheck both names
+        // immediately before the move. As in the Trash writer, the kernel
+        // cannot combine the final identity check and rename into one call.
+        delete::verify_identity(&info, &sidecar, &metadata)?;
+        delete::verify_identity(&files, &CString::new(name)?, file)?;
         renameat_with(&files, name, parent, target, RenameFlags::NOREPLACE)?;
     } else if let Some(file) = &payload {
         let path = entry.trash_root.join("files").join(name);
@@ -316,15 +417,15 @@ fn act(
         )?;
         check_entry(stamp(&parent)? == stamp(&files)? && stamp(&target)? == stamp(file)?)?;
         delete::inspect_tree(file)?;
-        delete::verify_identity(
-            &info,
-            &std::ffi::CString::new(info_name.as_bytes())?,
-            &metadata,
-        )?;
+        delete::verify_identity(&info, &sidecar, &metadata)?;
         delete::remove_at(&files, &basename, file)?;
     }
     // A new payload must keep its sidecar, even when the selected entry was an orphan.
     let cleanup = (|| -> io::Result<()> {
+        // Preserve the sidecar if a concurrent writer won the final race.
+        if let (Some((parent, target)), Some(file)) = (dest, &payload) {
+            delete::verify_identity(parent, &CString::new(target.as_bytes())?, file)?;
+        }
         check_entry(
             payload_at(&files, name)?.is_none()
                 && stamp(&open_entry(&info, &info_name)?)? == entry.sidecar,
@@ -355,11 +456,11 @@ pub fn restore_trash_entry(entry: &TrashEntry) -> io::Result<Option<io::Error>> 
         .original_path
         .file_name()
         .ok_or(io::Error::other("Missing name"))?;
-    act(entry, Some((&parent, name)))
+    act(entry, Some((&parent, name)), &|| {})
 }
 
 pub fn delete_trash_entry_permanently(entry: &TrashEntry) -> io::Result<Option<io::Error>> {
-    act(entry, None)
+    act(entry, None, &|| {})
 }
 
 #[cfg(test)]
@@ -405,6 +506,141 @@ mod tests {
         .unwrap();
         assert_eq!(rel, PathBuf::from("/mnt/data/sub/item.txt"));
         assert_eq!(date, "2026-12-26T00:00:00");
+    }
+
+    #[test]
+    fn mount_trash_requires_relative_paths_after_decoding() {
+        let top = Some(Path::new("/mnt/media"));
+        for path in [
+            "/tmp/data",
+            "%2Ftmp/data",
+            "/mnt/media/a",
+            "sub/%2e%2e/data",
+        ] {
+            let info = format!("[Trash Info]\nPath={path}\n");
+            assert!(parse_trashinfo(info.as_bytes(), top).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn directory_usage_counts_nested_data_once_and_does_not_follow_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = make_private_trash(temp.path());
+        let folder = root.join("files/pkg");
+        let sub = folder.join("src");
+        fs::create_dir_all(&sub).unwrap();
+        let file = sub.join("data");
+        fs::write(&file, vec![1; 256 * 1024]).unwrap();
+        fs::hard_link(&file, folder.join("alias")).unwrap();
+        let link = sub.join("parent");
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        fs::write(
+            root.join("info/pkg.trashinfo"),
+            "[Trash Info]\nPath=/project\n",
+        )
+        .unwrap();
+        let listing = list_trash_entries_from(Some(temp.path()), Some(b""));
+        assert!(!listing.incomplete);
+        let expected = [&folder, &sub, &file, &link]
+            .into_iter()
+            .map(|path| fs::symlink_metadata(path).unwrap().blocks() * 512)
+            .sum::<u64>();
+        assert_eq!(listing.entries[0].size, Some(expected));
+
+        // An over-depth walk must not pass off the bytes seen so far as a total.
+        fs::create_dir_all(folder.join("d/".repeat(513))).unwrap();
+        let partial = list_trash_entries_from(Some(temp.path()), Some(b""));
+        assert!(partial.incomplete);
+        assert_eq!(partial.entries[0].size, None);
+        assert!(!partial.entries[0].orphaned);
+    }
+
+    #[test]
+    fn undated_trash_entries_follow_recent_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = make_private_trash(temp.path());
+        for (name, date) in [
+            ("a", ""),
+            ("b", "2021-04-13T15:10:25"),
+            ("c", "2026-10-01T08:00:00"),
+        ] {
+            fs::write(
+                root.join(format!("info/{name}.trashinfo")),
+                format!("[Trash Info]\nPath=/tmp/{name}\nDeletionDate={date}\n"),
+            )
+            .unwrap();
+        }
+        let listing = list_trash_entries_from(Some(temp.path()), Some(b""));
+        assert_eq!(
+            listing
+                .entries
+                .iter()
+                .map(|row| row.entry_name.as_str())
+                .collect::<Vec<_>>(),
+            ["c", "b", "a"]
+        );
+        assert_eq!(listing.entries[2].deletion_date, "Unknown");
+    }
+
+    #[test]
+    fn mount_probes_distinguish_unrelated_paths_from_broken_trash() {
+        let temp = tempfile::tempdir().unwrap();
+        let mount = temp.path().join("media");
+        fs::create_dir(&mount).unwrap();
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&mount, &alias).unwrap();
+        let probe = |path: &Path, kind: &str| {
+            let data = format!("1 0 8:1 / {} rw - {kind} test rw\n", path.display());
+            list_trash_entries_from(Some(temp.path()), Some(data.as_bytes()))
+        };
+        assert!(!probe(&alias, "ext4").incomplete);
+        let trash = make_private_trash(&mount);
+        fs::write(trash.join("info/bad.trashinfo"), "bad").unwrap();
+        fs::rename(
+            trash,
+            mount.join(format!(".Trash-{}", unsafe { libc::geteuid() })),
+        )
+        .unwrap();
+        for kind in SKIP_TRASH_FS {
+            let kind = std::str::from_utf8(kind).unwrap();
+            assert!(!probe(&mount, kind).incomplete, "{kind}");
+        }
+        for kind in ["ext4", "btrfs", "exfat", "fuseblk"] {
+            assert!(probe(&mount, kind).incomplete, "{kind}");
+        }
+        let private = mount.join(format!(".Trash-{}", unsafe { libc::geteuid() }));
+        fs::remove_file(private.join("info/bad.trashinfo")).unwrap();
+        assert!(!probe(&mount, "ext4").incomplete);
+        fs::remove_dir(private.join("files")).unwrap();
+        assert!(probe(&mount, "ext4").incomplete);
+    }
+
+    #[test]
+    fn restore_rechecks_names_after_pinning_both_files() {
+        for replace_payload in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = make_private_trash(temp.path());
+            let payload = root.join("files/x");
+            let info = root.join("info/x.trashinfo");
+            let dest = temp.path().join("restored");
+            fs::write(&payload, "selected").unwrap();
+            fs::write(&info, format!("[Trash Info]\nPath={}\n", dest.display())).unwrap();
+            let listing = list_trash_entries_from(Some(temp.path()), Some(b""));
+            let parent = File::open(temp.path()).unwrap();
+            let replaced = if replace_payload { &payload } else { &info };
+            let result = act(
+                &listing.entries[0],
+                Some((&parent, dest.file_name().unwrap())),
+                &|| {
+                    fs::rename(replaced, temp.path().join("saved")).unwrap();
+                    fs::write(replaced, "replacement").unwrap();
+                },
+            );
+            assert!(result.is_err());
+            assert!(!dest.exists());
+            assert!(info.exists() && payload.exists());
+            assert_eq!(fs::read_to_string(replaced).unwrap(), "replacement");
+        }
     }
 
     #[test]

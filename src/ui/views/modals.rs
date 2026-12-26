@@ -1306,12 +1306,14 @@ pub(super) fn render_trash_modal(f: &mut Frame, app: &App, screen: Rect) {
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),
     ))];
-    lines.push(Line::from(if app.trash_incomplete {
-        "  Partial listing — some entries were inaccessible or invalid."
+    lines.push(Line::from(if app.trash_loading() {
+        "  Loading Trash… Esc closes the browser."
+    } else if app.trash_incomplete {
+        "  Partial listing — some entries or sizes are unavailable."
     } else {
         ""
     }));
-    if app.trash_entries.is_empty() && !app.trash_incomplete {
+    if app.trash_entries.is_empty() && !app.trash_incomplete && !app.trash_loading() {
         lines.push(Line::from(Span::styled(
             "  Trash is empty.",
             Style::default().fg(Color::DarkGray),
@@ -1333,7 +1335,9 @@ pub(super) fn render_trash_modal(f: &mut Frame, app: &App, screen: Rect) {
             let orig = sanitize_control_chars(&entry.original_path.to_string_lossy()).into_owned();
             let row = format!(
                 "{marker}{:>8}  {}  {} {}",
-                format_size(entry.size),
+                entry
+                    .size
+                    .map_or_else(|| "Unknown".to_string(), format_size),
                 sanitize_control_chars(&entry.deletion_date)
                     .chars()
                     .take(10)

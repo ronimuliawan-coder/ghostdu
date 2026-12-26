@@ -166,6 +166,18 @@ New snapshots record an optional `is_regular` field on leaves. Older snapshots l
 distinction, so their counts are labeled **entries** and may include special files. A partial
 scan shows a warning in the modal and returns exit code `3` with `--types`.
 
+### Trash recovery
+
+Press **`U`** to browse Trash. Listings load in the background, so you can close the browser
+with **`Esc`** during a slow scan. **`R`** reloads the list. The browser checks home Trash
+and accessible local volumes, skipping virtual filesystems, automounts and common network
+mounts such as NFS and CIFS.
+
+Folder sizes include allocated blocks under the folder, counting hard links once per entry.
+An incomplete size appears as **Unknown**. Entries with missing or invalid dates sort last.
+Use **`Enter`** to restore without overwriting an existing destination. **`d`** followed by
+**`y`** permanently removes the selected entry. See [Trash recovery safeguards](SAFETY.md#trash-interruption-and-recovery).
+
 ### Configuration file (`~/.config/ghostdu/config.toml`)
 
 `ghostdu` loads `$XDG_CONFIG_HOME/ghostdu/config.toml` (or `~/.config/ghostdu/config.toml`) if present. Use `--config <FILE>` to select another file, `--config /dev/stdin` for piped settings or `--no-config` to skip loading settings. The input limit is 64 KiB.

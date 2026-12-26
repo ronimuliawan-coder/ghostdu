@@ -1601,6 +1601,14 @@ fn trash_modal_navigates_restores_and_confirms_purge() {
     );
     let mut app = App::new(dir.path().to_path_buf(), root);
 
+    let finish_listing = |app: &mut App| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !app.poll_trash() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    };
+
     // Imported snapshot refuses.
     app.imported = true;
     handle_key_event(
@@ -1616,7 +1624,18 @@ fn trash_modal_navigates_restores_and_confirms_purge() {
         KeyEvent::new(KeyCode::Char('U'), KeyModifiers::SHIFT),
     );
     assert_eq!(app.active_view, ActiveView::TrashModal);
+    let loading = render(&app, 80, 24);
+    assert!(loading.contains("Loading Trash") && !loading.contains("Trash is empty"));
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+    );
+    assert!(!app.trash_confirm_delete);
+    finish_listing(&mut app);
     app.trash_incomplete = true;
+    let size = app.trash_entries[0].size.take();
+    assert!(render(&app, 80, 24).contains("Unknown"));
+    app.trash_entries[0].size = size;
     let count = app.trash_entries.len();
     app.trash_entries.resize(16, app.trash_entries[0].clone());
     app.trash_confirm_delete = true;
@@ -1655,6 +1674,7 @@ fn trash_modal_navigates_restores_and_confirms_purge() {
         &mut app,
         KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
     );
+    finish_listing(&mut app);
     assert_eq!(app.trash_entries.len(), 2);
 
     // Navigate to colliding entry (index 1) and verify restore error status.
@@ -1679,8 +1699,10 @@ fn trash_modal_navigates_restores_and_confirms_purge() {
         &mut app,
         KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT),
     );
+    finish_listing(&mut app);
     // Restore first entry (a.txt).
     handle_key_event(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    finish_listing(&mut app);
     assert!(dest_dir.join("a.txt").exists());
     // Trigger purge error arm on remaining entry by removing its payload before confirming.
     std::fs::remove_file(trash.join("files/c.txt")).unwrap();
@@ -1703,6 +1725,7 @@ fn trash_modal_navigates_restores_and_confirms_purge() {
         &mut app,
         KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT),
     );
+    finish_listing(&mut app);
     handle_key_event(
         &mut app,
         KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
@@ -1711,6 +1734,7 @@ fn trash_modal_navigates_restores_and_confirms_purge() {
         &mut app,
         KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
     );
+    finish_listing(&mut app);
     assert!(render(&app, 80, 24).contains("Trash is empty."));
     app.restore_selected_trash();
     app.purge_selected_trash();

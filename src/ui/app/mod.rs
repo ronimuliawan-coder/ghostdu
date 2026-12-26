@@ -372,6 +372,7 @@ pub struct App {
     /// Custom `[[rules]]` loaded from `config.toml` (never downgrade `System`).
     pub config_rules: Vec<crate::config::CustomSafetyRule>,
     /// Entries loaded lazily for the `U` Trash Browser modal.
+    trash_rx: Option<crossbeam_channel::Receiver<crate::ops::trash_restore::TrashListing>>,
     pub trash_incomplete: bool,
     pub trash_entries: Vec<crate::ops::TrashEntry>,
     pub trash_cursor: usize,
@@ -579,6 +580,7 @@ impl App {
             types_scope_global: false,
             stale_days: crate::ops::DEFAULT_STALE_DAYS,
             config_rules: Vec::new(),
+            trash_rx: None,
             trash_incomplete: false,
             trash_entries: Vec::new(),
             trash_cursor: 0,
@@ -760,14 +762,47 @@ impl App {
         self.active_view = ActiveView::TrashModal;
     }
 
+    pub(crate) fn trash_loading(&self) -> bool {
+        self.trash_rx.is_some()
+    }
+
     pub fn refresh_trash_entries(&mut self) {
-        let listing = crate::ops::list_trash_entries();
-        self.trash_entries = listing.entries;
-        self.trash_incomplete = listing.incomplete;
+        // Keep at most one worker, even across repeated reloads or close/open.
+        // Old rows must not remain actionable while their replacements load.
+        if self.trash_loading() {
+            return;
+        }
+        self.trash_entries.clear();
         self.trash_confirm_delete = false;
-        self.trash_cursor = self
-            .trash_cursor
-            .min(self.trash_entries.len().saturating_sub(1));
+        self.trash_incomplete = false;
+        let job = crate::ops::trash_restore::trash_listing_job();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _ = tx.send(job());
+        });
+        self.trash_rx = Some(rx);
+    }
+
+    pub fn poll_trash(&mut self) -> bool {
+        let Some(rx) = &self.trash_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(listing) => {
+                self.trash_entries = listing.entries;
+                self.trash_incomplete = listing.incomplete;
+                self.trash_cursor = self
+                    .trash_cursor
+                    .min(self.trash_entries.len().saturating_sub(1));
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => return false,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                self.trash_incomplete = true;
+                self.set_status("Trash listing failed. Press R to retry");
+            }
+        }
+        self.trash_rx = None;
+        true
     }
 
     pub fn restore_selected_trash(&mut self) {
