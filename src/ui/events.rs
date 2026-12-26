@@ -734,12 +734,24 @@ fn handle_ghost_keys(app: &mut App, key: KeyEvent) -> EventResult {
         KeyCode::Tab | KeyCode::Char('g') | KeyCode::Esc => {
             app.active_view = ActiveView::Filesystem;
         }
-        KeyCode::Char('1') | KeyCode::Left => {
+        KeyCode::Char('1') => {
             app.ghost_tab_index = 0;
             app.ghost_cursor_index = 0;
         }
-        KeyCode::Char('2') | KeyCode::Right => {
+        KeyCode::Char('2') => {
             app.ghost_tab_index = 1;
+            app.ghost_cursor_index = 0;
+        }
+        KeyCode::Char('3') => {
+            app.ghost_tab_index = 2;
+            app.ghost_cursor_index = 0;
+        }
+        KeyCode::Left => {
+            app.ghost_tab_index = app.ghost_tab_index.saturating_sub(1);
+            app.ghost_cursor_index = 0;
+        }
+        KeyCode::Right => {
+            app.ghost_tab_index = (app.ghost_tab_index + 1).min(2);
             app.ghost_cursor_index = 0;
         }
         KeyCode::Char('j') | KeyCode::Down => {
@@ -779,6 +791,7 @@ fn handle_ghost_keys(app: &mut App, key: KeyEvent) -> EventResult {
                 }
             }
         }
+        KeyCode::Char('r') | KeyCode::F(5) if app.ghost_tab_index == 2 => app.start_hog_scan(),
         KeyCode::Char('r') | KeyCode::F(5) => return EventResult::RefreshRequested,
         KeyCode::Char('q') => {
             app.active_view = ActiveView::Filesystem;
@@ -788,6 +801,12 @@ fn handle_ghost_keys(app: &mut App, key: KeyEvent) -> EventResult {
             app.active_view = ActiveView::HelpModal;
         }
         _ => {}
+    }
+    if app.ghost_tab_index == 2
+        && app.hidden_hogs.is_empty()
+        && matches!(key.code, KeyCode::Char('3') | KeyCode::Right)
+    {
+        app.start_hog_scan();
     }
     EventResult::Continue
 }
@@ -1658,6 +1677,9 @@ mod key_view_tests {
         ));
         app.active_view = ActiveView::GhostInspector;
         for code in [
+            KeyCode::Char('1'),
+            KeyCode::Char('2'),
+            KeyCode::Char('3'),
             KeyCode::Char('1'),
             KeyCode::Char('2'),
             KeyCode::Left,

@@ -35,8 +35,8 @@ const SECTION_RULE: &str =
     "════════════════════════════════════════════════════════════════════════════════";
 
 // Clap waives a requirement when the required flag conflicts with another mode.
-// Apply the same conflicts to --min-size so those modes cannot silently ignore it.
-const DUPE_CONFLICTS: [&str; 13] = [
+// Give --min-size and --notify the same conflicts as their respective reports.
+const REPORT_CONFLICTS: [&str; 13] = [
     "export",
     "import",
     "plan",
@@ -162,12 +162,20 @@ struct Cli {
     stale_artifacts: bool,
 
     /// Find duplicate regular files using size -> partial SHA-256 -> full SHA-256 (text only; read-only)
-    #[arg(long, conflicts_with_all = DUPE_CONFLICTS)]
+    #[arg(long, conflicts_with_all = REPORT_CONFLICTS, conflicts_with = "check_usage")]
     dupes: bool,
 
     /// Minimum regular file size in bytes for --dupes (default: 1048576)
-    #[arg(long, requires = "dupes", conflicts_with_all = DUPE_CONFLICTS, value_name = "BYTES", value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, requires = "dupes", conflicts_with_all = REPORT_CONFLICTS, conflicts_with = "check_usage", value_name = "BYTES", value_parser = clap::value_parser!(u64).range(1..))]
     min_size: Option<u64>,
+
+    /// Check partition use%; exit 0 below threshold (no scan) or 1 at/above with top 3 safe candidates (text only; read-only)
+    #[arg(long, value_name = "PCT", conflicts_with_all = REPORT_CONFLICTS)]
+    check_usage: Option<String>,
+
+    /// Send a desktop notification via notify-send when --check-usage triggers (best effort, sanitized)
+    #[arg(long, requires = "check_usage", conflicts_with_all = REPORT_CONFLICTS, conflicts_with_all = ["dupes", "min_size"])]
+    notify: bool,
 
     /// Project inactivity threshold in days for --stale-artifacts and Janitor (default: 90)
     #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u64).range(1..))]
@@ -300,13 +308,14 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             || cli.btrfs_extents
             || cli.types
             || cli.stale_artifacts
-            || cli.dupes)
+            || cli.dupes
+            || cli.check_usage.is_some())
     {
         return Ok(emit_cli_error(
             cli.json,
             "diff",
             2,
-            "Cannot combine diff with --export, --import, --plan, --json, --trash, --delete, --yes, --btrfs-qgroups, --btrfs-extents, --types, --stale-artifacts, or --dupes",
+            "Cannot combine diff with --export, --import, --plan, --json, --trash, --delete, --yes, --btrfs-qgroups, --btrfs-extents, --types, --stale-artifacts, --dupes, or --check-usage",
         ));
     }
 
@@ -363,6 +372,18 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
     }
 
     let effective_stale_days = cli.stale_days.unwrap_or(ghostdu::ops::DEFAULT_STALE_DAYS);
+    if let Some(ref threshold_spec) = cli.check_usage {
+        return run_check_usage_with(
+            &target_path,
+            &scan_options,
+            &cli.config_rules,
+            threshold_spec,
+            cli.notify,
+            "notify-send",
+            fs::query_fs_info(&target_path),
+        );
+    }
+
     if (cli.types || cli.stale_artifacts || cli.dupes) && !target_path.is_dir() {
         return Err("Report requires a readable directory".into());
     }
@@ -714,7 +735,8 @@ impl UiPollState {
             | app.poll_btrfs()
             | app.poll_preview()
             | app.poll_trash()
-            | app.poll_dupes();
+            | app.poll_dupes()
+            | app.poll_hogs();
         if self.status_was_visible && app.current_status().is_none() {
             app.status_message = None;
             self.status_was_visible = false;
@@ -1748,6 +1770,100 @@ fn run_stale_artifacts(
     );
     Ok(status)
 }
+
+fn parse_usage_threshold(spec: &str) -> Result<u8, String> {
+    let trimmed = spec.trim().strip_suffix('%').unwrap_or(spec.trim());
+    let pct: u8 = trimmed.parse().map_err(|_| {
+        format!("Invalid usage threshold '{spec}' (expected integer 1-100 or e.g. 85%)")
+    })?;
+    if !(1..=100).contains(&pct) {
+        return Err(format!(
+            "Usage threshold '{spec}' out of range (expected 1-100)"
+        ));
+    }
+    Ok(pct)
+}
+
+fn run_check_usage_with(
+    target_path: &std::path::Path,
+    scan_options: &ScannerOptions,
+    rules: &[ghostdu::config::CustomSafetyRule],
+    threshold_spec: &str,
+    notify: bool,
+    notify_bin: &str,
+    fs_info: Option<fs::FsMountInfo>,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let threshold = match parse_usage_threshold(threshold_spec) {
+        Ok(pct) => pct,
+        Err(err) => return Ok(emit_cli_error(false, "check_usage", 2, &err)),
+    };
+    let Some(info) = fs_info else {
+        return Ok(emit_cli_error(
+            false,
+            "check_usage",
+            2,
+            "Could not query filesystem usage for target path",
+        ));
+    };
+    if info.use_percent < f64::from(threshold) {
+        return Ok(0);
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut scanned = scan_directory_with_options(target_path, None, stop, scan_options.clone())?;
+    ghostdu::config::restrict_cleanup(&scanned.root_path, &mut scanned.root, rules);
+    if !scanned.root.is_complete {
+        eprintln!("Warning: incomplete scan. Showing only complete cleanup targets.");
+    }
+    let groups = ghostdu::ops::collect_cleanable_groups_with_options(
+        &scanned.root_path,
+        &scanned.root,
+        true,
+    );
+    let mut items: Vec<_> = groups
+        .into_iter()
+        .flat_map(|g| g.items)
+        .filter(|item| item.is_complete)
+        .collect();
+    items.sort_by_key(|item| std::cmp::Reverse(item.size));
+    items.truncate(3);
+
+    let root_lossy = scanned.root_path.to_string_lossy();
+    let headline = format!(
+        "Disk usage alert: {} is at {:.1}% (threshold {threshold}%)",
+        sanitize_control_chars(&root_lossy),
+        info.use_percent
+    );
+    println!("{headline}");
+    let mut body = String::new();
+    for (idx, item) in items.iter().enumerate() {
+        let line = format!(
+            "  {}. {} — {}",
+            idx + 1,
+            format_size(item.size),
+            sanitize_control_chars(&item.display)
+        );
+        println!("{line}");
+        body.push_str(&line);
+        body.push('\n');
+    }
+    if notify {
+        let msg = if body.is_empty() {
+            headline.clone()
+        } else {
+            format!("{headline}\n{body}")
+        };
+        if let Err(e) = ghostdu::ghost::run_command_bounded(
+            notify_bin,
+            &["ghostdu", &msg],
+            std::time::Duration::from_secs(2),
+            1024,
+        ) {
+            eprintln!("Warning: desktop notification failed: {e}");
+        }
+    }
+    Ok(1)
+}
+
 fn run_dupes(
     target_path: PathBuf,
     scan_options: &ScannerOptions,
@@ -1793,6 +1909,8 @@ fn cli_mode(cli: &Cli) -> &'static str {
         "stale_artifacts"
     } else if cli.dupes {
         "dupes"
+    } else if cli.check_usage.is_some() {
+        "check_usage"
     } else {
         "summary"
     }
@@ -3249,10 +3367,126 @@ mod cli_tests {
         );
         run(parse(&["ghostdu", "--dupes", "--min-size", "16", &path])).expect("dupes live");
         assert_eq!(cli_mode(&parse(&["ghostdu", "--dupes", &path])), "dupes");
+        let opts = ScannerOptions::default();
+        // Low-space watch: invalid threshold, missing fs_info, below threshold short-circuit,
+        // and at/above threshold with top candidates + missing notify-send fallback.
+        assert_eq!(parse_usage_threshold("85%").unwrap(), 85);
+        assert!(parse_usage_threshold("0").is_err());
+        assert!(parse_usage_threshold("101%").is_err());
+        assert!(parse_usage_threshold("abc").is_err());
+        assert_eq!(
+            run(parse(&["ghostdu", "--check-usage", "bad", &path])).unwrap(),
+            2
+        );
+        assert_eq!(
+            run_check_usage_with(
+                std::path::Path::new(&path),
+                &opts,
+                &[],
+                "80",
+                false,
+                "notify-send",
+                None
+            )
+            .unwrap(),
+            2
+        );
+        let low_info = fs::FsMountInfo {
+            use_percent: 40.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            run_check_usage_with(
+                std::path::Path::new(&path),
+                &opts,
+                &[],
+                "80",
+                false,
+                "notify-send",
+                Some(low_info)
+            )
+            .unwrap(),
+            0
+        );
+        let high_dir = dir.path().join("high_usage");
+        let cache_dir = high_dir.join("proj/target");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(
+            high_dir.join("proj/Cargo.toml"),
+            "[package]\nname = \"x\"\n",
+        )
+        .unwrap();
+        std::fs::write(cache_dir.join("blob.bin"), vec![1u8; 4096]).unwrap();
+        let high_info = fs::FsMountInfo {
+            use_percent: 92.5,
+            ..Default::default()
+        };
+        assert_eq!(
+            run_check_usage_with(
+                &high_dir,
+                &opts,
+                &[],
+                "80%",
+                true,
+                "/nonexistent-ghostdu-notify-send",
+                Some(high_info.clone())
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            run_check_usage_with(
+                dir.path(),
+                &ScannerOptions {
+                    max_depth: Some(1),
+                    ..Default::default()
+                },
+                &[],
+                "80",
+                false,
+                "notify-send",
+                Some(high_info.clone())
+            )
+            .unwrap(),
+            1
+        );
+        // Also cover empty-candidates notification body arm.
+        let empty_dir = dir.path().join("high_empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        assert_eq!(
+            run_check_usage_with(
+                &empty_dir,
+                &opts,
+                &[],
+                "80",
+                true,
+                "/nonexistent-ghostdu-notify-send",
+                Some(high_info)
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            cli_mode(&parse(&["ghostdu", "--check-usage", "85", &path])),
+            "check_usage"
+        );
+    }
+
+    #[test]
+    fn usage_alert_options_require_their_own_mode() {
+        assert!(Cli::try_parse_from(["ghostdu", "--notify"]).is_err());
+        assert!(Cli::try_parse_from(["ghostdu", "--notify", "--json"]).is_err());
+        assert!(Cli::try_parse_from(["ghostdu", "--min-size", "1", "--notify"]).is_err());
+        assert!(Cli::try_parse_from(["ghostdu", "--dupes", "--notify"]).is_err());
+        assert!(Cli::try_parse_from(["ghostdu", "--check-usage", "85", "--dupes"]).is_err());
+        assert!(parse(&["ghostdu", "--notify", "--check-usage", "85%"]).notify);
     }
 
     #[test]
     fn duplicate_min_size_requires_dupes() {
+        assert!(
+            Cli::try_parse_from(["ghostdu", "--min-size", "1", "--check-usage", "85"]).is_err()
+        );
         assert!(Cli::try_parse_from(["ghostdu", "--min-size", "1", "."]).is_err());
         for mode in [
             "--json",
@@ -4487,6 +4721,8 @@ mod pty_session_tests {
                 stale_days: None,
                 dupes: false,
                 min_size: None,
+                check_usage: None,
+                notify: false,
                 config: None,
                 no_config: true,
                 config_rules: Vec::new(),
@@ -4612,6 +4848,8 @@ mod interactive_driver_tests {
                 stale_days: None,
                 dupes: false,
                 min_size: None,
+                check_usage: None,
+                notify: false,
                 config: None,
                 no_config: true,
                 config_rules: Vec::new(),

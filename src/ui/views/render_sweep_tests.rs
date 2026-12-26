@@ -1969,6 +1969,58 @@ fn dupes_modal_navigates_guards_all_copies_and_trashes() {
 }
 
 #[test]
+fn ghost_inspector_hogs_tab_renders_empty_populated_and_navigation() {
+    use crate::ui::events::handle_key_event;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let mut fx = fixture();
+    let app = &mut fx.app;
+    app.active_view = ActiveView::GhostInspector;
+    app.ghost_tab_index = 2;
+    app.ghost_cursor_index = 0;
+    assert!(render(app, 100, 24).contains("No Linux hidden-hog data"));
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    app.hogs_rx = Some(rx);
+    handle_key_event(app, KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(!app.poll_hogs());
+    assert!(render(app, 100, 24).contains("Inspecting system hogs"));
+    drop(tx);
+    assert!(app.poll_hogs());
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    app.hogs_rx = Some(rx);
+    tx.send(vec![
+        crate::ghost::HiddenHogEntry {
+            source: "Podman",
+            status: "not installed".to_string(),
+            size_bytes: None,
+            reclaimable_bytes: None,
+            details: "absent".to_string(),
+        },
+        crate::ghost::HiddenHogEntry {
+            source: "Pacman / AUR",
+            status: "read-only".to_string(),
+            size_bytes: Some(8 * 1024 * 1024),
+            reclaimable_bytes: Some(2 * 1024 * 1024),
+            details: "cache \u{1b}[31mevil".to_string(),
+        },
+    ])
+    .unwrap();
+    assert!(app.poll_hogs());
+    let out = render(app, 100, 24);
+    assert!(out.contains("System Hogs"));
+    assert!(out.contains("Pacman / AUR"));
+    assert!(out.contains("Read-only"));
+    assert!(!out.contains('\u{1b}'));
+
+    // Tab 2 cursor down & end.
+    handle_key_event(app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.ghost_cursor_index, 1);
+    handle_key_event(app, KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+    assert_eq!(app.ghost_cursor_index, 1);
+    let _ = render(app, 80, 24);
+}
+
+#[test]
 fn mouse_hit_testing_scroll_single_and_double_click() {
     use crate::ui::events::{handle_mouse_event, hit_test_table_row};
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};

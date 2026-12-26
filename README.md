@@ -121,8 +121,8 @@ ghostdu /          # scan your whole system
 | `y` | Copy highlighted path to clipboard |
 | `!` | Open `$SHELL` in current directory, rescan on exit |
 | `b` / `B` | Open on-demand Btrfs qgroups & extent-tree summary modal (`r` refreshes; requires `CAP_SYS_ADMIN`, degrades explicitly otherwise) |
-| `1` / `2` | Switch Ghost Inspector tab (Docker vs Deleted-open files) |
-| `p` | Prune Docker dangling resources (Ghost Inspector) |
+| `1` / `2` / `3` | Switch Ghost Inspector tab (Docker, Deleted-open files, or read-only System Hogs) |
+| `p` | Prune Docker dangling resources (Ghost Inspector Tab 1) |
 | `K` | Terminate process holding deleted-open file (Ghost Inspector Tab 2) |
 
 </details>
@@ -150,6 +150,7 @@ ghostdu diff before.json after.json # see what grew between two scans
 ghostdu --types ~                   # text extension breakdown (keeps schema_version: 1 untouched)
 ghostdu --stale-artifacts --stale-days 90 ~/Projects # dev build dirs in dormant projects (read-only)
 ghostdu --dupes --min-size 1048576 ~ # 3-stage SHA-256 duplicate finder (skips hardlinks/symlinks/FIFOs)
+ghostdu --check-usage 85 --notify ~ # exit 0 below 85% (no scan), 1 at/above with top 3 safe candidates, 2 bad threshold
 
 sudo ghostdu --btrfs-qgroups /home  # Btrfs subvolume/qgroup space (needs quotas enabled)
 sudo ghostdu --btrfs-extents /home  # Btrfs extent-tree CoW accounting (no quotas needed)
