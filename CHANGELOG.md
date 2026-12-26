@@ -17,10 +17,21 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ### Added
 
-- Opt-in mouse support (`--mouse`; default off so terminal drag
+- Opt-in mouse support (`--mouse` or `mouse = true` in `config.toml`; default off so terminal drag
   selection stays unmodified). Scroll wheel moves the cursor, single left-click selects a row inside
   the tracked table `Rect`, and double left-click enters directories; mouse capture is guarded by
   `TerminalSetupGuard` and panic hook teardown, and single clicks never trigger destructive actions.
+- Configuration file support (`$XDG_CONFIG_HOME/ghostdu/config.toml` or
+  `~/.config/ghostdu/config.toml`, with `--config <PATH>` and `--no-config`) parsed strictly with
+  zero new dependencies (64 KiB cap; exit code `2` on malformed TOML, unknown keys including `yes`,
+  or invalid globs). Supports `apparent_size`, `cross_mounts`, `sort`, `stale_days`, `mouse`,
+  `exclude` (prepended before CLI `--exclude` so CLI overrides), and custom `[[rules]]` restricted
+  to `safe`/`recheck` (protected `System` paths can never be downgraded).
+- Stale dev-artifact finder (`--stale-artifacts` with `--stale-days <DAYS>`, default `90`, also
+  supported with `--import`, plus a `Stale Dev Artifacts` section in System Janitor `J`). Ranks
+  dormant `target/`, `node_modules/`, `.venv/`, `.gradle/`, `.next/`, `build/`, `dist/`, and
+  similar caches by their enclosing project's newest non-artifact, non-`.git` source `mtime`
+  while keeping `RECHECK` tiers explicit and excluded from unattended `--trash`/`--delete --yes`.
 - In-memory file-type / extension breakdown modal (`e` / `E` key; `Tab` toggles current folder vs
   whole scan, `A` toggles disk vs apparent size, caps rows with an `Other (N types)` bucket) and
   text-only `ghostdu --types [PATH]` CLI flag (also works with `--import`, keeping

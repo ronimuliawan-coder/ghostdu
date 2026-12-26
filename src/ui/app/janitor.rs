@@ -1,3 +1,4 @@
+const STALE_TITLE: &str = "Stale Dev Artifacts";
 use crate::fs::entry::{FileEntry, PathCursor};
 use crate::ops::plan::collect_cleanable_groups;
 use std::collections::{BinaryHeap, HashSet};
@@ -109,7 +110,7 @@ impl App {
         // Borrow the scope for collection; store the owned rows after it ends.
         let cats = {
             let (scope_path, scope) = self.janitor_scope_root();
-            Self::collect_janitor(&scope_path, scope)
+            Self::collect_janitor(&scope_path, scope, self.stale_days)
         };
         self.janitor_cats = cats;
         self.janitor_cursor = self.janitor_cursor.min(self.janitor_row_count().max(1) - 1);
@@ -189,6 +190,9 @@ impl App {
     pub fn toggle_janitor_row(&mut self) {
         if let Some((cat_idx, item_idx)) = self.janitor_row_at(self.janitor_cursor) {
             match item_idx {
+                None if self.janitor_cats[cat_idx].title == STALE_TITLE => {
+                    self.set_status("Select stale artifacts individually")
+                }
                 None => {
                     let all_on = self.janitor_cats[cat_idx]
                         .items
@@ -229,9 +233,13 @@ impl App {
         let all_on = self
             .janitor_cats
             .iter()
+            .filter(|cat| cat.title != STALE_TITLE)
             .flat_map(|cat| &cat.items)
             .all(|item| item.selected);
         for cat in &mut self.janitor_cats {
+            if cat.title == STALE_TITLE {
+                continue;
+            }
             for item in &mut cat.items {
                 if item.selected == all_on {
                     if all_on {
@@ -281,7 +289,7 @@ impl App {
         } else {
             ConfirmAction::PermanentDelete
         };
-        let (has_system, has_recheck) = Self::action_safety_flags(&targets);
+        let (has_system, has_recheck) = self.action_safety_flags(&targets);
         if !has_system {
             let resolved = self.resolve_scan_identities(&targets);
             if !self.capture_confirmed_batch(&targets, &resolved) {
@@ -361,26 +369,189 @@ impl App {
             .map(|category| (category.title(), category.slot()))
     }
 
-    /// Collect toggleable janitor rows under `scope` using the shared planner.
-    fn collect_janitor(scope_path: &Path, scope: &FileEntry) -> Vec<JanitorCategory> {
-        collect_cleanable_groups(scope_path, scope)
+    /// Collect toggleable janitor rows under `scope` using the shared planner
+    /// plus a separate opt-in `Stale Dev Artifacts` section (kept out of
+    /// `ops::plan` so unattended `--trash`/`--delete --yes` never touches `RECHECK`).
+    fn collect_janitor(
+        scope_path: &Path,
+        scope: &FileEntry,
+        stale_days: u64,
+    ) -> Vec<JanitorCategory> {
+        let mut cats: Vec<JanitorCategory> = collect_cleanable_groups(scope_path, scope)
             .into_iter()
-            .map(|group| JanitorCategory {
-                title: group.title,
-                items: group
+            .map(|mut group| {
+                group.items.retain(|item| item.is_complete);
+                group.total_size = group
                     .items
-                    .into_iter()
-                    .map(|item| JanitorItem {
-                        display: item.display,
-                        targets: item.targets,
-                        size: item.size,
-                        trash_only_delete: item.trash_only_delete,
-                        selected: false,
-                    })
-                    .collect(),
-                expanded: true,
-                total: group.total_size,
+                    .iter()
+                    .fold(0u64, |n, item| n.saturating_add(item.size));
+                JanitorCategory {
+                    title: group.title,
+                    items: group
+                        .items
+                        .into_iter()
+                        .map(|item| JanitorItem {
+                            display: item.display,
+                            targets: item.targets,
+                            size: item.size,
+                            trash_only_delete: item.trash_only_delete,
+                            selected: false,
+                        })
+                        .collect(),
+                    expanded: true,
+                    total: group.total_size,
+                }
             })
-            .collect()
+            .collect();
+        let mut stale = crate::ops::collect_stale_dev_artifacts(
+            scope_path,
+            scope,
+            crate::fs::unix_now_secs(),
+            stale_days,
+        );
+        let planned: std::collections::BTreeSet<&Path> = cats
+            .iter()
+            .flat_map(|c| &c.items)
+            .flat_map(|i| &i.targets)
+            .map(PathBuf::as_path)
+            .collect();
+        stale.retain(|item| {
+            item.safety != crate::fs::entry::DeleteSafety::UserData
+                && !item.path.ancestors().any(|p| planned.contains(p))
+                && !planned
+                    .range(item.path.as_path()..)
+                    .next()
+                    .is_some_and(|p| p.starts_with(&item.path))
+        });
+        if !stale.is_empty() {
+            let total = stale
+                .iter()
+                .fold(0u64, |acc, item| acc.saturating_add(item.size));
+            let items = stale
+                .into_iter()
+                .map(|item| {
+                    let rel = item
+                        .path
+                        .strip_prefix(scope_path)
+                        .unwrap_or(&item.path)
+                        .to_string_lossy();
+                    JanitorItem {
+                        display: format!(
+                            "{rel} ({}d idle, {})",
+                            item.idle_days,
+                            item.safety.badge()
+                        ),
+                        targets: vec![item.path],
+                        size: item.size,
+                        trash_only_delete: false,
+                        selected: false,
+                    }
+                })
+                .collect();
+            cats.push(JanitorCategory {
+                title: STALE_TITLE,
+                items,
+                expanded: true,
+                total,
+            });
+        }
+        cats
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::entry::{DeleteSafety, GhostKind};
+
+    #[test]
+    fn janitor_includes_stale_dev_artifacts_category_when_present() {
+        let old = crate::fs::unix_now_secs() - 200 * 86_400;
+        let mut root = FileEntry::new_dir("ws", 0, 0, GhostKind::None, DeleteSafety::UserData);
+        let mut pkg = FileEntry::new_file(
+            "package.json",
+            64,
+            64,
+            false,
+            1,
+            1,
+            GhostKind::None,
+            DeleteSafety::UserData,
+        );
+        pkg.mtime_secs = old;
+        root.children.push(pkg);
+        root.children.push(FileEntry::new_dir(
+            "node_modules",
+            4096,
+            4096,
+            GhostKind::DependencyTree,
+            DeleteSafety::Recheck,
+        ));
+        root.children.push(FileEntry::new_dir(
+            "target",
+            4096,
+            4096,
+            GhostKind::BuildCache,
+            DeleteSafety::Safe,
+        ));
+        root.children.push(FileEntry::new_dir(
+            "dist",
+            4096,
+            4096,
+            GhostKind::None,
+            DeleteSafety::UserData,
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("target");
+        std::fs::create_dir(&target_dir).unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "").unwrap();
+        let mut app = App::new(dir.path(), root);
+        app.open_janitor();
+        let stale_cat = app
+            .janitor_cats
+            .iter()
+            .find(|cat| cat.title.starts_with("Stale Dev Artifacts"))
+            .expect("stale category present");
+        assert_eq!(stale_cat.items.len(), 1);
+        assert!(stale_cat.items[0].display.contains("RECHECK"));
+        assert!(!stale_cat.items[0].selected);
+        app.janitor_cursor = app.janitor_row_count() - 2;
+        app.toggle_janitor_row();
+        app.toggle_janitor_all();
+        assert!(!app.janitor_cats.last().unwrap().items[0].selected);
+        assert_eq!(app.janitor_cats.iter().flat_map(|c| &c.items).count(), 2);
+        app.root_entry_mut().children[1].set_has_excluded_descendant(true);
+        app.root_entry_mut().children[2].is_complete = false;
+        app.rebuild_janitor();
+        assert!(app.janitor_cats.iter().all(|c| c.items.is_empty()));
+
+        let mut target = FileEntry::new_dir(
+            "target",
+            4096,
+            4096,
+            GhostKind::BuildCache,
+            DeleteSafety::Safe,
+        );
+        target.children.push(FileEntry::new_dir(
+            "keep",
+            1,
+            1,
+            GhostKind::BuildCache,
+            DeleteSafety::Safe,
+        ));
+        app.config_rules =
+            crate::config::parse_config("[[rules]]\npattern = \"**/keep\"\nsafety = \"recheck\"")
+                .unwrap()
+                .rules;
+        let path = target_dir.as_path();
+        assert!(!app.action_safety_flags(&[path.to_owned()]).1);
+        app.replace_subtree(path, target);
+        assert!(app.find_entry(path).unwrap().contains_recheck());
+        assert!(app.action_safety_flags(&[path.to_owned()]).1);
+        let keep = path.join("keep");
+        app.replace_subtree(&keep, app.find_entry(&keep).unwrap().clone());
+        assert_eq!(app.find_entry(path).unwrap().safe_items_count(), 0);
+        app.rebuild_janitor();
+        assert!(app.janitor_cats.iter().all(|c| c.items.is_empty()));
     }
 }
