@@ -1679,7 +1679,9 @@ mod race_tests {
             std::fs::write(big.join(format!("f{i}")), "x").unwrap();
         }
         let mid_stop = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = crossbeam_channel::unbounded();
+        // Rendezvous on the first progress event so a delayed receiver cannot
+        // let the entire scan finish with the cancellation still queued.
+        let (tx, rx) = crossbeam_channel::bounded(0);
         let stop_trigger = mid_stop.clone();
         let canceler = std::thread::spawn(move || {
             let _ = rx.recv();

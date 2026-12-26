@@ -1,4 +1,6 @@
-use crate::fs::entry::{format_count, format_size, sanitize_control_chars, DeleteSafety};
+use crate::fs::entry::{
+    format_count, format_count_short, format_size, sanitize_control_chars, DeleteSafety,
+};
 use crate::ghost::prune_categories;
 use crate::ui::app::{ActiveView, App, ConfirmAction};
 use ratatui::{
@@ -420,7 +422,7 @@ pub(super) fn render_confirm_modal(f: &mut Frame, app: &App, screen: Rect) {
 pub(super) fn render_help_modal(f: &mut Frame, screen: Rect) {
     let is_wide = screen.width >= 72;
     let popup_width = if is_wide {
-        72.min(screen.width.saturating_sub(2))
+        78.min(screen.width.saturating_sub(2))
     } else {
         screen.width.saturating_sub(2)
     };
@@ -459,23 +461,23 @@ pub(super) fn render_help_modal(f: &mut Frame, screen: Rect) {
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             )),
-            Line::from("  j / Down     Cursor down"),
-            Line::from("  k / Up       Cursor up"),
-            Line::from("  PgDn / PgUp  Page down / up"),
-            Line::from("  Enter / l    Enter folder"),
-            Line::from("  Bksp / h     Parent folder (to /)"),
-            Line::from("  \\  /  ~      Root (/) / Home (~)"),
-            Line::from("  Home / End   Top / Bottom"),
+            Line::from(" j / Down    Cursor down"),
+            Line::from(" k / Up      Cursor up"),
+            Line::from(" PgDn/PgUp   Page down / up"),
+            Line::from(" Enter / l   Enter folder"),
+            Line::from(" Bksp / h    Parent folder"),
+            Line::from(" \\  /  ~     Root / Home"),
+            Line::from(" Home / End  Top / Bottom"),
             Line::from(""),
-            Line::from("  i / b        Item info / Btrfs"),
-            Line::from("  T / J        Top 50 files / Janitor"),
-            Line::from("  ! / o / y    Shell here / Open / Copy path"),
-            Line::from("  s            Cycle sort order"),
-            Line::from("  A            Toggle Apparent size"),
-            Line::from("  c            Toggle Safe-only filter (🟢)"),
-            Line::from("  m            Toggle Stale-only filter (🧊 ≥180d)"),
-            Line::from("  /            Live search / filter"),
-            Line::from("  q / Ctrl+C   Quit ghostdu"),
+            Line::from(" i / b       Item info / Btrfs"),
+            Line::from(" T / J       Top 50 / Janitor"),
+            Line::from(" ! / o / y   Shell / Open / Copy"),
+            Line::from(" s           Cycle sort order"),
+            Line::from(" A           Apparent size"),
+            Line::from(" c           Safe-only (🟢)"),
+            Line::from(" m           Stale-only (🧊≥180d)"),
+            Line::from(" /           Live search / filter"),
+            Line::from(" q / Ctrl+C  Quit ghostdu"),
         ];
 
         let right_col = vec![
@@ -485,10 +487,10 @@ pub(super) fn render_help_modal(f: &mut Frame, screen: Rect) {
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
             )),
-            Line::from("  Space        Select / deselect item"),
-            Line::from("  a            Select all visible"),
-            Line::from("  t / w        Move to Wastebin"),
-            Line::from("  d / D        Permanent delete"),
+            Line::from(" Space       Select / deselect"),
+            Line::from(" a           Select all visible"),
+            Line::from(" t / w       Move to Wastebin"),
+            Line::from(" d / D       Permanent delete"),
             Line::from(""),
             Line::from(Span::styled(
                 "SAFETY TIERS & GHOST",
@@ -496,12 +498,14 @@ pub(super) fn render_help_modal(f: &mut Frame, screen: Rect) {
                     .fg(Color::Magenta)
                     .add_modifier(Modifier::BOLD),
             )),
-            Line::from("  🟢 Safe      Caches, Trash, Coredumps"),
-            Line::from("  🟡 Recheck   Deps, AI models, ISOs"),
-            Line::from("  ⚪ User      Code & personal files"),
-            Line::from("  🔴 System    Protected (locked delete)"),
-            Line::from("  Tab / g      Ghost / Docker view"),
-            Line::from("  ?            Toggle this help"),
+            Line::from(" 🟢 Safe     Caches, Trash, Dumps"),
+            Line::from(" 🟡 Recheck  Deps, AI, ISOs"),
+            Line::from(" ⚪ User     Code, personal"),
+            Line::from(" 🔴 System   Protected (locked)"),
+            Line::from(" Tab / g     Ghost / Docker"),
+            Line::from(" v           Preview pane (wide)"),
+            Line::from(" e           File types modal"),
+            Line::from(" ?           Toggle this help"),
         ];
 
         f.render_widget(block, area);
@@ -545,7 +549,7 @@ pub(super) fn render_help_modal(f: &mut Frame, screen: Rect) {
 
 pub(super) fn render_item_info_modal(f: &mut Frame, app: &App, screen: Rect) {
     let popup_width = 76.min(screen.width.saturating_sub(2));
-    let popup_height = 20.min(screen.height.saturating_sub(2));
+    let popup_height = 22.min(screen.height.saturating_sub(2));
 
     let area = Rect {
         x: (screen.width.saturating_sub(popup_width)) / 2,
@@ -561,7 +565,7 @@ pub(super) fn render_item_info_modal(f: &mut Frame, app: &App, screen: Rect) {
         None => return,
     };
 
-    let is_compact = popup_height < 18;
+    let is_compact = popup_height < 19;
     let mut lines = Vec::new();
 
     // Section 1: Item Identification
@@ -674,6 +678,19 @@ pub(super) fn render_item_info_modal(f: &mut Frame, app: &App, screen: Rect) {
         ),
     ]));
 
+    lines.push(Line::from(vec![
+        Span::styled(
+            "Reason:   ",
+            Style::default()
+                .fg(safety_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            info.safety_reason.summary(),
+            Style::default().fg(Color::White),
+        ),
+    ]));
+
     if !is_compact {
         lines.push(Line::from(""));
     }
@@ -744,6 +761,39 @@ pub(super) fn render_item_info_modal(f: &mut Frame, app: &App, screen: Rect) {
             ),
             Span::styled(
                 format_count(info.items_count),
+                Style::default().fg(Color::White),
+            ),
+        ]));
+        if let Some(reclaim) = info.safe_reclaimable_bytes {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "Safe Reclaim:  ",
+                    Style::default()
+                        .fg(Color::LightGreen)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        "{} (unique 🟢 Safe bytes; no dir blocks/hardlinks)",
+                        format_size(reclaim)
+                    ),
+                    Style::default().fg(Color::White),
+                ),
+            ]));
+        }
+    } else if info.nlink > 1 {
+        lines.push(Line::from(vec![
+            Span::styled(
+                "Safe Reclaim:  ",
+                Style::default()
+                    .fg(Color::LightYellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "0 B (hardlinked ×{}; excluded from 🟢 Safe total)",
+                    info.nlink
+                ),
                 Style::default().fg(Color::White),
             ),
         ]));
@@ -1110,5 +1160,117 @@ pub(super) fn render_btrfs_modal(f: &mut Frame, app: &App, screen: Rect) {
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Cyan))
         .title(" Btrfs Qgroups & Extents ");
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+pub(super) fn render_types_modal(f: &mut Frame, app: &App, screen: Rect) {
+    let popup_width = 76.min(screen.width.saturating_sub(2));
+    let popup_height = 22.min(screen.height.saturating_sub(2));
+    let area = Rect {
+        x: (screen.width.saturating_sub(popup_width)) / 2,
+        y: (screen.height.saturating_sub(popup_height)) / 2,
+        width: popup_width,
+        height: popup_height,
+    };
+    f.render_widget(Clear, area);
+
+    let inner_rows = popup_height.saturating_sub(2) as usize;
+    let is_compact = inner_rows < 12;
+    let max_rows = inner_rows
+        .saturating_sub(if is_compact { 3 } else { 5 })
+        .clamp(1, 14);
+    let max_line = (popup_width as usize).saturating_sub(4);
+
+    let (scope_label, scope_entry, scope_path) = if app.types_scope_global {
+        ("Whole scan", &*app.root_entry, app.root_path.clone())
+    } else {
+        (
+            "Current folder",
+            app.current_dir_entry(),
+            app.current_path(),
+        )
+    };
+    let mode_label = if app.apparent_size {
+        "apparent"
+    } else {
+        "disk"
+    };
+    let breakdown =
+        crate::fs::types::collect_extension_breakdown(scope_entry, app.apparent_size, max_rows);
+
+    let header = format!(
+        "Scope: {scope_label} ({}) │ {mode_label} │ {} files, {}",
+        truncate_path(&sanitize_control_chars(&scope_path.to_string_lossy()), 26),
+        format_count_short(breakdown.total_files),
+        format_size(breakdown.total_bytes),
+    );
+    let mut lines = vec![Line::from(Span::styled(
+        crate::fs::entry::truncate_end_by_width(&header, max_line),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    ))];
+    if !is_compact {
+        lines.push(Line::from(""));
+    }
+
+    if breakdown.rows.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  No regular files found.",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        let denom = breakdown.total_bytes.max(1) as f64;
+        for row in &breakdown.rows {
+            let pct = ((row.bytes as f64 / denom) * 100.0).clamp(0.0, 100.0);
+            let filled = ((pct / 100.0) * 10.0).round() as usize;
+            let label = crate::fs::entry::truncate_end_by_width(&row.label, 14);
+            let text = format!(
+                "  {label:<14} [{}{}] {:>5.1}%  {:>9}  ({} files)",
+                "█".repeat(filled.min(10)),
+                "░".repeat(10usize.saturating_sub(filled)),
+                pct,
+                format_size(row.bytes),
+                format_count_short(row.files),
+            );
+            lines.push(Line::from(Span::styled(
+                crate::fs::entry::truncate_end_by_width(&text, max_line),
+                Style::default().fg(Color::White),
+            )));
+        }
+        if breakdown.other_types > 0 {
+            let pct = ((breakdown.other_bytes as f64 / denom) * 100.0).clamp(0.0, 100.0);
+            let text = format!(
+                "  Other ({} types) {:>5.1}%  {:>9}  ({} files)",
+                breakdown.other_types,
+                pct,
+                format_size(breakdown.other_bytes),
+                format_count_short(breakdown.other_files),
+            );
+            lines.push(Line::from(Span::styled(
+                crate::fs::entry::truncate_end_by_width(&text, max_line),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    }
+
+    if !is_compact {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(Span::styled(
+        crate::fs::entry::truncate_end_by_width(
+            "Tab: scope │ A: disk/apparent │ e, q, Enter, or Esc: close",
+            max_line,
+        ),
+        Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::ITALIC),
+    )));
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" File Types / Extensions ");
     f.render_widget(Paragraph::new(lines).block(block), area);
 }

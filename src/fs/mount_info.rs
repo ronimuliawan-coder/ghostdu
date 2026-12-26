@@ -6,7 +6,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::fs::entry::{DeleteSafety, GhostKind};
-use crate::ghost::{classify_path, classify_safety};
+use crate::ghost::{classify_path, classify_safety_with_reason, SafetyReason};
 
 #[derive(Debug, Clone, Default)]
 pub struct FsMountInfo {
@@ -153,6 +153,7 @@ pub struct DetailedItemInfo {
     pub blocks_512: u64,
     pub dev: u64,
     pub ino: u64,
+    pub nlink: u64,
     pub mode_octal: u32,
     pub mode_str: String,
     pub uid: u32,
@@ -161,6 +162,10 @@ pub struct DetailedItemInfo {
     pub fs_info: Option<FsMountInfo>,
     pub ghost_kind: GhostKind,
     pub delete_safety: DeleteSafety,
+    pub safety_reason: SafetyReason,
+    /// Conservative reclaimable `SAFE` bytes populated from the scanned tree
+    /// entry when available (excludes directory inode blocks and hardlinks).
+    pub safe_reclaimable_bytes: Option<u64>,
     /// `(shared_bytes, exclusive_bytes)` from FIEMAP; `None` unless the
     /// `--cow` flag is on, the file lives on Btrfs, and the query succeeds.
     pub cow_sharing: Option<(u64, u64)>,
@@ -236,6 +241,7 @@ pub fn get_detailed_item_info(
 
     let fs_info = query_fs_info(path);
     let ghost_kind = classify_path(path);
+    let (delete_safety, safety_reason) = classify_safety_with_reason(path, ghost_kind);
     // One ioctl on the selected file only (never during scans): failures,
     // non-files, and symlinks simply omit the CoW line. The query itself is
     // harmless on any FIEMAP filesystem, so it runs unconditionally here
@@ -269,6 +275,7 @@ pub fn get_detailed_item_info(
         blocks_512: meta.blocks(),
         dev,
         ino,
+        nlink: meta.nlink(),
         mode_octal,
         mode_str,
         uid,
@@ -276,7 +283,9 @@ pub fn get_detailed_item_info(
         modified_str,
         fs_info,
         ghost_kind,
-        delete_safety: classify_safety(path, ghost_kind),
+        delete_safety,
+        safety_reason,
+        safe_reclaimable_bytes: None,
         cow_sharing,
     })
 }

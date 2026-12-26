@@ -1,5 +1,5 @@
 use crate::fs::entry::{DeleteSafety, FileEntry};
-use crate::fs::mount_info::{query_fs_info, DetailedItemInfo, FsMountInfo};
+use crate::fs::mount_info::{get_detailed_item_info, query_fs_info, DetailedItemInfo, FsMountInfo};
 use crate::fs::scanner::ScannerOptions;
 use crate::ghost::{
     fetch_docker_disk_info, scan_deleted_open_files, DeletedOpenFile, DockerDiskInfo,
@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -36,6 +36,7 @@ pub enum ActiveView {
     ConfirmModal,
     ItemInfoModal,
     BtrfsModal,
+    TypesModal,
 }
 
 /// Snapshot shown inside the opt-in `b` / `B` Btrfs modal. Populated lazily
@@ -359,6 +360,17 @@ pub struct App {
     pub btrfs_subvols: HashMap<PathBuf, String>,
     /// Show per-file CoW sharing in the item panel (`--cow` flag).
     pub cow: bool,
+    /// Toggleable right-hand preview pane on wide terminals (`v` key, >= 110 cols).
+    pub show_preview: bool,
+    /// Scope for the `e` file-type breakdown modal (`false` = current dir, `true` = whole scan).
+    pub types_scope_global: bool,
+    /// Opt-in mouse capture (`--mouse`). Default off
+    /// so terminal drag-to-select stays unmodified.
+    pub mouse_enabled: bool,
+    /// Tracked data-row region from the last filesystem render for accurate hit-testing.
+    pub last_table_rect: Cell<ratatui::layout::Rect>,
+    /// Tracks the previous left click `(row_idx, timestamp)` for double-click enter.
+    pub last_click: Option<(usize, std::time::Instant)>,
     /// Snapshot imported from `--import`: browse-only. Every destructive or
     /// rescanning path refuses with a status message instead of touching the
     /// live filesystem (remote dev/ino can never verify locally, and a
@@ -378,6 +390,15 @@ pub struct App {
     tree_epoch: u64,
     visible_cache: RefCell<Option<VisibleChildrenCache>>,
     selection_cache: RefCell<Option<SelectionSummaryCache>>,
+    preview_cache: RefCell<Option<PreviewFileCache>>,
+}
+
+#[derive(Debug, Clone)]
+struct PreviewFileCache {
+    path: PathBuf,
+    cow: bool,
+    tree_epoch: u64,
+    info: Option<DetailedItemInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -522,6 +543,11 @@ impl App {
             fs_info,
             btrfs_subvols,
             cow: false,
+            show_preview: false,
+            types_scope_global: false,
+            mouse_enabled: false,
+            last_table_rect: Cell::new(ratatui::layout::Rect::default()),
+            last_click: None,
             imported: false,
             item_info: None,
             btrfs_summary: None,
@@ -538,7 +564,57 @@ impl App {
             tree_epoch: 0,
             visible_cache: RefCell::new(None),
             selection_cache: RefCell::new(None),
+            preview_cache: RefCell::new(None),
         }
+    }
+
+    /// Toggle the opt-in wide-terminal preview pane (`v` key).
+    pub fn toggle_preview(&mut self) {
+        self.show_preview = !self.show_preview;
+        if self.show_preview {
+            self.set_status("Preview pane: ON (auto-hidden below 110 cols)");
+        } else {
+            self.preview_cache.borrow_mut().take();
+            self.set_status("Preview pane: OFF");
+        }
+    }
+
+    /// Lazily load and cache metadata for the single highlighted file while the
+    /// preview pane is visible. Never called during startup, default scans, or
+    /// directory previews, and skipped for imported snapshots.
+    pub(crate) fn preview_file_info(&self, path: &Path) -> Option<DetailedItemInfo> {
+        if self.imported {
+            return None;
+        }
+        {
+            let cache = self.preview_cache.borrow();
+            if let Some(entry) = cache.as_ref() {
+                if entry.path == path
+                    && entry.cow == self.cow
+                    && entry.tree_epoch == self.tree_epoch
+                {
+                    return entry.info.clone();
+                }
+            }
+        }
+        let info = get_detailed_item_info(path, 0, None, self.cow);
+        *self.preview_cache.borrow_mut() = Some(PreviewFileCache {
+            path: path.to_path_buf(),
+            cow: self.cow,
+            tree_epoch: self.tree_epoch,
+            info: info.clone(),
+        });
+        info
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_preview_file_info(&self, path: PathBuf, info: DetailedItemInfo) {
+        *self.preview_cache.borrow_mut() = Some(PreviewFileCache {
+            path,
+            cow: self.cow,
+            tree_epoch: self.tree_epoch,
+            info: Some(info),
+        });
     }
 
     /// Cancels any active background clipboard worker, terminates any in-flight
@@ -600,6 +676,13 @@ impl App {
             .filter(|entry| entry.is_dir && !entry.is_symlink)
             .map(|entry| cur.join(entry.name.as_os_str()))
             .unwrap_or(cur)
+    }
+
+    /// Open the in-memory file-type / extension breakdown modal (`e` / `E` key).
+    pub fn open_types_modal(&mut self) {
+        self.previous_view = self.active_view;
+        self.types_scope_global = false;
+        self.active_view = ActiveView::TypesModal;
     }
 
     /// Open the opt-in Btrfs qgroup / extent summary modal (`b` / `B` key).
@@ -686,7 +769,10 @@ impl App {
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
         self.status_seq = self.status_seq.wrapping_add(1);
-        self.status_message = Some((msg.into(), std::time::Instant::now()));
+        self.status_message = Some((
+            crate::fs::entry::sanitize_control_chars(&msg.into()).into_owned(),
+            std::time::Instant::now(),
+        ));
     }
 
     pub fn current_status(&self) -> Option<&str> {

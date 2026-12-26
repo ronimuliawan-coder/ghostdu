@@ -79,6 +79,10 @@ struct Cli {
     #[arg(long)]
     cow: bool,
 
+    /// Enable opt-in mouse support (scroll wheel, click select, double-click enter; default off)
+    #[arg(long)]
+    mouse: bool,
+
     /// Query Btrfs subvolume and qgroup exclusive/shared space (requires CAP_SYS_ADMIN and enabled quotas)
     #[arg(long, conflicts_with_all = ["export", "import", "plan", "trash", "delete", "yes", "btrfs_extents"])]
     btrfs_qgroups: bool,
@@ -118,6 +122,10 @@ struct Cli {
     /// Confirm executing --trash or --delete without interactive prompts
     #[arg(long, requires = "actuate")]
     yes: bool,
+
+    /// Print a text breakdown of file extensions and exit (keeps schema_version: 1 untouched)
+    #[arg(long, conflicts_with_all = ["export", "plan", "trash", "delete", "yes", "btrfs_qgroups", "btrfs_extents", "json"])]
+    types: bool,
 
     /// Snapshot subcommand (compare two exports)
     #[command(subcommand)]
@@ -171,7 +179,10 @@ fn main() {
         Ok(0) => {}
         Ok(code) => std::process::exit(code),
         Err(error) => {
-            eprintln!("ghostdu error: {error}");
+            eprintln!(
+                "ghostdu error: {}",
+                sanitize_control_chars(&error.to_string())
+            );
             std::process::exit(1);
         }
     }
@@ -222,13 +233,14 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             || cli.delete
             || cli.yes
             || cli.btrfs_qgroups
-            || cli.btrfs_extents)
+            || cli.btrfs_extents
+            || cli.types)
     {
         return Ok(emit_cli_error(
             cli.json,
             "diff",
             2,
-            "Cannot combine diff with --export, --import, --plan, --json, --trash, --delete, --yes, --btrfs-qgroups, or --btrfs-extents",
+            "Cannot combine diff with --export, --import, --plan, --json, --trash, --delete, --yes, --btrfs-qgroups, --btrfs-extents, or --types",
         ));
     }
 
@@ -284,6 +296,12 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
         return run_btrfs_extents(&target_path, cli.json);
     }
 
+    if cli.types && !target_path.is_dir() {
+        return Err("Report requires a readable directory".into());
+    }
+    if cli.types {
+        return run_types(target_path, &scan_options, cli.apparent_size);
+    }
     if cli.json {
         return run_headless_json(target_path, &scan_options);
     }
@@ -315,43 +333,53 @@ fn install_panic_hook() {
     // Set panic hook to cleanly restore terminal if something crashes
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
+        let _ = execute!(
+            stdout(),
+            crossterm::event::DisableMouseCapture,
+            LeaveAlternateScreen
+        );
         let _ = disable_raw_mode();
-        let _ = execute!(stdout(), LeaveAlternateScreen);
         original_hook(panic_info);
     }));
 }
 
-/// RAII guard restoring terminal raw mode and alternate screen if interactive
-/// setup or execution exits early (audit L2). Disarmed per surface after explicit restore.
-struct TerminalSetupGuard<F: FnMut(bool, bool)> {
+/// RAII guard restoring terminal raw mode, alternate screen, and mouse capture
+/// if interactive setup or execution exits early (audit L2). Disarmed per surface
+/// after explicit restore.
+struct TerminalSetupGuard<F: FnMut(bool, bool, bool)> {
     raw_enabled: bool,
     alt_entered: bool,
+    mouse_enabled: bool,
     restore: F,
 }
 
-impl<F: FnMut(bool, bool)> TerminalSetupGuard<F> {
+impl<F: FnMut(bool, bool, bool)> TerminalSetupGuard<F> {
     fn new(restore: F) -> Self {
         Self {
             raw_enabled: false,
             alt_entered: false,
+            mouse_enabled: false,
             restore,
         }
     }
 
-    fn mark_restored(&mut self, raw_restored: bool, alt_restored: bool) {
+    fn mark_restored(&mut self, raw_restored: bool, alt_restored: bool, mouse_restored: bool) {
         if raw_restored {
             self.raw_enabled = false;
         }
         if alt_restored {
             self.alt_entered = false;
         }
+        if mouse_restored {
+            self.mouse_enabled = false;
+        }
     }
 }
 
-impl<F: FnMut(bool, bool)> Drop for TerminalSetupGuard<F> {
+impl<F: FnMut(bool, bool, bool)> Drop for TerminalSetupGuard<F> {
     fn drop(&mut self) {
-        if self.raw_enabled || self.alt_entered {
-            (self.restore)(self.raw_enabled, self.alt_entered);
+        if self.raw_enabled || self.alt_entered || self.mouse_enabled {
+            (self.restore)(self.raw_enabled, self.alt_entered, self.mouse_enabled);
         }
     }
 }
@@ -366,7 +394,10 @@ fn run_interactive(
     scan_options: &ScannerOptions,
     preload: Option<fs::ScannedTree>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut guard = TerminalSetupGuard::new(|raw, alt| {
+    let mut guard = TerminalSetupGuard::new(|raw, alt, mouse| {
+        if mouse {
+            let _ = execute!(stdout(), crossterm::event::DisableMouseCapture);
+        }
         if alt {
             let _ = execute!(stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
         }
@@ -381,9 +412,14 @@ fn run_interactive(
     let mut stdout = stdout();
     execute!(stdout, EnterAlternateScreen)?;
     guard.alt_entered = true;
+    if cli.mouse {
+        execute!(stdout, crossterm::event::EnableMouseCapture)?;
+        guard.mouse_enabled = true;
+    }
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
+    let mouse = cli.mouse;
     let app_result = run_app(
         &mut terminal,
         target_path,
@@ -393,21 +429,31 @@ fn run_interactive(
         &live_source(),
         &|d| crossterm::event::poll(d),
         &crossterm::event::read,
-        &run_subshell,
+        &move |term, dir| run_subshell(term, dir, mouse),
         preload,
     );
 
     // Cleanly restore every enabled surface; disarm only surfaces that restored
     // cleanly so Drop remains a fallback if an explicit restore step failed.
+    let restore_mouse = if guard.mouse_enabled {
+        execute!(
+            terminal.backend_mut(),
+            crossterm::event::DisableMouseCapture
+        )
+    } else {
+        Ok(())
+    };
     let restore_raw = disable_raw_mode();
     let restore_alt = execute!(terminal.backend_mut(), LeaveAlternateScreen);
     let restore_cur = terminal.show_cursor();
     guard.mark_restored(
         restore_raw.is_ok(),
         restore_alt.is_ok() && restore_cur.is_ok(),
+        restore_mouse.is_ok(),
     );
 
     app_result?;
+    restore_mouse?;
     restore_raw?;
     restore_alt?;
     restore_cur?;
@@ -745,6 +791,10 @@ where
                             }
                         }
                     }
+                } else if let Event::Mouse(mouse) = event {
+                    if app.mouse_enabled {
+                        needs_redraw |= ghostdu::ui::handle_mouse_event(&mut app, mouse);
+                    }
                 } else if matches!(event, Event::Resize(_, _)) {
                     needs_redraw = true;
                 }
@@ -862,6 +912,15 @@ fn run_imported(
         Ok(tree) => tree,
         Err(err) => return report_or_err(cli.json, "summary", 1, err.to_string()),
     };
+    if cli.types {
+        let status = report_status(&tree)?;
+        let breakdown = fs::collect_extension_breakdown(&tree.root, cli.apparent_size, 20);
+        print!(
+            "{}",
+            fs::format_extension_report(&tree.root_path, &breakdown, cli.apparent_size)
+        );
+        return Ok(status);
+    }
     if cli.json {
         println!(
             "{}",
@@ -894,15 +953,22 @@ fn run_imported(
 fn run_subshell<B: ratatui::backend::Backend>(
     terminal: &mut Terminal<B>,
     dir: &std::path::Path,
+    mouse: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 
+    if mouse {
+        execute!(stdout(), crossterm::event::DisableMouseCapture)?;
+    }
     let _ = disable_raw_mode();
     let _ = execute!(stdout(), LeaveAlternateScreen);
     let shell = std::env::var("SHELL").unwrap_or("/bin/sh".to_string());
     let result = std::process::Command::new(shell).current_dir(dir).status();
     let _ = execute!(stdout(), EnterAlternateScreen);
     let _ = enable_raw_mode();
+    if mouse {
+        execute!(stdout(), crossterm::event::EnableMouseCapture)?;
+    }
     let _ = terminal.clear();
     result
         .map(drop)
@@ -924,6 +990,9 @@ fn apply_cli_display(app: &mut App, cli: &Cli) {
     }
     if cli.cow {
         app.cow = true;
+    }
+    if cli.mouse {
+        app.mouse_enabled = true;
     }
     if let Some(sort) = cli.sort {
         app.sort_mode = match sort {
@@ -1481,6 +1550,34 @@ struct ErrorReportJson {
     error: String,
 }
 
+fn report_status(tree: &fs::ScannedTree) -> Result<i32, Box<dyn std::error::Error>> {
+    tree.root
+        .is_dir
+        .then_some(())
+        .ok_or("Report requires a directory")?;
+    if !tree.root.is_complete || tree.root.has_err {
+        eprintln!("Warning: incomplete scan. Report covers only the scanned entries.");
+        return Ok(3);
+    }
+    Ok(0)
+}
+
+fn run_types(
+    target_path: PathBuf,
+    scan_options: &ScannerOptions,
+    apparent_size: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let scanned = scan_directory_with_options(&target_path, None, stop, scan_options.clone())?;
+    let status = report_status(&scanned)?;
+    let breakdown = fs::collect_extension_breakdown(&scanned.root, apparent_size, 20);
+    print!(
+        "{}",
+        fs::format_extension_report(&scanned.root_path, &breakdown, apparent_size)
+    );
+    Ok(status)
+}
+
 fn cli_mode(cli: &Cli) -> &'static str {
     if cli.command.is_some() {
         "diff"
@@ -1494,6 +1591,8 @@ fn cli_mode(cli: &Cli) -> &'static str {
         "btrfs_qgroups"
     } else if cli.btrfs_extents {
         "btrfs_extents"
+    } else if cli.types {
+        "types"
     } else {
         "summary"
     }
@@ -1514,7 +1613,7 @@ fn emit_cli_error(as_json: bool, mode: &'static str, exit_code: i32, message: &s
     if as_json {
         println!("{}", build_error_json(mode, exit_code, message));
     }
-    eprintln!("ghostdu error: {message}");
+    eprintln!("ghostdu error: {}", sanitize_control_chars(message));
     exit_code
 }
 
@@ -2912,6 +3011,14 @@ mod cli_tests {
         run(parse(&["ghostdu", "--plan", "--json", &path])).expect("plan json");
         run(parse(&["ghostdu", "--export", &snap_str, &path])).expect("export");
         run(parse(&["ghostdu", "--import", &snap_str, "--json"])).expect("import json");
+        run(parse(&["ghostdu", "--types", &path])).expect("types live");
+        run(parse(&["ghostdu", "--import", &snap_str, "--types"])).expect("types import");
+        assert_eq!(cli_mode(&parse(&["ghostdu", "--types", &path])), "types");
+        assert!(run(parse(&["ghostdu", "--types", &snap_str])).is_err());
+        assert_eq!(
+            run(parse(&["ghostdu", "--types", "--depth", "1", &path])).unwrap(),
+            3
+        );
     }
 
     #[test]
@@ -3763,48 +3870,55 @@ mod cli_tests {
     fn terminal_setup_guard_restores_partial_setup_only_when_armed() {
         let mut calls = Vec::new();
         {
-            let _unused = TerminalSetupGuard::new(|raw, alt| calls.push((raw, alt)));
+            let _unused = TerminalSetupGuard::new(|raw, alt, mouse| calls.push((raw, alt, mouse)));
         }
         assert!(calls.is_empty());
 
         {
-            let mut raw_only = TerminalSetupGuard::new(|raw, alt| calls.push((raw, alt)));
+            let mut raw_only =
+                TerminalSetupGuard::new(|raw, alt, mouse| calls.push((raw, alt, mouse)));
             raw_only.raw_enabled = true;
         }
-        assert_eq!(calls, vec![(true, false)]);
+        assert_eq!(calls, vec![(true, false, false)]);
 
         calls.clear();
         {
-            let mut both = TerminalSetupGuard::new(|raw, alt| calls.push((raw, alt)));
-            both.raw_enabled = true;
-            both.alt_entered = true;
+            let mut all = TerminalSetupGuard::new(|raw, alt, mouse| calls.push((raw, alt, mouse)));
+            all.raw_enabled = true;
+            all.alt_entered = true;
+            all.mouse_enabled = true;
         }
-        assert_eq!(calls, vec![(true, true)]);
+        assert_eq!(calls, vec![(true, true, true)]);
 
         calls.clear();
         {
-            let mut partial = TerminalSetupGuard::new(|raw, alt| calls.push((raw, alt)));
+            let mut partial =
+                TerminalSetupGuard::new(|raw, alt, mouse| calls.push((raw, alt, mouse)));
             partial.raw_enabled = true;
             partial.alt_entered = true;
-            partial.mark_restored(true, false);
+            partial.mouse_enabled = true;
+            partial.mark_restored(true, false, true);
         }
-        assert_eq!(calls, vec![(false, true)]);
+        assert_eq!(calls, vec![(false, true, false)]);
 
         calls.clear();
         {
-            let mut partial_raw = TerminalSetupGuard::new(|raw, alt| calls.push((raw, alt)));
+            let mut partial_raw =
+                TerminalSetupGuard::new(|raw, alt, mouse| calls.push((raw, alt, mouse)));
             partial_raw.raw_enabled = true;
             partial_raw.alt_entered = true;
-            partial_raw.mark_restored(false, true);
+            partial_raw.mark_restored(false, true, true);
         }
-        assert_eq!(calls, vec![(true, false)]);
+        assert_eq!(calls, vec![(true, false, false)]);
 
         calls.clear();
         {
-            let mut disarmed = TerminalSetupGuard::new(|raw, alt| calls.push((raw, alt)));
+            let mut disarmed =
+                TerminalSetupGuard::new(|raw, alt, mouse| calls.push((raw, alt, mouse)));
             disarmed.raw_enabled = true;
             disarmed.alt_entered = true;
-            disarmed.mark_restored(true, true);
+            disarmed.mouse_enabled = true;
+            disarmed.mark_restored(true, true, true);
         }
         assert!(calls.is_empty());
     }
@@ -3831,6 +3945,7 @@ mod cli_tests {
             "--ghost-only",
             "--apparent-size",
             "--cow",
+            "--mouse",
             "--sort",
             "items",
         ]);
@@ -3839,6 +3954,7 @@ mod cli_tests {
         assert_eq!(app.ghost_filter, GhostFilterMode::GhostOnly);
         assert!(app.apparent_size);
         assert!(app.cow);
+        assert!(app.mouse_enabled);
         assert_eq!(app.sort_mode, SortMode::ByItems);
 
         for (flag, sort) in [
@@ -3914,6 +4030,7 @@ mod cli_tests {
         let result = run_subshell(
             &mut terminal,
             std::path::Path::new("/nonexistent-ghostdu-dir"),
+            true,
         );
         let error = result.expect_err("unstartable shell must error");
         assert!(error.to_string().contains("Cannot start shell"), "{error}");
@@ -4026,8 +4143,10 @@ mod pty_session_tests {
                 hide_ghost: false,
                 apparent_size: false,
                 cow: false,
+                mouse: false,
                 btrfs_qgroups: false,
                 btrfs_extents: false,
+                types: false,
                 sort: None,
                 export: None,
                 import: None,
@@ -4085,7 +4204,7 @@ mod pty_session_tests {
             &live_source(),
             &|d| crossterm::event::poll(d),
             &crossterm::event::read,
-            &run_subshell,
+            &move |term, dir| run_subshell(term, dir, false),
             None,
         );
         assert!(result.is_ok(), "cancelled scan exits Ok: {result:?}");
@@ -4106,7 +4225,7 @@ mod pty_session_tests {
             &live_source(),
             &|d| crossterm::event::poll(d),
             &crossterm::event::read,
-            &run_subshell,
+            &move |term, dir| run_subshell(term, dir, false),
             None,
         );
         assert!(result.is_ok(), "session exits on q: {result:?}");
@@ -4139,8 +4258,10 @@ mod interactive_driver_tests {
                 hide_ghost: false,
                 apparent_size: false,
                 cow: false,
+                mouse: false,
                 btrfs_qgroups: false,
                 btrfs_extents: false,
+                types: false,
                 sort: None,
                 export: None,
                 import: None,
@@ -4472,6 +4593,39 @@ mod interactive_driver_tests {
             vec![key(KeyCode::Char('r')), Driver::quit()],
         );
         run(dir.path().to_path_buf(), &driver, &subshell_ok).unwrap();
+
+        let scroll = Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollDown,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        let (mut cli, opts) = test_cli(dir.path().to_path_buf());
+        cli.mouse = true;
+        let mouse_driver = Driver::new(
+            vec![],
+            vec![],
+            vec![true, true],
+            vec![scroll, Driver::quit()],
+        );
+        let mut terminal = test_terminal();
+        let src = ScanSource {
+            poll: &|_| mouse_driver.scan_poll(),
+            read: &|| mouse_driver.scan_read(),
+        };
+        run_app(
+            &mut terminal,
+            dir.path().to_path_buf(),
+            &cli,
+            &opts,
+            &src,
+            &src,
+            &|_| mouse_driver.main_poll(),
+            &|| mouse_driver.main_read(),
+            &subshell_ok,
+            None,
+        )
+        .unwrap();
     }
 
     #[test]

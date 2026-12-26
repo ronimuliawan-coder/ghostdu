@@ -97,7 +97,9 @@ ghostdu /          # scan your whole system
 | `Tab` or `g` | Switch to the Docker & open-deleted-files panel |
 | `/` | Search in the current folder (`Esc` clears) |
 | `s` | Change sort order (size, name, items, age) |
-| `i` | Inspect full file details |
+| `i` | Inspect full file details (includes `Reason:` and `Safe Reclaim:` breakdown) |
+| `v` | Toggle right-hand preview pane (wide terminals `≥ 110` cols; default off) |
+| `e` | Open file-type / extension breakdown modal (`Tab` scope, `A` disk/apparent) |
 | `?` | Show every keyboard shortcut |
 | `q` / `Ctrl+C` | Quit |
 
@@ -116,6 +118,7 @@ ghostdu /          # scan your whole system
 | `o` | Open highlighted path with desktop handler (`xdg-open`) |
 | `y` | Copy highlighted path to clipboard |
 | `!` | Open `$SHELL` in current directory, rescan on exit |
+| `b` / `B` | Open on-demand Btrfs qgroups & extent-tree summary modal (`r` refreshes; requires `CAP_SYS_ADMIN`, degrades explicitly otherwise) |
 | `1` / `2` | Switch Ghost Inspector tab (Docker vs Deleted-open files) |
 | `p` | Prune Docker dangling resources (Ghost Inspector) |
 | `K` | Terminate process holding deleted-open file (Ghost Inspector Tab 2) |
@@ -136,18 +139,27 @@ ghostdu --trash --yes ~             # move planned safe items to Trash
 ghostdu --delete --yes ~            # permanently delete planned safe items (skips Trash contents & partial scans)
 ```
 
-Snapshots and extra tools:
+Snapshots, analysis, and extra tools:
 
 ```bash
 ghostdu --export before.json /var   # save a scan snapshot
-ghostdu --import before.json        # browse a snapshot read-only (works with --json)
+ghostdu --import before.json        # browse a snapshot read-only (works with --json, --types)
 ghostdu diff before.json after.json # see what grew between two scans
+ghostdu --types ~                   # text extension breakdown (keeps schema_version: 1 untouched)
 
 sudo ghostdu --btrfs-qgroups /home  # Btrfs subvolume/qgroup space (needs quotas enabled)
 sudo ghostdu --btrfs-extents /home  # Btrfs extent-tree CoW accounting (no quotas needed)
+
+# Exclude by substring, glob (*, ?, **, [...], \x), or ordered negation (!PATTERN)
+ghostdu --exclude '*.log' --exclude '!keep.log' ~
+# Excluded parent dirs are pruned immediately; exclude contents to keep a descendant:
+ghostdu --exclude 'build/*' --exclude '!build/release' .
+
+# Opt-in mouse support (default off so terminal drag-to-select stays unmodified)
+ghostdu --mouse ~
 ```
 
-Run `ghostdu --help` for every flag (`--cross-mounts`/`--cm`, `--exclude`, `--depth`, `--safe-only`, `--ghost-only`, `--hide-ghost`, `--apparent-size`, `--cow`, `--sort`, `--print-completions`, `--print-manpage`). See [JSON_SCHEMA.md](JSON_SCHEMA.md) for the frozen JSON format and exit codes (`0` ok, `1` error/refused, `2` bad flags, `3` partial).
+Run `ghostdu --help` for every flag (`--cross-mounts`/`--cm`, `--exclude`, `--depth`, `--safe-only`, `--ghost-only`, `--hide-ghost`, `--apparent-size`, `--cow`, `--sort`, `--mouse`, `--print-completions`, `--print-manpage`). See [JSON_SCHEMA.md](JSON_SCHEMA.md) for the frozen JSON format and exit codes (`0` ok, `1` error/refused, `2` bad flags, `3` partial).
 
 ---
 
