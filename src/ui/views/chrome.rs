@@ -939,6 +939,27 @@ pub(super) fn render_footer(f: &mut Frame, app: &App, area: Rect) {
                 Style::default().fg(Color::White).bg(Color::DarkGray),
             ),
         ],
+        ActiveView::DupesModal => vec![
+            Span::styled(
+                " [Space] Toggle ",
+                Style::default().fg(Color::Black).bg(Color::Cyan),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                " [a] Extras ",
+                Style::default().fg(Color::Black).bg(Color::Yellow),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                " [t/Enter] Trash ",
+                Style::default().fg(Color::Black).bg(Color::Green),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                " [f/q/Esc] Close ",
+                Style::default().fg(Color::White).bg(Color::DarkGray),
+            ),
+        ],
     };
 
     f.render_widget(Paragraph::new(Line::from(footer_spans)), area);

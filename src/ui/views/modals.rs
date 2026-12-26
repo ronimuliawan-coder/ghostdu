@@ -506,6 +506,7 @@ pub(super) fn render_help_modal(f: &mut Frame, screen: Rect) {
             Line::from(" v           Preview pane (wide)"),
             Line::from(" e           File types modal"),
             Line::from(" U           Trash restore"),
+            Line::from(" f           Duplicate finder"),
             Line::from(" ?           Toggle this help"),
         ];
 
@@ -1385,5 +1386,149 @@ pub(super) fn render_trash_modal(f: &mut Frame, app: &App, screen: Rect) {
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Cyan))
         .title(" Trash Restore / Browser ");
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+pub(super) fn render_dupes_modal(f: &mut Frame, app: &App, screen: Rect) {
+    let popup_width = 78.min(screen.width.saturating_sub(2));
+    let popup_height = 22.min(screen.height.saturating_sub(2));
+    let area = Rect {
+        x: (screen.width.saturating_sub(popup_width)) / 2,
+        y: (screen.height.saturating_sub(popup_height)) / 2,
+        width: popup_width,
+        height: popup_height,
+    };
+    f.render_widget(Clear, area);
+
+    let inner_rows = popup_height.saturating_sub(2) as usize;
+    let max_line = (popup_width as usize).saturating_sub(4);
+    let mut lines = Vec::new();
+
+    if app.dupes_loading {
+        let progress = app.dupes_progress;
+        let phase = if progress.full_total > 0 {
+            format!(
+                "Verifying full files — {} / {}",
+                format_size(progress.full_bytes),
+                format_size(progress.full_total)
+            )
+        } else {
+            format!(
+                "Sampling files — {} / {}",
+                progress.hashed, progress.candidates
+            )
+        };
+        lines.push(Line::from(Span::styled(
+            format!("{phase} (min {})", format_size(app.dupes_min_bytes)),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )));
+    } else if let Some(ref report) = app.dupes_report {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{} duplicate group(s) — est. {} reclaimable (min {})",
+                report.groups.len(),
+                format_size(report.total_reclaimable_bytes()),
+                format_size(app.dupes_min_bytes)
+            ),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )));
+        if !report.groups.is_empty() {
+            lines.push(Line::from(
+                "Estimate assumes keeping the first copy and purging the extras.",
+            ));
+        }
+        if !app.root_entry.is_complete {
+            lines.push(Line::from("Partial scan — directory scan was incomplete"));
+        }
+        if report.skipped > 0 {
+            lines.push(Line::from(format!(
+                "Partial scan — {} skipped during hashing",
+                report.skipped
+            )));
+        }
+        if report.has_btrfs_warning {
+            lines.push(Line::from(Span::styled(
+                "Note: Btrfs reflinks/snapshots may share extents (deleting may free 0 B).",
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        if report.groups.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "  No duplicate files found.",
+                Style::default().fg(Color::DarkGray),
+            )));
+        } else {
+            let mut rows = Vec::new();
+            for group in &report.groups {
+                for file in &group.files {
+                    rows.push((group.size, group.short_hex(), file));
+                }
+            }
+            let header_used = lines.len() + 2;
+            let page = inner_rows.saturating_sub(header_used).max(1);
+            let start = super::compute_scroll_window(
+                app.dupes_cursor,
+                app.dupes_scroll.get(),
+                page,
+                rows.len(),
+            );
+            app.dupes_scroll.set(start);
+            for (idx, (size, digest_hex, file)) in rows.iter().enumerate().skip(start).take(page) {
+                let marker = if idx == app.dupes_cursor { "▶" } else { " " };
+                let box_ch = if file.selected { "[x]" } else { "[ ]" };
+                let p = sanitize_control_chars(&file.path.to_string_lossy()).into_owned();
+                let prefix = format!(
+                    "{marker} {box_ch} {:>8}  {digest_hex}  ",
+                    format_size(*size)
+                );
+                let remaining =
+                    max_line.saturating_sub(unicode_width::UnicodeWidthStr::width(prefix.as_str()));
+                let line = format!("{prefix}{}", truncate_path(&p, remaining));
+                let style = if idx == app.dupes_cursor {
+                    Style::default()
+                        .bg(Color::DarkGray)
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD)
+                } else if file.selected {
+                    Style::default().fg(Color::LightYellow)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                lines.push(Line::from(Span::styled(
+                    crate::fs::entry::truncate_end_by_width(&line, max_line),
+                    style,
+                )));
+            }
+        }
+    }
+
+    lines.push(Line::from(""));
+    let footer = if app.dupes_confirm_all {
+        Line::from(Span::styled(
+            "Delete ALL copies in a group? [y] Confirm │ [n / Esc] Cancel",
+            Style::default()
+                .fg(Color::LightRed)
+                .add_modifier(Modifier::BOLD),
+        ))
+    } else {
+        Line::from(Span::styled(
+            "j/k: move │ Space: select │ a: extras │ t/Enter: trash │ f/q/Esc: close",
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::ITALIC),
+        ))
+    };
+    lines.push(footer);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" Duplicate File Finder ");
     f.render_widget(Paragraph::new(lines).block(block), area);
 }

@@ -21,6 +21,11 @@ request as the change (and keep the local developer QA checklist in sync).
   selection stays unmodified). Scroll wheel moves the cursor, single left-click selects a row inside
   the tracked table `Rect`, and double left-click enters directories; mouse capture is guarded by
   `TerminalSetupGuard` and panic hook teardown, and single clicks never trigger destructive actions.
+- Opt-in duplicate file finder (`f` key in TUI and text-only `--dupes` with `--min-size <BYTES>`,
+  default `1 MiB`) using a zero-dependency FIPS 180-4 SHA-256 3-stage pipeline (size → 64 KiB
+  head/tail partial hash → full streaming hash) with `NO_SYMLINKS | NOFOLLOW | NONBLOCK`, hardlink
+  deduplication by `(dev, ino)`, background progress and cancel, Btrfs reflink/snapshot warning,
+  refusal to Trash all copies in a group without confirmation, and `TargetIdentity` re-verification.
 - In-TUI FreeDesktop Trash restore browser (`U` key) listing private entries under
   `$XDG_DATA_HOME/Trash` and same-mount `.Trash-<uid>`. Strictly percent-decodes and validates
   `.trashinfo` metadata (16 KiB cap, rejects `..`/`.`/NUL/malformed escapes), flags orphaned and

@@ -14,6 +14,25 @@ mod refresh_lookup_tests {
     }
 
     #[test]
+    fn duplicate_progress_redraws_only_for_new_samples_or_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = scanned(dir.path());
+        let mut app = App::new(tree.root_path, tree.root);
+        app.dupes_loading = true;
+        assert!(!app.poll_dupes());
+        app.dupes_latest.lock().unwrap().hashed = 2;
+        assert!(app.poll_dupes());
+        app.dupes_latest.lock().unwrap().full_total = 1048576;
+        assert!(app.poll_dupes());
+        for bytes in [65536, 131072] {
+            app.dupes_latest.lock().unwrap().full_bytes = bytes;
+            assert!(app.poll_dupes());
+            assert_eq!(app.dupes_progress.full_bytes, bytes);
+            assert!(!app.poll_dupes());
+        }
+    }
+
+    #[test]
     fn refresh_all_covers_root_subtree_and_modal() {
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("sub");

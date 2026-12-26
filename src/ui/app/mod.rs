@@ -40,6 +40,7 @@ pub enum ActiveView {
     BtrfsModal,
     TypesModal,
     TrashModal,
+    DupesModal,
 }
 
 /// Snapshot shown inside the opt-in `b` / `B` Btrfs modal. Populated lazily
@@ -249,16 +250,16 @@ mod tracked_root {
     /// Read-only wrapper around the root `FileEntry` that forces mutations
     /// through `&mut App` accessors so derived UI caches stay coherent.
     #[derive(Debug, Clone)]
-    pub struct TrackedRoot(FileEntry);
+    pub struct TrackedRoot(std::sync::Arc<FileEntry>);
 
     impl TrackedRoot {
         pub(super) fn new(entry: FileEntry) -> Self {
-            Self(entry)
+            Self(std::sync::Arc::new(entry))
         }
 
         pub(super) fn as_mut(&mut self, tree_epoch: &mut u64) -> &mut FileEntry {
             *tree_epoch = tree_epoch.wrapping_add(1);
-            &mut self.0
+            std::sync::Arc::make_mut(&mut self.0)
         }
     }
 
@@ -385,6 +386,21 @@ pub struct App {
     pub last_table_rect: Cell<ratatui::layout::Rect>,
     /// Tracks the previous left click `(row_idx, timestamp)` for double-click enter.
     pub last_click: Option<(usize, std::time::Instant)>,
+    /// Opt-in duplicate file finder (`f` key) state; never runs at startup.
+    pub dupes_report: Option<crate::ops::DuplicateReport>,
+    pub dupes_loading: bool,
+    pub dupes_cursor: usize,
+    pub dupes_scroll: Cell<usize>,
+    pub dupes_confirm_all: bool,
+    pub dupes_min_bytes: u64,
+    dupes_tx: crossbeam_channel::Sender<(u64, crate::ops::DuplicateReport)>,
+    dupes_rx: crossbeam_channel::Receiver<(u64, crate::ops::DuplicateReport)>,
+    dupes_seq: u64,
+    dupes_epoch: u64,
+    dupes_in_flight: Arc<AtomicBool>,
+    dupes_cancel: Arc<AtomicBool>,
+    pub dupes_progress: crate::ops::DuplicateProgress,
+    dupes_latest: Arc<std::sync::Mutex<crate::ops::DuplicateProgress>>,
     /// Snapshot imported from `--import`: browse-only. Every destructive or
     /// rescanning path refuses with a status message instead of touching the
     /// live filesystem (remote dev/ino can never verify locally, and a
@@ -527,6 +543,7 @@ impl App {
             .unwrap_or_default();
         let (clipboard_tx, clipboard_rx) = crossbeam_channel::unbounded();
         let (btrfs_tx, btrfs_rx) = crossbeam_channel::unbounded();
+        let (dupes_tx, dupes_rx) = crossbeam_channel::unbounded();
 
         Self {
             root_path,
@@ -589,6 +606,20 @@ impl App {
             mouse_enabled: false,
             last_table_rect: Cell::new(ratatui::layout::Rect::default()),
             last_click: None,
+            dupes_report: None,
+            dupes_loading: false,
+            dupes_cursor: 0,
+            dupes_scroll: Cell::new(0),
+            dupes_confirm_all: false,
+            dupes_min_bytes: crate::ops::DEFAULT_MIN_DUPE_BYTES,
+            dupes_tx,
+            dupes_rx,
+            dupes_seq: 0,
+            dupes_epoch: 0,
+            dupes_in_flight: Arc::new(AtomicBool::new(false)),
+            dupes_cancel: Arc::new(AtomicBool::new(false)),
+            dupes_progress: Default::default(),
+            dupes_latest: Default::default(),
             imported: false,
             item_info: None,
             btrfs_summary: None,
@@ -749,6 +780,219 @@ impl App {
             .filter(|entry| entry.is_dir && !entry.is_symlink)
             .map(|entry| cur.join(entry.name.as_os_str()))
             .unwrap_or(cur)
+    }
+
+    /// Open the opt-in duplicate file finder modal (`f` key).
+    pub fn open_dupes_modal(&mut self) {
+        if self.imported {
+            self.set_status("Duplicate finder is unavailable for imported snapshots");
+            return;
+        }
+        self.previous_view = self.active_view;
+        self.active_view = ActiveView::DupesModal;
+        if (self.dupes_epoch != self.tree_epoch || self.dupes_report.is_none())
+            && !self.dupes_loading
+        {
+            self.start_dupes_scan();
+        }
+    }
+
+    pub fn dupes_has_btrfs_warning(&self) -> bool {
+        self.has_snapshot_volumes()
+            || self
+                .fs_info
+                .as_ref()
+                .is_some_and(|info| info.fs_type == "btrfs")
+    }
+
+    pub fn start_dupes_scan(&mut self) {
+        if self.dupes_in_flight.swap(true, Ordering::AcqRel) {
+            self.set_status("Duplicate scan already running");
+            return;
+        }
+        self.dupes_seq = self.dupes_seq.wrapping_add(1);
+        let seq = self.dupes_seq;
+        self.dupes_loading = true;
+        self.dupes_epoch = self.tree_epoch;
+        self.dupes_report = None;
+        self.dupes_confirm_all = false;
+        self.dupes_cursor = 0;
+        self.dupes_scroll.set(0);
+        self.dupes_progress = Default::default();
+        self.dupes_latest = Default::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.dupes_cancel = Arc::clone(&cancel);
+        let root_path = self.root_path.clone();
+        let root_entry = self.root_entry.clone();
+        let min_bytes = self.dupes_min_bytes;
+        let has_btrfs = self.dupes_has_btrfs_warning();
+        let tx = self.dupes_tx.clone();
+        let in_flight = Arc::clone(&self.dupes_in_flight);
+        let latest = Arc::clone(&self.dupes_latest);
+        std::thread::spawn(move || {
+            struct ResetInFlight(Arc<AtomicBool>);
+            impl Drop for ResetInFlight {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let guard = ResetInFlight(in_flight);
+            let report = crate::ops::find_duplicates(
+                &root_path,
+                &root_entry,
+                min_bytes,
+                has_btrfs,
+                &cancel,
+                Some(&|p| {
+                    // Coalesce chunk updates into a single consistent snapshot per UI tick.
+                    *latest.lock().expect("duplicate progress poisoned") = p;
+                }),
+            );
+            // A reopened modal can launch its replacement as soon as it receives this result.
+            drop(guard);
+            let _ = tx.send((seq, report));
+        });
+    }
+
+    pub fn cancel_dupes_scan(&mut self) {
+        self.dupes_cancel.store(true, Ordering::Release);
+        self.dupes_confirm_all = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_dupes_in_flight_for_test(&self, value: bool) {
+        self.dupes_in_flight.store(value, Ordering::Release);
+    }
+
+    pub fn poll_dupes(&mut self) -> bool {
+        let mut updated = false;
+        while let Ok((seq, report)) = self.dupes_rx.try_recv() {
+            if seq == self.dupes_seq {
+                self.dupes_loading = false;
+                let cancelled = report.cancelled || self.dupes_cancel.load(Ordering::Acquire);
+                if cancelled || self.dupes_epoch != self.tree_epoch {
+                    self.dupes_report = None;
+                    if cancelled && self.active_view == ActiveView::DupesModal {
+                        self.start_dupes_scan();
+                    } else {
+                        self.set_status("Duplicate scan cancelled or outdated. Press r to rescan");
+                    }
+                    updated = true;
+                    continue;
+                }
+                let count = report.groups.len();
+                self.dupes_report = Some(report);
+                self.dupes_cursor = 0;
+                self.dupes_scroll.set(0);
+                self.set_status(format!("Found {count} duplicate group(s)"));
+                updated = true;
+            }
+        }
+        if self.dupes_loading {
+            let latest = *self
+                .dupes_latest
+                .lock()
+                .expect("duplicate progress poisoned");
+            updated |= self.dupes_progress != latest;
+            self.dupes_progress = latest;
+        }
+        updated
+    }
+
+    pub fn dupes_flat_rows(&self) -> Vec<(usize, usize)> {
+        let Some(ref report) = self.dupes_report else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        for (gi, group) in report.groups.iter().enumerate() {
+            for fi in 0..group.files.len() {
+                rows.push((gi, fi));
+            }
+        }
+        rows
+    }
+
+    pub fn dupes_toggle_current(&mut self) {
+        let rows = self.dupes_flat_rows();
+        let Some(&(gi, fi)) = rows.get(self.dupes_cursor) else {
+            return;
+        };
+        if let Some(report) = self.dupes_report.as_mut() {
+            let file = &mut report.groups[gi].files[fi];
+            file.selected = !file.selected;
+            self.dupes_confirm_all = false;
+        }
+    }
+
+    pub fn dupes_select_extras(&mut self) {
+        if let Some(report) = self.dupes_report.as_mut() {
+            for group in &mut report.groups {
+                for (idx, file) in group.files.iter_mut().enumerate() {
+                    file.selected = idx > 0;
+                }
+            }
+            self.dupes_confirm_all = false;
+            self.set_status("Selected extra copies (kept first copy in each group)");
+        }
+    }
+
+    pub fn dupes_trash_selected(&mut self, confirmed_all: bool) {
+        let Some(ref report) = self.dupes_report else {
+            return;
+        };
+        if !report
+            .groups
+            .iter()
+            .flat_map(|g| &g.files)
+            .any(|f| f.selected)
+        {
+            self.set_status("Select duplicate copies with Space or 'a' first");
+            return;
+        }
+        if !confirmed_all && crate::ops::selected_groups_losing_all_copies(&report.groups) > 0 {
+            self.dupes_confirm_all = true;
+            self.set_status("All copies in a group selected — press y to confirm or n to cancel");
+            return;
+        }
+        self.dupes_confirm_all = false;
+        if self.dupes_loading || self.dupes_epoch != self.tree_epoch {
+            self.dupes_report = None;
+            self.set_status("Duplicate files changed. Press r to rescan before moving copies");
+            return;
+        }
+        let res = crate::ops::trash_duplicate_files(&report.groups, confirmed_all);
+        if !res.failed.is_empty() {
+            self.dupes_report = None;
+        }
+        let moved: std::collections::HashSet<PathBuf> = res.succeeded.iter().cloned().collect();
+        if !moved.is_empty() {
+            let current = self.current_path();
+            for path in &moved {
+                self.selected_paths.remove(path);
+                self.selected_identities.remove(path);
+            }
+            self.apply_tree_updates(moved.iter().cloned().map(|p| (p, None)).collect());
+            self.navigate_to_path(&current);
+            self.refresh_fs_info();
+            self.dupes_epoch = self.tree_epoch;
+        }
+        if let Some(report) = self.dupes_report.as_mut() {
+            for group in &mut report.groups {
+                group.files.retain(|f| !moved.contains(&f.path));
+            }
+            report.groups.retain(|g| g.files.len() >= 2);
+        }
+        self.dupes_cursor = self
+            .dupes_cursor
+            .min(self.dupes_flat_rows().len().saturating_sub(1));
+        let first_err = res.failed.first().map(|(_, e)| e.as_str());
+        let first_warn = res.warnings.first().map(|(_, w)| w.as_str());
+        self.set_status(trash_status_message(
+            res.succeeded.len(),
+            res.failed.len(),
+            first_err,
+            first_warn,
+        ));
     }
 
     /// Open the in-TUI FreeDesktop Trash restore browser (`U` key).
