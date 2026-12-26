@@ -902,6 +902,22 @@ pub(super) fn render_footer(f: &mut Frame, app: &App, area: Rect) {
                 Style::default().fg(Color::Black).bg(Color::Green),
             ),
         ],
+        ActiveView::TypesModal => vec![
+            Span::styled(
+                " [e / q / Esc] Close Types ",
+                Style::default().fg(Color::White).bg(Color::DarkGray),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                " [Tab] Scope ",
+                Style::default().fg(Color::Black).bg(Color::Cyan),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                " [A] Size Mode ",
+                Style::default().fg(Color::Black).bg(Color::Yellow),
+            ),
+        ],
     };
 
     f.render_widget(Paragraph::new(Line::from(footer_spans)), area);

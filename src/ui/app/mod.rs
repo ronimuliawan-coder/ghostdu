@@ -1,5 +1,7 @@
 use crate::fs::entry::{DeleteSafety, FileEntry};
-use crate::fs::mount_info::{query_fs_info, DetailedItemInfo, FsMountInfo};
+use crate::fs::mount_info::{
+    preview_metadata, query_fs_info, DetailedItemInfo, FsMountInfo, PreviewMetadata,
+};
 use crate::fs::scanner::ScannerOptions;
 use crate::ghost::{
     fetch_docker_disk_info, scan_deleted_open_files, DeletedOpenFile, DockerDiskInfo,
@@ -9,7 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -36,6 +38,7 @@ pub enum ActiveView {
     ConfirmModal,
     ItemInfoModal,
     BtrfsModal,
+    TypesModal,
 }
 
 /// Snapshot shown inside the opt-in `b` / `B` Btrfs modal. Populated lazily
@@ -359,6 +362,17 @@ pub struct App {
     pub btrfs_subvols: HashMap<PathBuf, String>,
     /// Show per-file CoW sharing in the item panel (`--cow` flag).
     pub cow: bool,
+    /// Toggleable right-hand preview pane on wide terminals (`v` key, >= 110 cols).
+    pub show_preview: bool,
+    /// Scope for the `e` file-type breakdown modal (`false` = current dir, `true` = whole scan).
+    pub types_scope_global: bool,
+    /// Opt-in mouse capture (`--mouse`). Default off
+    /// so terminal drag-to-select stays unmodified.
+    pub mouse_enabled: bool,
+    /// Tracked data-row region from the last filesystem render for accurate hit-testing.
+    pub last_table_rect: Cell<ratatui::layout::Rect>,
+    /// Tracks the previous left click `(row_idx, timestamp)` for double-click enter.
+    pub last_click: Option<(usize, std::time::Instant)>,
     /// Snapshot imported from `--import`: browse-only. Every destructive or
     /// rescanning path refuses with a status message instead of touching the
     /// live filesystem (remote dev/ino can never verify locally, and a
@@ -378,6 +392,34 @@ pub struct App {
     tree_epoch: u64,
     visible_cache: RefCell<Option<VisibleChildrenCache>>,
     selection_cache: RefCell<Option<SelectionSummaryCache>>,
+    preview: RefCell<PreviewState>,
+    types_cache: RefCell<Option<(TypesKey, Arc<crate::fs::ExtensionBreakdown>)>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct TypesKey {
+    tree_epoch: u64,
+    scope: Option<Vec<usize>>,
+    apparent_size: bool,
+    max_rows: usize,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PreviewKey {
+    path: PathBuf,
+    cow: bool,
+    tree_epoch: u64,
+}
+
+#[derive(Default)]
+enum PreviewState {
+    #[default]
+    Idle,
+    Loading(
+        PreviewKey,
+        crossbeam_channel::Receiver<Option<PreviewMetadata>>,
+    ),
+    Ready(PreviewKey, Option<PreviewMetadata>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -522,6 +564,11 @@ impl App {
             fs_info,
             btrfs_subvols,
             cow: false,
+            show_preview: false,
+            types_scope_global: false,
+            mouse_enabled: false,
+            last_table_rect: Cell::new(ratatui::layout::Rect::default()),
+            last_click: None,
             imported: false,
             item_info: None,
             btrfs_summary: None,
@@ -538,7 +585,89 @@ impl App {
             tree_epoch: 0,
             visible_cache: RefCell::new(None),
             selection_cache: RefCell::new(None),
+            preview: RefCell::default(),
+            types_cache: RefCell::new(None),
         }
+    }
+
+    /// Toggle the opt-in wide-terminal preview pane (`v` key).
+    pub fn toggle_preview(&mut self) {
+        self.show_preview = !self.show_preview;
+        if self.show_preview {
+            self.set_status("Preview pane: ON (auto-hidden below 110 cols)");
+        } else {
+            // Retain an in-flight job so repeated toggles cannot launch more.
+            if matches!(self.preview.get_mut(), PreviewState::Ready(..)) {
+                *self.preview.get_mut() = PreviewState::Idle;
+            }
+            self.set_status("Preview pane: OFF");
+        }
+    }
+
+    /// At most one lookup per App is in flight. A busy worker never queues
+    /// intermediate cursor positions. Completion triggers a fresh draw, which
+    /// only consumes a result for the exact path, tree revision and CoW mode.
+    pub(crate) fn preview_file_info(&self, path: &Path) -> Result<PreviewMetadata, &'static str> {
+        if self.imported {
+            return Err("Snapshot (read-only)");
+        }
+        let mut state = self.preview.borrow_mut();
+        let key = PreviewKey {
+            path: path.to_path_buf(),
+            cow: self.cow,
+            tree_epoch: self.tree_epoch,
+        };
+        match &*state {
+            PreviewState::Ready(saved, result) if *saved == key => {
+                return result.clone().ok_or("Unavailable on disk");
+            }
+            PreviewState::Loading(..) => return Err("Loading metadata…"),
+            _ => {}
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let target = key.path.clone();
+        let cow = key.cow;
+        // If thread creation fails, dropping the sender produces the same
+        // unavailable result as a vanished file, without blocking the UI.
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _ = tx.send(preview_metadata(&target, cow));
+        });
+        *state = PreviewState::Loading(key, rx);
+        Err("Loading metadata…")
+    }
+
+    pub fn poll_preview(&mut self) -> bool {
+        let state = self.preview.get_mut();
+        let PreviewState::Loading(key, rx) = state else {
+            return false;
+        };
+        let result = match rx.try_recv() {
+            Ok(info) => info,
+            Err(crossbeam_channel::TryRecvError::Empty) => return false,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => None,
+        };
+        *state = if self.show_preview
+            && !self.imported
+            && self.tree_epoch == key.tree_epoch
+            && self.cow == key.cow
+        {
+            PreviewState::Ready(key.clone(), result)
+        } else {
+            PreviewState::Idle
+        };
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_preview_file_info(&self, path: PathBuf, info: PreviewMetadata) {
+        *self.preview.borrow_mut() = PreviewState::Ready(
+            PreviewKey {
+                path,
+                cow: self.cow,
+                tree_epoch: self.tree_epoch,
+            },
+            Some(info),
+        );
     }
 
     /// Cancels any active background clipboard worker, terminates any in-flight
@@ -600,6 +729,46 @@ impl App {
             .filter(|entry| entry.is_dir && !entry.is_symlink)
             .map(|entry| cur.join(entry.name.as_os_str()))
             .unwrap_or(cur)
+    }
+
+    /// Open the in-memory file-type / extension breakdown modal (`e` / `E` key).
+    pub fn open_types_modal(&mut self) {
+        self.previous_view = self.active_view;
+        self.types_scope_global = false;
+        self.active_view = ActiveView::TypesModal;
+    }
+
+    pub(crate) fn close_types_modal(&mut self) {
+        self.types_cache.get_mut().take();
+        self.active_view = self.previous_view;
+    }
+
+    /// Cache only the displayed rows and totals, never the full extension map.
+    pub(crate) fn types_breakdown(&self, max_rows: usize) -> Arc<crate::fs::ExtensionBreakdown> {
+        let key = TypesKey {
+            tree_epoch: self.tree_epoch,
+            scope: (!self.types_scope_global).then(|| self.path_stack.clone()),
+            apparent_size: self.apparent_size,
+            max_rows,
+        };
+        let mut cache = self.types_cache.borrow_mut();
+        if let Some((saved, report)) = cache.as_ref() {
+            if *saved == key {
+                return Arc::clone(report);
+            }
+        }
+        let entry = if self.types_scope_global {
+            &*self.root_entry
+        } else {
+            self.current_dir_entry()
+        };
+        let report = Arc::new(crate::fs::collect_extension_breakdown(
+            entry,
+            self.apparent_size,
+            max_rows,
+        ));
+        *cache = Some((key, Arc::clone(&report)));
+        report
     }
 
     /// Open the opt-in Btrfs qgroup / extent summary modal (`b` / `B` key).
@@ -686,7 +855,10 @@ impl App {
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
         self.status_seq = self.status_seq.wrapping_add(1);
-        self.status_message = Some((msg.into(), std::time::Instant::now()));
+        self.status_message = Some((
+            crate::fs::entry::sanitize_control_chars(&msg.into()).into_owned(),
+            std::time::Instant::now(),
+        ));
     }
 
     pub fn current_status(&self) -> Option<&str> {

@@ -6,7 +6,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::fs::entry::{DeleteSafety, GhostKind};
-use crate::ghost::{classify_path, classify_safety};
+use crate::ghost::{classify_path, classify_safety_with_reason, SafetyReason};
 
 #[derive(Debug, Clone, Default)]
 pub struct FsMountInfo {
@@ -153,6 +153,7 @@ pub struct DetailedItemInfo {
     pub blocks_512: u64,
     pub dev: u64,
     pub ino: u64,
+    pub nlink: u64,
     pub mode_octal: u32,
     pub mode_str: String,
     pub uid: u32,
@@ -161,6 +162,10 @@ pub struct DetailedItemInfo {
     pub fs_info: Option<FsMountInfo>,
     pub ghost_kind: GhostKind,
     pub delete_safety: DeleteSafety,
+    pub safety_reason: SafetyReason,
+    /// Conservative reclaimable `SAFE` bytes populated from the scanned tree
+    /// entry when available (excludes directory inode blocks and hardlinks).
+    pub safe_reclaimable_bytes: Option<u64>,
     /// `(shared_bytes, exclusive_bytes)` from FIEMAP; `None` unless the
     /// `--cow` flag is on, the file lives on Btrfs, and the query succeeds.
     pub cow_sharing: Option<(u64, u64)>,
@@ -184,6 +189,39 @@ fn display_disk_usage(is_dir: bool, inode_usage: u64, subtree_disk_usage: Option
 /// it holds nothing, so calling it sparse or inline would be wrong.
 fn is_zero_block_file(is_dir: bool, blocks: u64, apparent_size: u64) -> bool {
     !is_dir && blocks == 0 && apparent_size > 0
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PreviewMetadata {
+    pub mode_octal: u32,
+    pub mode_str: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub cow_sharing: Option<(u64, u64)>,
+}
+
+/// Only the live fields shown next to a scanned leaf. No mount table,
+/// filesystem statistics, timestamp formatting or path classification.
+pub(crate) fn preview_metadata(path: &Path, cow: bool) -> Option<PreviewMetadata> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    Some(PreviewMetadata {
+        mode_octal: meta.mode() & 0o7777,
+        mode_str: format_mode(meta.mode(), meta.is_dir(), meta.is_symlink()),
+        uid: meta.uid(),
+        gid: meta.gid(),
+        cow_sharing: file_sharing(path, &meta, cow),
+    })
+}
+
+fn file_sharing(path: &Path, meta: &fs::Metadata, cow: bool) -> Option<(u64, u64)> {
+    // symlink_metadata excludes symlinks, sockets and FIFOs from regular files.
+    if cow && meta.is_file() {
+        super::btrfs::extent_sharing(path)
+            .ok()
+            .filter(|_| super::btrfs::is_btrfs(path))
+    } else {
+        None
+    }
 }
 
 /// `subtree_disk_usage` is the scanned total for a directory, or `None` when
@@ -236,6 +274,7 @@ pub fn get_detailed_item_info(
 
     let fs_info = query_fs_info(path);
     let ghost_kind = classify_path(path);
+    let (delete_safety, safety_reason) = classify_safety_with_reason(path, ghost_kind);
     // One ioctl on the selected file only (never during scans): failures,
     // non-files, and symlinks simply omit the CoW line. The query itself is
     // harmless on any FIEMAP filesystem, so it runs unconditionally here
@@ -245,13 +284,7 @@ pub fn get_detailed_item_info(
     // hang the UI thread (a writer-less FIFO blocks `File::open` forever).
     // Symlinks resolve to their target's extents, which would mislabel a
     // SYMLINK entry with another file's sharing.
-    let cow_sharing = if cow && meta.is_file() && !is_symlink {
-        super::btrfs::extent_sharing(path)
-            .ok()
-            .filter(|_| super::btrfs::is_btrfs(path))
-    } else {
-        None
-    };
+    let cow_sharing = file_sharing(path, &meta, cow);
 
     Some(DetailedItemInfo {
         name: path
@@ -269,6 +302,7 @@ pub fn get_detailed_item_info(
         blocks_512: meta.blocks(),
         dev,
         ino,
+        nlink: meta.nlink(),
         mode_octal,
         mode_str,
         uid,
@@ -276,7 +310,9 @@ pub fn get_detailed_item_info(
         modified_str,
         fs_info,
         ghost_kind,
-        delete_safety: classify_safety(path, ghost_kind),
+        delete_safety,
+        safety_reason,
+        safe_reclaimable_bytes: None,
         cow_sharing,
     })
 }

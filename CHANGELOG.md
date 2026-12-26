@@ -17,6 +17,26 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ### Added
 
+- Opt-in mouse support (`--mouse`; default off so terminal drag
+  selection stays unmodified). Scroll wheel moves the cursor, single left-click selects a row inside
+  the tracked table `Rect`, and double left-click enters directories; mouse capture is guarded by
+  `TerminalSetupGuard` and panic hook teardown, and single clicks never trigger destructive actions.
+- In-memory file-type / extension breakdown modal (`e` / `E` key; `Tab` toggles current folder vs
+  whole scan, `A` toggles disk vs apparent size, caps rows with an `Other (N types)` bucket) and
+  text-only `ghostdu --types [PATH]` CLI flag (also works with `--import`, keeping
+  `schema_version: 1` CLI JSON unchanged). Reports flag partial scans and skip special files.
+  Older snapshots without file kinds show entry counts.
+- Toggleable right-hand preview pane (`v` key, default off, auto-hidden below `110` columns) in
+  the Explorer view. Directories show the top 8 entries from memory sorted by active size mode
+  with mini bars, percentages, and safety dots; files show disk/apparent size, age, mode/owner,
+  `SafetyReason`, and optional Btrfs `cow_sharing`. Live metadata loads in the background
+  only for visible file previews. Imported snapshots never request it.
+- `Reason:` line and `Safe Reclaim:` breakdown note in the `i` Item Info modal explaining the
+  exact rule behind each `DeleteSafety` tier (shared with `classify_safety` via
+  `classify_safety_with_reason`), why multiply-linked files report `0 B` reclaimable, and that
+  directory `🟢 Safe` totals sum uniquely-linked `SAFE` payload bytes (excluding directory inode
+  blocks and hardlinks). `schema_version: 1` CLI output and `FileEntry` size (`128` B) are
+  unchanged.
 - Opt-in on-demand `b` / `B` Btrfs summary modal in the TUI querying subvolume qgroups and
   filesystem-wide extent-tree accounting in a background thread (never run on startup or scan;
   degrades explicitly on non-Btrfs, unprivileged, disabled-quota, or imported views).
@@ -25,6 +45,12 @@ request as the change (and keep the local developer QA checklist in sync).
   failing with exit code `2` on malformed globs. Parent directories matched by an exclude rule are
   pruned immediately (matching `.gitignore` semantics: use `--exclude 'dir/*' --exclude '!dir/keep'`
   to re-include descendants).
+
+### Fixed
+
+- Widened the 2-column Help modal (`?`) from 72 to 78 columns (matching the Btrfs modal) and
+  tightened shortcut copy so every row fits cleanly without clipping at `72×24`, `80×24`, and wider
+  terminals.
 
 ---
 

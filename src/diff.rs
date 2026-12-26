@@ -9,9 +9,9 @@ use crate::fs::entry::{
     DeleteSafety, EntryName, EnvelopeField, FileEntry, GhostKind, NodeField, PathCursor,
     ENV_FORMAT_VERSION, ENV_ROOT, ENV_TOOL_VERSION, EXPORT_FORMAT_VERSION, NODE_CHILDREN,
     NODE_DELETE_SAFETY, NODE_DEV, NODE_DISK_USAGE, NODE_GHOST_KIND, NODE_HAS_ERR, NODE_INO,
-    NODE_IS_COMPLETE, NODE_IS_DIR, NODE_IS_SYMLINK, NODE_ITEMS_COUNT, NODE_MTIME_SECS, NODE_NAME,
-    NODE_OWN_MTIME_SECS, NODE_PATH, NODE_RECLAIMABLE, NODE_SAFE_ITEMS, NODE_SAFE_RECLAIMABLE,
-    NODE_SIZE, REQUIRED_ENV_FIELDS, REQUIRED_NODE_FIELDS,
+    NODE_IS_COMPLETE, NODE_IS_DIR, NODE_IS_REGULAR, NODE_IS_SYMLINK, NODE_ITEMS_COUNT,
+    NODE_MTIME_SECS, NODE_NAME, NODE_OWN_MTIME_SECS, NODE_PATH, NODE_RECLAIMABLE, NODE_SAFE_ITEMS,
+    NODE_SAFE_RECLAIMABLE, NODE_SIZE, REQUIRED_ENV_FIELDS, REQUIRED_NODE_FIELDS,
 };
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::collections::HashMap;
@@ -389,6 +389,10 @@ impl<'de, 'a, F: FnMut(PathBuf, u64, bool)> Visitor<'de> for NodeSeed<'a, F> {
                 }
                 NodeField::IsSymlink => {
                     mark_field(&mut seen, NODE_IS_SYMLINK, "is_symlink")?;
+                    let _: bool = map.next_value()?;
+                }
+                NodeField::IsRegular => {
+                    mark_field(&mut seen, NODE_IS_REGULAR, "is_regular")?;
                     let _: bool = map.next_value()?;
                 }
                 NodeField::Dev => {

@@ -98,6 +98,7 @@ fn build_file_entry(name: EntryName, path: &Path, meta: &fs::Metadata) -> FileEn
         ghost_kind,
         delete_safety,
     );
+    file_node.is_regular = Some(meta.is_file());
     let file_mtime = mtime_secs(meta);
     file_node.mtime_secs = file_mtime;
     file_node.own_mtime_secs = file_mtime;
@@ -1679,7 +1680,9 @@ mod race_tests {
             std::fs::write(big.join(format!("f{i}")), "x").unwrap();
         }
         let mid_stop = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = crossbeam_channel::unbounded();
+        // Rendezvous on the first progress event so a delayed receiver cannot
+        // let the entire scan finish with the cancellation still queued.
+        let (tx, rx) = crossbeam_channel::bounded(0);
         let stop_trigger = mid_stop.clone();
         let canceler = std::thread::spawn(move || {
             let _ = rx.recv();

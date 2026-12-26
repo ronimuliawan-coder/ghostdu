@@ -331,6 +331,10 @@ pub struct FileEntry {
     pub safe_items: usize,     // Precomputed recursive safe items count
     pub is_dir: bool,
     pub is_symlink: bool,
+    /// File kind for leaf reports. Older snapshots cannot distinguish regular
+    /// files from sockets, devices and FIFOs without touching the live path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) is_regular: Option<bool>,
     pub dev: u64,
     pub ino: u64,
     pub ghost_kind: GhostKind,
@@ -456,6 +460,7 @@ impl FileEntry {
             safe_items,
             is_dir: false,
             is_symlink,
+            is_regular: Some(!is_symlink),
             dev,
             ino,
             ghost_kind,
@@ -486,6 +491,7 @@ impl FileEntry {
             safe_items: 0,
             is_dir: true,
             is_symlink: false,
+            is_regular: None,
             dev,
             ino,
             ghost_kind,
@@ -683,6 +689,7 @@ pub(crate) enum NodeField {
     SafeItems,
     IsDir,
     IsSymlink,
+    IsRegular,
     Dev,
     Ino,
     GhostKind,
@@ -725,6 +732,7 @@ pub(crate) const NODE_CHILDREN: u32 = 1 << 15;
 pub(crate) const NODE_IS_COMPLETE: u32 = 1 << 16;
 pub(crate) const NODE_MTIME_SECS: u32 = 1 << 17;
 pub(crate) const NODE_OWN_MTIME_SECS: u32 = 1 << 18;
+pub(crate) const NODE_IS_REGULAR: u32 = 1 << 19;
 
 pub(crate) const REQUIRED_NODE_FIELDS: &[(u32, &str)] = &[
     (NODE_NAME, "name"),
@@ -802,7 +810,8 @@ impl Serialize for ExportNode<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let lossy = self.path.to_string_lossy();
-        let mut st = serializer.serialize_struct("FileEntry", 19)?;
+        let fields = 19 + usize::from(self.entry.is_regular.is_some());
+        let mut st = serializer.serialize_struct("FileEntry", fields)?;
         st.serialize_field("name", &self.entry.name)?;
         st.serialize_field("path", lossy.as_ref())?;
         st.serialize_field("size", &self.entry.size)?;
@@ -813,6 +822,9 @@ impl Serialize for ExportNode<'_> {
         st.serialize_field("safe_items", &self.entry.safe_items)?;
         st.serialize_field("is_dir", &self.entry.is_dir)?;
         st.serialize_field("is_symlink", &self.entry.is_symlink)?;
+        if let Some(regular) = self.entry.is_regular {
+            st.serialize_field("is_regular", &regular)?;
+        }
         st.serialize_field("dev", &self.entry.dev)?;
         st.serialize_field("ino", &self.entry.ino)?;
         st.serialize_field("ghost_kind", &self.entry.ghost_kind)?;
@@ -982,6 +994,7 @@ impl<'de> Visitor<'de> for ExportNodeSeed<'_> {
         let mut safe_items = None;
         let mut is_dir = None;
         let mut is_symlink = None;
+        let mut is_regular = None;
         let mut dev = None;
         let mut ino = None;
         let mut ghost_kind = None;
@@ -1055,6 +1068,10 @@ impl<'de> Visitor<'de> for ExportNodeSeed<'_> {
                 NodeField::IsSymlink => {
                     mark_field(&mut seen, NODE_IS_SYMLINK, "is_symlink")?;
                     is_symlink = Some(map.next_value()?);
+                }
+                NodeField::IsRegular => {
+                    mark_field(&mut seen, NODE_IS_REGULAR, "is_regular")?;
+                    is_regular = Some(map.next_value()?);
                 }
                 NodeField::Dev => {
                     mark_field(&mut seen, NODE_DEV, "dev")?;
@@ -1144,6 +1161,7 @@ impl<'de> Visitor<'de> for ExportNodeSeed<'_> {
         entry.safe_items = safe_items.unwrap();
         entry.is_dir = is_dir.unwrap();
         entry.is_symlink = is_symlink.unwrap();
+        entry.is_regular = is_regular;
         entry.has_err = has_err.unwrap();
         entry.is_complete = is_complete.unwrap_or(false);
         entry.mtime_secs = mtime_secs.unwrap_or(0);
