@@ -315,6 +315,8 @@ impl<'de> Deserialize<'de> for EntryName {
     }
 }
 
+const RULE_RECHECK: u8 = 1 << 3;
+const CONTAINS_RECHECK: u8 = 1 << 4;
 const SCAN_OWN_INCOMPLETE: u8 = 1 << 0;
 const SCAN_OWN_HAS_EXCLUDED: u8 = 1 << 1;
 const SCAN_HAS_EXCLUDED_DESCENDANT: u8 = 1 << 2;
@@ -530,6 +532,27 @@ impl FileEntry {
     }
 
     #[inline]
+    pub(crate) fn restrict_cleanup(&mut self) {
+        self.set_scan_flag(RULE_RECHECK, true);
+    }
+
+    pub(crate) fn rule_recheck(&self) -> bool {
+        self.scan_flags & RULE_RECHECK != 0
+    }
+
+    pub(crate) fn contains_recheck(&self) -> bool {
+        self.scan_flags & CONTAINS_RECHECK != 0
+    }
+
+    pub(crate) fn refresh_rule_flags(&mut self) {
+        self.set_scan_flag(
+            CONTAINS_RECHECK,
+            self.children
+                .iter()
+                .any(|c| c.rule_recheck() || c.contains_recheck()),
+        );
+    }
+
     fn set_scan_flag(&mut self, mask: u8, value: bool) {
         if value {
             self.scan_flags |= mask;
@@ -548,7 +571,7 @@ impl FileEntry {
 
     #[inline]
     pub fn safe_reclaimable_bytes(&self) -> u64 {
-        if self.delete_safety == DeleteSafety::Safe {
+        if self.delete_safety == DeleteSafety::Safe && !self.contains_recheck() {
             self.reclaimable
         } else {
             self.safe_reclaimable
@@ -557,7 +580,7 @@ impl FileEntry {
 
     #[inline]
     pub fn safe_items_count(&self) -> usize {
-        if self.delete_safety == DeleteSafety::Safe && self.is_dir {
+        if self.delete_safety == DeleteSafety::Safe && self.is_dir && !self.contains_recheck() {
             1
         } else {
             self.safe_items

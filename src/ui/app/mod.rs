@@ -45,6 +45,7 @@ pub enum ActiveView {
 /// on a background thread so startup and normal scans pay zero cost.
 #[derive(Debug, Clone)]
 pub struct BtrfsSummary {
+    pub holders: Result<Vec<crate::fs::btrfs::BtrfsSnapshotHolder>, String>,
     pub target: PathBuf,
     pub loading: bool,
     pub note: Option<String>,
@@ -55,6 +56,7 @@ pub struct BtrfsSummary {
 impl BtrfsSummary {
     pub fn loading(target: PathBuf) -> Self {
         Self {
+            holders: Ok(Vec::new()),
             target,
             loading: true,
             note: None,
@@ -69,6 +71,7 @@ impl BtrfsSummary {
         extents: Result<crate::fs::btrfs::ExtentReport, String>,
     ) -> Self {
         Self {
+            holders: Ok(Vec::new()),
             target,
             loading: false,
             note: None,
@@ -95,7 +98,11 @@ fn spawn_btrfs_query(
         let _guard = ResetInFlight(in_flight);
         let qgroups = crate::fs::btrfs::query_btrfs_qgroups(&target).map_err(|e| e.to_string());
         let extents = crate::fs::btrfs::query_btrfs_extents(&target).map_err(|e| e.to_string());
-        let _ = tx.send((seq, BtrfsSummary::from_results(target, qgroups, extents)));
+        let holders = crate::fs::btrfs::snapshot_holders(&target, qgroups.as_ref().ok())
+            .map_err(|e| e.to_string());
+        let mut summary = BtrfsSummary::from_results(target, qgroups, extents);
+        summary.holders = holders;
+        let _ = tx.send((seq, summary));
     });
 }
 
@@ -248,16 +255,16 @@ mod tracked_root {
     /// Read-only wrapper around the root `FileEntry` that forces mutations
     /// through `&mut App` accessors so derived UI caches stay coherent.
     #[derive(Debug, Clone)]
-    pub struct TrackedRoot(FileEntry);
+    pub struct TrackedRoot(std::sync::Arc<FileEntry>);
 
     impl TrackedRoot {
         pub(super) fn new(entry: FileEntry) -> Self {
-            Self(entry)
+            Self(std::sync::Arc::new(entry))
         }
 
         pub(super) fn as_mut(&mut self, tree_epoch: &mut u64) -> &mut FileEntry {
             *tree_epoch = tree_epoch.wrapping_add(1);
-            &mut self.0
+            std::sync::Arc::make_mut(&mut self.0)
         }
     }
 
@@ -341,6 +348,7 @@ pub struct App {
     pub docker_info: DockerDiskInfo,
     pub deleted_open_files: Vec<DeletedOpenFile>,
     pub hidden_hogs: Vec<crate::ghost::HiddenHogEntry>,
+    pub(crate) hogs_rx: Option<crossbeam_channel::Receiver<Vec<crate::ghost::HiddenHogEntry>>>,
     pub ghost_tab_index: usize, // 0 = Docker, 1 = Deleted-Open Files, 2 = System Hogs
     pub ghost_cursor_index: usize,
     pub top_files: Vec<TopFile>,
@@ -373,6 +381,7 @@ pub struct App {
     /// Custom `[[rules]]` loaded from `config.toml` (never downgrade `System`).
     pub config_rules: Vec<crate::config::CustomSafetyRule>,
     /// Entries loaded lazily for the `U` Trash Browser modal.
+    pub trash_incomplete: bool,
     pub trash_entries: Vec<crate::ops::TrashEntry>,
     pub trash_cursor: usize,
     pub trash_scroll: Cell<usize>,
@@ -394,6 +403,7 @@ pub struct App {
     dupes_tx: crossbeam_channel::Sender<(u64, crate::ops::DuplicateReport)>,
     dupes_rx: crossbeam_channel::Receiver<(u64, crate::ops::DuplicateReport)>,
     dupes_seq: u64,
+    dupes_epoch: u64,
     dupes_in_flight: Arc<AtomicBool>,
     dupes_cancel: Arc<AtomicBool>,
     pub dupes_candidates: Arc<std::sync::atomic::AtomicUsize>,
@@ -558,6 +568,7 @@ impl App {
             docker_info: DockerDiskInfo::default(),
             deleted_open_files: Vec::new(),
             hidden_hogs: Vec::new(),
+            hogs_rx: None,
             ghost_tab_index: 0,
             ghost_cursor_index: 0,
             top_files: Vec::new(),
@@ -577,6 +588,7 @@ impl App {
             types_scope_global: false,
             stale_days: crate::ops::DEFAULT_STALE_DAYS,
             config_rules: Vec::new(),
+            trash_incomplete: false,
             trash_entries: Vec::new(),
             trash_cursor: 0,
             trash_scroll: Cell::new(0),
@@ -593,6 +605,7 @@ impl App {
             dupes_tx,
             dupes_rx,
             dupes_seq: 0,
+            dupes_epoch: 0,
             dupes_in_flight: Arc::new(AtomicBool::new(false)),
             dupes_cancel: Arc::new(AtomicBool::new(false)),
             dupes_candidates: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -743,7 +756,9 @@ impl App {
         }
         self.previous_view = self.active_view;
         self.active_view = ActiveView::DupesModal;
-        if self.dupes_report.is_none() && !self.dupes_loading {
+        if (self.dupes_epoch != self.tree_epoch || self.dupes_report.is_none())
+            && !self.dupes_loading
+        {
             self.start_dupes_scan();
         }
     }
@@ -764,6 +779,8 @@ impl App {
         self.dupes_seq = self.dupes_seq.wrapping_add(1);
         let seq = self.dupes_seq;
         self.dupes_loading = true;
+        self.dupes_epoch = self.tree_epoch;
+        self.dupes_report = None;
         self.dupes_confirm_all = false;
         self.dupes_cursor = 0;
         self.dupes_scroll.set(0);
@@ -772,7 +789,7 @@ impl App {
         let cancel = Arc::new(AtomicBool::new(false));
         self.dupes_cancel = Arc::clone(&cancel);
         let root_path = self.root_path.clone();
-        let root_entry = (*self.root_entry).clone();
+        let root_entry = self.root_entry.clone();
         let min_bytes = self.dupes_min_bytes;
         let has_btrfs = self.dupes_has_btrfs_warning();
         let tx = self.dupes_tx.clone();
@@ -817,6 +834,15 @@ impl App {
         while let Ok((seq, report)) = self.dupes_rx.try_recv() {
             if seq == self.dupes_seq {
                 self.dupes_loading = false;
+                if report.cancelled
+                    || self.dupes_cancel.load(Ordering::Acquire)
+                    || self.dupes_epoch != self.tree_epoch
+                {
+                    self.dupes_report = None;
+                    self.set_status("Duplicate scan cancelled or outdated. Press r to rescan");
+                    updated = true;
+                    continue;
+                }
                 let count = report.groups.len();
                 self.dupes_report = Some(report);
                 self.dupes_cursor = 0;
@@ -869,12 +895,12 @@ impl App {
         let Some(ref report) = self.dupes_report else {
             return;
         };
-        let selected: Vec<crate::ops::DuplicateFile> = report
+        if !report
             .groups
             .iter()
-            .flat_map(|g| g.files.iter().filter(|f| f.selected).cloned())
-            .collect();
-        if selected.is_empty() {
+            .flat_map(|g| &g.files)
+            .any(|f| f.selected)
+        {
             self.set_status("Select duplicate copies with Space or 'a' first");
             return;
         }
@@ -884,8 +910,27 @@ impl App {
             return;
         }
         self.dupes_confirm_all = false;
-        let res = crate::ops::trash_duplicate_files(&selected);
+        if self.dupes_loading || self.dupes_epoch != self.tree_epoch {
+            self.dupes_report = None;
+            self.set_status("Duplicate files changed. Press r to rescan before moving copies");
+            return;
+        }
+        let res = crate::ops::trash_duplicate_files(&report.groups, confirmed_all);
+        if !res.failed.is_empty() {
+            self.dupes_report = None;
+        }
         let moved: std::collections::HashSet<PathBuf> = res.succeeded.iter().cloned().collect();
+        if !moved.is_empty() {
+            let current = self.current_path();
+            for path in &moved {
+                self.selected_paths.remove(path);
+                self.selected_identities.remove(path);
+            }
+            self.apply_tree_updates(moved.iter().cloned().map(|p| (p, None)).collect());
+            self.navigate_to_path(&current);
+            self.refresh_fs_info();
+            self.dupes_epoch = self.tree_epoch;
+        }
         if let Some(report) = self.dupes_report.as_mut() {
             for group in &mut report.groups {
                 group.files.retain(|f| !moved.contains(&f.path));
@@ -917,7 +962,9 @@ impl App {
     }
 
     pub fn refresh_trash_entries(&mut self) {
-        self.trash_entries = crate::ops::list_trash_entries();
+        let listing = crate::ops::list_trash_entries();
+        self.trash_entries = listing.entries;
+        self.trash_incomplete = listing.incomplete;
         self.trash_confirm_delete = false;
         self.trash_cursor = self
             .trash_cursor
@@ -929,8 +976,12 @@ impl App {
             return;
         };
         match crate::ops::restore_trash_entry(&entry) {
-            Ok(dest) => {
-                self.set_status(format!("Restored {}", dest.display()));
+            Ok(warning) => {
+                self.set_status(format!(
+                    "Restored {}{}",
+                    entry.original_path.display(),
+                    warning.map_or_else(String::new, |e| format!(" (cleanup warning: {e})"))
+                ));
                 self.refresh_trash_entries();
             }
             Err(err) => self.set_status(format!("Restore failed: {err}")),
@@ -943,8 +994,12 @@ impl App {
             return;
         };
         match crate::ops::delete_trash_entry_permanently(&entry) {
-            Ok(()) => {
-                self.set_status(format!("Permanently deleted {}", entry.entry_name));
+            Ok(warning) => {
+                self.set_status(format!(
+                    "Permanently deleted {}{}",
+                    entry.entry_name,
+                    warning.map_or_else(String::new, |e| format!(" (cleanup warning: {e})"))
+                ));
                 self.refresh_trash_entries();
             }
             Err(err) => {
@@ -983,6 +1038,7 @@ impl App {
         if self.imported {
             self.btrfs_seq = self.btrfs_seq.wrapping_add(1);
             self.btrfs_summary = Some(BtrfsSummary {
+                holders: Ok(Vec::new()),
                 target,
                 loading: false,
                 note: Some("Imported snapshot — live Btrfs queries are unavailable.".to_string()),
@@ -1035,18 +1091,44 @@ impl App {
         }
     }
 
-    /// Refresh Docker, deleted-open ghost files, and Linux hidden hogs info
+    pub(crate) fn start_hog_scan(&mut self) {
+        if self.hogs_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.hogs_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::ghost::scan_linux_hidden_hogs());
+        });
+    }
+
+    pub fn poll_hogs(&mut self) -> bool {
+        let Some(rx) = &self.hogs_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(entries) => self.hidden_hogs = entries,
+            Err(crossbeam_channel::TryRecvError::Empty) => return false,
+            Err(_) => self.set_status("Could not inspect system hogs"),
+        }
+        self.hogs_rx = None;
+        true
+    }
+
+    /// Refresh Docker and deleted-open files. System hogs are queried only on tab 3.
     pub fn refresh_ghost_info(&mut self) {
         self.ghost_loaded = true;
         self.docker_info = fetch_docker_disk_info();
         self.deleted_open_files = scan_deleted_open_files();
-        self.hidden_hogs = crate::ghost::scan_linux_hidden_hogs();
         self.set_status("Refreshed Docker & Ghost files data");
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
         self.status_seq = self.status_seq.wrapping_add(1);
-        self.status_message = Some((msg.into(), std::time::Instant::now()));
+        self.status_message = Some((
+            crate::fs::entry::sanitize_control_chars(&msg.into()).into_owned(),
+            std::time::Instant::now(),
+        ));
     }
 
     pub fn current_status(&self) -> Option<&str> {

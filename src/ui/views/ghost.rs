@@ -268,7 +268,11 @@ fn render_hogs_tab(f: &mut Frame, app: &App, area: Rect) {
     if app.hidden_hogs.is_empty() {
         let p = Paragraph::new(vec![
             Line::from(Span::styled(
-                "No Linux hidden-hog data loaded yet.",
+                if app.hogs_rx.is_some() {
+                    "Inspecting system hogs…"
+                } else {
+                    "No Linux hidden-hog data loaded yet."
+                },
                 Style::default().fg(Color::DarkGray),
             )),
             Line::from(Span::styled(

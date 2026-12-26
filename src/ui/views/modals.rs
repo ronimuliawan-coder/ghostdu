@@ -129,13 +129,13 @@ pub(super) fn render_confirm_modal(f: &mut Frame, app: &App, screen: Rect) {
 
                 if app.action_has_recheck {
                     infos.push(Line::from(Span::styled(
-                        "🟡 CAUTION: Targets include dependencies, models, or VM images.",
+                        "🟡 CAUTION: Selection includes user data or items requiring review.",
                         Style::default()
                             .fg(Color::LightYellow)
                             .add_modifier(Modifier::BOLD),
                     )));
                     infos.push(Line::from(Span::styled(
-                        "   These can be regenerated, but will take bandwidth or time to restore.",
+                        "   Check each target before moving it to Trash.",
                         Style::default().fg(Color::DarkGray),
                     )));
                 } else {
@@ -199,13 +199,13 @@ pub(super) fn render_confirm_modal(f: &mut Frame, app: &App, screen: Rect) {
 
                 if app.action_has_recheck {
                     infos.push(Line::from(Span::styled(
-                        "🟡 CAUTION: Targets include dependencies, models, or VM images.",
+                        "🟡 CAUTION: Selection includes user data or items requiring review.",
                         Style::default()
                             .fg(Color::LightYellow)
                             .add_modifier(Modifier::BOLD),
                     )));
                     infos.push(Line::from(Span::styled(
-                        "   These will require redownload or rebuilding if deleted.",
+                        "   Check each target. Some data may be irreplaceable.",
                         Style::default().fg(Color::DarkGray),
                     )));
                 } else {
@@ -1145,9 +1145,18 @@ pub(super) fn render_btrfs_modal(f: &mut Frame, app: &App, screen: Rect) {
             }
         }
 
-        let qg_ok = summary.qgroups.as_ref().and_then(|r| r.as_ref().ok());
-        let holders = crate::fs::btrfs::collect_btrfs_snapshot_holders(&app.btrfs_subvols, qg_ok);
-        let snap_holders: Vec<_> = holders.into_iter().filter(|h| h.is_snapshot_like).collect();
+        if let Err(e) = &summary.holders {
+            lines.push(Line::from(format!(
+                "Snapshot mounts unavailable: {}",
+                sanitize_control_chars(e)
+            )));
+        }
+        let snap_holders: Vec<_> = summary
+            .holders
+            .iter()
+            .flatten()
+            .filter(|h| h.is_snapshot_like)
+            .collect();
         if !snap_holders.is_empty() {
             lines.push(Line::from(Span::styled(
                 "Snapshots (read-only):",
@@ -1336,9 +1345,12 @@ pub(super) fn render_trash_modal(f: &mut Frame, app: &App, screen: Rect) {
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),
     ))];
-    lines.push(Line::from(""));
-
-    if app.trash_entries.is_empty() {
+    lines.push(Line::from(if app.trash_incomplete {
+        "  Partial listing — some entries were inaccessible or invalid."
+    } else {
+        ""
+    }));
+    if app.trash_entries.is_empty() && !app.trash_incomplete {
         lines.push(Line::from(Span::styled(
             "  Trash is empty.",
             Style::default().fg(Color::DarkGray),
@@ -1361,7 +1373,10 @@ pub(super) fn render_trash_modal(f: &mut Frame, app: &App, screen: Rect) {
             let row = format!(
                 "{marker}{:>8}  {}  {} {}",
                 format_size(entry.size),
-                entry.deletion_date.chars().take(10).collect::<String>(),
+                sanitize_control_chars(&entry.deletion_date)
+                    .chars()
+                    .take(10)
+                    .collect::<String>(),
                 truncate_path(&orig, max_line.saturating_sub(34).max(10)),
                 tag,
             );
@@ -1449,6 +1464,12 @@ pub(super) fn render_dupes_modal(f: &mut Frame, app: &App, screen: Rect) {
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         )));
+        if report.skipped > 0 || !app.root_entry.is_complete {
+            lines.push(Line::from(format!(
+                "Partial scan — {} files skipped during hashing",
+                report.skipped
+            )));
+        }
         if report.has_btrfs_warning {
             lines.push(Line::from(Span::styled(
                 "Note: Btrfs reflinks/snapshots may share extents (deleting may free 0 B).",
@@ -1481,11 +1502,13 @@ pub(super) fn render_dupes_modal(f: &mut Frame, app: &App, screen: Rect) {
                 let marker = if idx == app.dupes_cursor { "▶" } else { " " };
                 let box_ch = if file.selected { "[x]" } else { "[ ]" };
                 let p = sanitize_control_chars(&file.path.to_string_lossy()).into_owned();
-                let line = format!(
-                    "{marker} {box_ch} {:>8}  {digest_hex}  {}",
-                    format_size(*size),
-                    truncate_path(&p, max_line.saturating_sub(26).max(10))
+                let prefix = format!(
+                    "{marker} {box_ch} {:>8}  {digest_hex}  ",
+                    format_size(*size)
                 );
+                let remaining =
+                    max_line.saturating_sub(unicode_width::UnicodeWidthStr::width(prefix.as_str()));
+                let line = format!("{prefix}{}", truncate_path(&p, remaining));
                 let style = if idx == app.dupes_cursor {
                     Style::default()
                         .bg(Color::DarkGray)

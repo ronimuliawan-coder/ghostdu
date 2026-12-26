@@ -1,6 +1,6 @@
 use crate::fs::entry::{format_size, sanitize_control_chars, FileEntry};
 use crate::ops::plan::TrashPlanItem;
-use crate::ops::trash::{move_verified_to_trash, TrashResult};
+use crate::ops::trash::{move_verified_checked, TrashResult};
 use rustix::fs::{openat2, Mode, OFlags, ResolveFlags, CWD};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -154,6 +154,7 @@ pub struct DuplicateFile {
     pub dev: u64,
     pub ino: u64,
     pub selected: bool,
+    pub(crate) stamp: Option<super::FileStamp>,
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +186,7 @@ pub struct DuplicateReport {
     pub files_considered: usize,
     pub files_hashed: usize,
     pub cancelled: bool,
+    pub skipped: usize,
     pub has_btrfs_warning: bool,
 }
 
@@ -210,20 +212,37 @@ pub fn selected_groups_losing_all_copies(groups: &[DuplicateGroup]) -> usize {
         .count()
 }
 
-/// Re-verifies every selected duplicate file against its scanned `(dev, ino)`
-/// and moves it to FreeDesktop Trash via `move_verified_to_trash`.
-pub fn trash_duplicate_files(targets: &[DuplicateFile]) -> TrashResult {
-    let items: Vec<TrashPlanItem> = targets
-        .iter()
-        .map(|f| TrashPlanItem {
-            path: f.path.clone(),
-            dev: f.dev,
-            ino: f.ino,
-            is_dir: false,
-            is_symlink: false,
-        })
-        .collect();
-    move_verified_to_trash(&items)
+/// Keep an unchanged live survivor for each selected file unless the user
+/// explicitly confirmed removing every copy in that group.
+pub fn trash_duplicate_files(groups: &[DuplicateGroup], confirmed_all: bool) -> TrashResult {
+    let mut checks = HashMap::new();
+    let mut items = Vec::new();
+    for group in groups {
+        let survivor = group.files.iter().find(|f| !f.selected);
+        for f in group.files.iter().filter(|f| f.selected) {
+            checks.insert(f.path.as_path(), (f.stamp, survivor));
+            items.push(TrashPlanItem {
+                path: f.path.clone(),
+                dev: f.dev,
+                ino: f.ino,
+                is_dir: false,
+                is_symlink: false,
+            });
+        }
+    }
+    move_verified_checked(&items, |path, target| {
+        let (expected, survivor) = checks[path];
+        let live = survivor.map_or(confirmed_all, |f| {
+            open_regular_nofollow_nonblock(&f.path, f.size, f.dev, f.ino)
+                .and_then(|file| file.metadata())
+                .is_ok_and(|m| f.stamp == Some(super::FileStamp::from_meta(&m)))
+        });
+        (live && expected == Some(super::FileStamp::from_meta(&target.metadata()?)))
+            .then_some(())
+            .ok_or(io::Error::other(
+                "Duplicate files changed. Press r to rescan before moving copies",
+            ))
+    })
 }
 
 fn open_regular_nofollow_nonblock(
@@ -288,17 +307,30 @@ fn partial_hash(file: &mut File, size: u64, buf: &mut [u8]) -> io::Result<[u8; 3
     Ok(hasher.finalize())
 }
 
-fn full_hash(file: &mut File, cancel: &AtomicBool, buf: &mut [u8]) -> io::Result<Option<[u8; 32]>> {
+fn full_hash(
+    file: &mut File,
+    expected: u64,
+    cancel: &AtomicBool,
+    buf: &mut [u8],
+) -> io::Result<Option<([u8; 32], super::FileStamp)>> {
+    let before = super::FileStamp::from_meta(&file.metadata()?);
+    let mut remaining = expected;
     file.seek(SeekFrom::Start(0))?;
     let mut hasher = Sha256::new();
     loop {
         if cancel.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let n = file.read(buf)?;
-        if n == 0 {
-            return Ok(Some(hasher.finalize()));
+        if remaining == 0 {
+            if before.len != expected || before != super::FileStamp::from_meta(&file.metadata()?) {
+                return Err(io::Error::other("File changed during hashing"));
+            }
+            return Ok(Some((hasher.finalize(), before)));
         }
+        let want = remaining.min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..want])?;
+        let n = want;
+        remaining -= n as u64;
         hasher.update(&buf[..n]);
     }
 }
@@ -323,10 +355,20 @@ pub fn find_duplicates(
     let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
 
     // Stage 1: iterative in-memory collection (skips dirs, symlinks, and hardlink aliases).
+    let trash = super::trash::data_home_path().ok().map(|p| p.join("Trash"));
     let mut stack: Vec<(PathBuf, &FileEntry)> = vec![(root_path.to_path_buf(), root_entry)];
     while let Some((dir_path, entry)) = stack.pop() {
+        if entry.ghost_kind == crate::fs::entry::GhostKind::Trash
+            || trash.as_ref().is_some_and(|p| dir_path.starts_with(p))
+        {
+            continue;
+        }
         for child in &entry.children {
-            if child.is_symlink {
+            if cancel.load(Ordering::Acquire) {
+                report.cancelled = true;
+                return report;
+            }
+            if child.is_symlink || child.ghost_kind == crate::fs::entry::GhostKind::Trash {
                 continue;
             }
             let child_path = dir_path.join(child.name.as_os_str());
@@ -347,6 +389,7 @@ pub fn find_duplicates(
                 dev: child.dev,
                 ino: child.ino,
                 selected: false,
+                stamp: None,
             });
         }
     }
@@ -369,9 +412,12 @@ pub fn find_duplicates(
             let Ok(mut file) =
                 open_regular_nofollow_nonblock(&file_rec.path, size, file_rec.dev, file_rec.ino)
             else {
+                report.skipped += 1;
                 continue;
             };
-            if let Ok(digest) = partial_hash(&mut file, size, &mut buf) {
+            let digest = partial_hash(&mut file, size, &mut buf);
+            report.skipped += usize::from(digest.is_err());
+            if let Ok(digest) = digest {
                 report.files_hashed += 1;
                 if let Some(cb) = progress {
                     cb(DuplicateProgress {
@@ -394,17 +440,20 @@ pub fn find_duplicates(
             let Ok(mut file) =
                 open_regular_nofollow_nonblock(&file_rec.path, size, file_rec.dev, file_rec.ino)
             else {
+                report.skipped += 1;
                 continue;
             };
-            match full_hash(&mut file, cancel, &mut buf) {
-                Ok(Some(digest)) => {
+            let hash = full_hash(&mut file, size, cancel, &mut buf);
+            report.skipped += usize::from(hash.is_err());
+            if let Ok(hash) = hash {
+                if let Some((digest, stamp)) = hash {
+                    let mut file_rec = file_rec;
+                    file_rec.stamp = Some(stamp);
                     by_full.entry((size, digest)).or_default().push(file_rec);
-                }
-                Ok(None) => {
+                } else {
                     report.cancelled = true;
                     return report;
                 }
-                Err(_) => {}
             }
         }
     }
@@ -442,6 +491,12 @@ pub fn format_duplicates_report(
         sanitize_control_chars(&root_lossy),
         format_size(min_bytes)
     );
+    if report.skipped > 0 {
+        out.push_str(&format!(
+            "Partial results: {} files changed or could not be read.\n",
+            report.skipped
+        ));
+    }
     if report.has_btrfs_warning {
         out.push_str(
             "Note: Btrfs reflinks/snapshots may share extents; deleting a copy may free 0 B.\n",
@@ -521,7 +576,10 @@ mod tests {
         let mut multi = Sha256::new();
         multi.update(b"0123456789");
         multi.update(&[b'x'; 140]);
-        assert_eq!(multi.finalize().len(), 32);
+        assert_eq!(
+            hex(&multi.finalize()),
+            "d8a420414bb42af36aa8f03f2a179a4096e10eb06b93902ffd2a9ff76b9611ff"
+        );
     }
 
     #[test]
@@ -587,7 +645,9 @@ mod tests {
         // Safe trash helper moves duplicate copy under isolated XDG_DATA_HOME.
         let xdg = tempfile::tempdir().unwrap();
         let _guard = crate::XdgGuard::set(xdg.path());
-        let res = trash_duplicate_files(&report.groups[0].files[..1]);
+        assert_eq!(trash_duplicate_files(&groups, false).failed.len(), 2);
+        groups[0].files[1].selected = false;
+        let res = trash_duplicate_files(&groups, false);
         assert_eq!(res.succeeded.len(), 1);
         assert!(!report.groups[0].files[0].path.exists());
         assert!(report.groups[0].files[1].path.exists());
@@ -661,13 +721,40 @@ mod tests {
             None,
         );
         assert!(skipped.groups.is_empty());
+        assert_eq!(skipped.skipped, 2);
+        assert!(format_duplicates_report(dir.path(), &skipped, 1).contains("Partial"));
+        let mut changed = find_duplicates(
+            dir.path(),
+            &scanned.root,
+            1,
+            false,
+            &AtomicBool::new(false),
+            None,
+        );
+        changed.groups[0].files[1].selected = true;
+        std::fs::write(&a, vec![8; 4096]).unwrap();
+        let xdg = tempfile::tempdir().unwrap();
+        let _guard = crate::XdgGuard::set(xdg.path());
+        assert_eq!(
+            trash_duplicate_files(&changed.groups, false).failed.len(),
+            1
+        );
+        assert!(b.is_file());
+        changed.groups[0].files[0].selected = true;
+        changed.groups[0].files[1].selected = false;
+        assert_eq!(
+            trash_duplicate_files(&changed.groups, false).failed.len(),
+            1
+        );
+        assert!(a.is_file());
+        std::fs::write(&a, vec![7; 4096]).unwrap();
 
         // Mid-stage full_hash cancellation & truncation check.
         let mut f = open_regular_nofollow_nonblock(&a, 4096, 0, 0).unwrap();
         let mut buf = [0u8; 1024];
         assert!(open_regular_nofollow_nonblock(&a, 10, 0, 0).is_err());
         assert!(hash_range(&mut f, 4096, 16, &mut Sha256::new(), &mut buf).is_err());
-        assert!(full_hash(&mut f, &AtomicBool::new(true), &mut buf)
+        assert!(full_hash(&mut f, 4096, &AtomicBool::new(true), &mut buf)
             .unwrap()
             .is_none());
 
@@ -687,7 +774,32 @@ mod tests {
         );
         assert!(stage3.cancelled);
 
-        // Trigger stage-3 open failure + full_hash cancel path cleanly.
+        let stop = AtomicBool::new(false);
+        let partial = find_duplicates(
+            dir.path(),
+            &scanned.root,
+            1,
+            false,
+            &stop,
+            Some(&|_| stop.store(true, Ordering::Release)),
+        );
+        assert!(partial.cancelled);
+        let changed = find_duplicates(
+            dir.path(),
+            &scanned.root,
+            1,
+            false,
+            &AtomicBool::new(false),
+            Some(&|p| {
+                if p.hashed == 2 {
+                    std::fs::write(&a, "changed").unwrap();
+                }
+            }),
+        );
+        assert_eq!(changed.skipped, 1);
+        std::fs::write(&a, vec![7; 4096]).unwrap();
+
+        // Second distinct pair exercises group sorting.
         let mut two_valid =
             FileEntry::new_dir("root", 0, 0, GhostKind::None, DeleteSafety::UserData);
         two_valid.children.push(FileEntry::new_file(
@@ -734,5 +846,19 @@ mod tests {
             None,
         );
         assert_eq!(ok_rep.groups.len(), 2);
+        let _xdg = crate::XdgGuard::set(dir.path());
+        assert!(
+            find_duplicates(
+                &dir.path().join("Trash/files"),
+                &two_valid,
+                1,
+                false,
+                &AtomicBool::new(false),
+                None
+            )
+            .files_considered
+                == 0
+        );
+        assert!(full_hash(&mut f, 2048, &AtomicBool::new(false), &mut buf).is_err());
     }
 }

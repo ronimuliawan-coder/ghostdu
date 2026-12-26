@@ -53,9 +53,7 @@ fn newest_source_mtime(project: &FileEntry) -> i64 {
             if name == ".git" || is_dev_artifact_dir(&name) {
                 continue;
             }
-            if node.mtime_secs > newest {
-                newest = node.mtime_secs;
-            }
+            newest = newest.max(node.own_mtime_secs);
             for child in &node.children {
                 stack.push(child);
             }
@@ -105,7 +103,15 @@ fn walk_projects(
         }
         let saved = cursor.push_entry_name(&child.name);
         if is_dev_artifact_dir(&name) {
-            if child.delete_safety != DeleteSafety::System {
+            if dir.is_complete
+                && !dir.has_err
+                && !dir.has_excluded_descendant()
+                && child.is_complete
+                && !child.has_err
+                && !child.has_excluded_descendant()
+                && !child.contains_recheck()
+                && child.delete_safety != DeleteSafety::System
+            {
                 let src_mtime = *lazy_source_mtime.get_or_insert_with(|| newest_source_mtime(dir));
                 if src_mtime > 0 {
                     let idle_days = (now_secs.saturating_sub(src_mtime) / DAY_SECS).max(0) as u64;
@@ -126,7 +132,7 @@ fn walk_projects(
                     }
                 }
             }
-        } else {
+        } else if !child.rule_recheck() {
             walk_projects(child, cursor, now_secs, stale_days, out);
         }
         cursor.pop_to(saved);
@@ -250,7 +256,11 @@ mod tests {
         );
         sym_venv.is_symlink = true;
         stale.children.push(nm);
-        stale.children.push(git_dir);
+        let mut src = FileEntry::new_dir("src", 0, 0, GhostKind::None, DeleteSafety::UserData);
+        src.mtime_secs = fresh; // Aggregate includes nested .git, not a source edit.
+        src.own_mtime_secs = old;
+        src.children.push(git_dir);
+        stale.children.push(src);
         stale.children.push(sym_venv);
         root.children.push(stale);
 

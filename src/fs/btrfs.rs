@@ -1091,43 +1091,48 @@ pub struct BtrfsSnapshotHolder {
     pub shared_bytes: Option<u64>,
 }
 
-/// Builds a deterministic read-only list of mounted Btrfs subvolumes, flagging
-/// snapshot-like volumes (`.snapshots`, `@snapshots`, `snapshots`, `timeshift-btrfs`)
-/// first and attaching matching qgroup exclusive/shared accounting when available.
+/// Read fresh mount information for the target and attach only level-zero qgroup IDs.
+pub fn snapshot_holders(
+    target: &Path,
+    qgroups: Option<&QgroupReport>,
+) -> io::Result<Vec<BtrfsSnapshotHolder>> {
+    let mounts = std::fs::read("/proc/self/mountinfo")?;
+    Ok(collect_btrfs_snapshot_holders(
+        &mounts,
+        &target.canonicalize()?,
+        qgroups,
+    ))
+}
+
 pub fn collect_btrfs_snapshot_holders(
-    subvols: &std::collections::HashMap<std::path::PathBuf, String>,
+    mounts: &[u8],
+    target: &Path,
     qgroups: Option<&QgroupReport>,
 ) -> Vec<BtrfsSnapshotHolder> {
-    let active_entry = qgroups.and_then(|report| {
-        report
-            .entries
-            .iter()
-            .find(|e| e.level == 0 && e.subvol_id == Some(report.subvol.treeid))
-            .map(|e| {
-                (
-                    report.subvol.name.as_str(),
-                    e.exclusive_bytes,
-                    e.shared_bytes,
-                )
-            })
-    });
-    let mut holders: Vec<BtrfsSnapshotHolder> = subvols
-        .iter()
-        .map(|(mount_path, subvol_name)| {
-            let is_snapshot_like = crate::fs::scanner::is_snapshot_subvol_name(subvol_name);
-            let (exclusive_bytes, shared_bytes) = match active_entry {
-                Some((name, excl, shared)) if name == subvol_name => (Some(excl), shared),
-                _ => (None, None),
-            };
-            BtrfsSnapshotHolder {
-                mount_path: mount_path.clone(),
-                subvol_name: subvol_name.clone(),
-                is_snapshot_like,
-                exclusive_bytes,
-                shared_bytes,
-            }
-        })
+    let by_id: std::collections::HashMap<_, _> = qgroups
+        .into_iter()
+        .filter(|report| report.status.is_enabled && !report.status.is_inconsistent)
+        .flat_map(|report| &report.entries)
+        .filter(|e| e.level == 0)
+        .filter_map(|e| e.subvol_id.map(|id| (id, e)))
         .collect();
+    let mut holders: Vec<BtrfsSnapshotHolder> =
+        crate::fs::scanner::btrfs_mounts(mounts, Some(target))
+            .into_iter()
+            .map(|(mount_path, (subvol_name, id))| {
+                let is_snapshot_like = crate::fs::scanner::is_snapshot_subvol_name(&subvol_name);
+                let row = id.and_then(|id| by_id.get(&id));
+                let exclusive_bytes = row.map(|e| e.exclusive_bytes);
+                let shared_bytes = row.and_then(|e| e.shared_bytes);
+                BtrfsSnapshotHolder {
+                    mount_path,
+                    subvol_name,
+                    is_snapshot_like,
+                    exclusive_bytes,
+                    shared_bytes,
+                }
+            })
+            .collect();
     holders.sort_by_key(|h| {
         (
             std::cmp::Reverse(h.is_snapshot_like),
@@ -1150,7 +1155,10 @@ pub fn format_btrfs_snapshots_report(
         "Btrfs snapshot space-holders for {} (read-only)\n",
         sanitize_control_chars(&target_lossy)
     );
-    if let Some(note) = qgroup_note {
+    let incomplete = holders.iter().any(|h| h.exclusive_bytes.is_none());
+    if let Some(note) = qgroup_note.or(incomplete
+        .then_some("Missing or inconsistent qgroup accounting. Unavailable sizes shown as n/a."))
+    {
         out.push_str(&format!("Note: {}\n", sanitize_control_chars(note)));
     }
     if holders.is_empty() {
@@ -1187,16 +1195,12 @@ mod snapshot_holder_tests {
 
     #[test]
     fn snapshot_holders_sort_attach_qgroups_and_sanitize() {
-        let mut subvols = std::collections::HashMap::new();
-        subvols.insert(std::path::PathBuf::from("/"), "@".to_string());
-        subvols.insert(
-            std::path::PathBuf::from("/.snapshots"),
-            "@snapshots".to_string(),
-        );
-        subvols.insert(
-            std::path::PathBuf::from("/timeshift"),
-            "timeshift-btrfs/evil\u{1b}[31m".to_string(),
-        );
+        let mounts = b"1 0 0:1 / / rw - btrfs /dev/a rw,subvolid=5,subvol=/@\n\
+        2 0 0:2 / /.snapshots rw - btrfs /dev/a rw,subvolid=256,subvol=/@snapshots\n\
+        3 0 0:3 / /timeshift rw - btrfs /dev/a rw,subvolid=257,subvol=/timeshift-btrfs/evil\x1b[31m\n\
+        4 0 0:4 / /other rw - btrfs /dev/b rw,subvolid=256,subvol=/@snapshots\n\
+        5 0 0:5 / /proc rw - proc proc rw\n";
+        assert!(collect_btrfs_snapshot_holders(mounts, Path::new("/proc"), None).is_empty());
         let qg = QgroupReport {
             subvol: SubvolInfo {
                 treeid: 256,
@@ -1218,11 +1222,15 @@ mod snapshot_holder_tests {
                 shared_bytes: Some(4096),
             }],
         };
-        let holders = collect_btrfs_snapshot_holders(&subvols, Some(&qg));
+        let holders = collect_btrfs_snapshot_holders(mounts, Path::new("/home"), Some(&qg));
         assert_eq!(holders.len(), 3);
         assert!(holders[0].is_snapshot_like);
         assert_eq!(holders[0].exclusive_bytes, Some(4096));
-        assert_eq!(holders[2].subvol_name, "@");
+        assert_eq!(holders[2].subvol_name, "/@");
+        assert!(
+            format_btrfs_snapshots_report(Path::new("/home"), &holders, None)
+                .contains("Missing or inconsistent")
+        );
 
         let text =
             format_btrfs_snapshots_report(Path::new("/home"), &holders, Some("Quotas unavailable"));

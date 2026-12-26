@@ -568,6 +568,7 @@ fn confirm_modals() {
     app.cancel_modal();
     // Permanent delete confirm, safe and recheck variants.
     app.prompt_permanent_delete();
+    app.action_has_recheck = false;
     let _ = render(app, 100, 30);
     app.action_has_recheck = true;
     let _ = render(app, 100, 30);
@@ -1011,18 +1012,18 @@ fn btrfs_modal_renders_all_states() {
         }),
         Err("CAP_SYS_ADMIN required".to_string()),
     ));
-    fx.app.btrfs_subvols.insert(
-        std::path::PathBuf::from("/.snapshots/a"),
-        "@snapshots/a".to_string(),
-    );
-    fx.app.btrfs_subvols.insert(
-        std::path::PathBuf::from("/.snapshots/b"),
-        "@snapshots/b".to_string(),
-    );
-    fx.app.btrfs_subvols.insert(
-        std::path::PathBuf::from("/.snapshots/c"),
-        "@snapshots/c".to_string(),
-    );
+    let summary = fx.app.btrfs_summary.as_mut().unwrap();
+    summary.holders = Err("mountinfo unreadable".into());
+    assert!(render(&fx.app, 90, 26).contains("Snapshot mounts unavailable"));
+    fx.app.btrfs_summary.as_mut().unwrap().holders = Ok(["a", "b", "c"]
+        .map(|name| crate::fs::btrfs::BtrfsSnapshotHolder {
+            mount_path: format!("/.snapshots/{name}").into(),
+            subvol_name: format!("@snapshots/{name}"),
+            is_snapshot_like: true,
+            exclusive_bytes: Some(1024),
+            shared_bytes: None,
+        })
+        .to_vec());
     let single_out = render(&fx.app, 90, 26);
     assert!(
         single_out.contains("0/256    rfer   4.0 KiB │ excl   1.0 KiB │ shared   3.0 KiB *"),
@@ -1324,6 +1325,16 @@ fn preview_pane_renders_directory_file_and_breakpoints() {
     app.cursor_index = empty_idx;
     let empty_sub_out = render(&app, 120, 24);
     assert!(empty_sub_out.contains("(empty directory)"));
+    app.root_entry_mut()
+        .children
+        .iter_mut()
+        .find(|c| c.name == "empty")
+        .unwrap()
+        .is_complete = false;
+    let partial = render(&app, 120, 24);
+    assert!(
+        partial.contains("Partial directory listing") && !partial.contains("(empty directory)")
+    );
 
     // File preview (live + cache hit + CoW line seeded on non-Btrfs CI).
     let file_idx = app
@@ -1594,6 +1605,15 @@ fn trash_modal_navigates_restores_and_confirms_purge() {
         KeyEvent::new(KeyCode::Char('U'), KeyModifiers::SHIFT),
     );
     assert_eq!(app.active_view, ActiveView::TrashModal);
+    app.trash_incomplete = true;
+    let count = app.trash_entries.len();
+    app.trash_entries.resize(16, app.trash_entries[0].clone());
+    app.trash_confirm_delete = true;
+    let partial = render(&app, 80, 24);
+    assert!(partial.contains("Partial listing") && partial.contains("[y] Yes"));
+    app.trash_entries.truncate(count);
+    app.trash_confirm_delete = false;
+    app.trash_incomplete = false;
     app.status_message = None;
     let out = render(&app, 80, 24);
     assert!(out.contains("Trash Restore / Browser"));
@@ -1732,6 +1752,8 @@ fn dupes_modal_navigates_guards_all_copies_and_trashes() {
         KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
     );
     assert_eq!(app.active_view, ActiveView::DupesModal);
+    handle_key_event(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.dupes_report.is_none());
     let _ = render(&app, 80, 24);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !app.poll_dupes() {
@@ -1741,12 +1763,14 @@ fn dupes_modal_navigates_guards_all_copies_and_trashes() {
     assert!(!app.dupes_loading);
     if let Some(ref mut rep) = app.dupes_report {
         rep.has_btrfs_warning = true;
+        rep.skipped = 1;
     }
     app.status_message = None;
     let list_out = render(&app, 80, 24);
     assert!(list_out.contains("Duplicate File Finder"));
     assert!(list_out.contains("Btrfs reflinks/snapshots"));
     assert!(list_out.contains("d1.bin"));
+    assert!(list_out.contains("Partial scan"));
 
     // Trash with nothing selected prompts user.
     handle_key_event(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -1791,12 +1815,14 @@ fn dupes_modal_navigates_guards_all_copies_and_trashes() {
         &mut app,
         KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
     );
+    let old_report = app.dupes_report.clone().unwrap();
     handle_key_event(
         &mut app,
         KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE),
     );
     assert!(dir.path().join("d1.bin").exists());
     assert!(!dir.path().join("d2.bin").exists());
+    assert_eq!(app.root_entry.children.len(), 1);
     assert!(render(&app, 80, 24).contains("No duplicate files found."));
 
     // Exercise confirm-all 'y' path directly with a fresh synthetic single-copy group.
@@ -1806,6 +1832,7 @@ fn dupes_modal_navigates_guards_all_copies_and_trashes() {
             digest: [0u8; 32],
             files: vec![crate::ops::DuplicateFile {
                 path: dir.path().join("missing.bin"),
+                stamp: None,
                 size: 16,
                 dev: 0,
                 ino: 0,
@@ -1825,6 +1852,16 @@ fn dupes_modal_navigates_guards_all_copies_and_trashes() {
     );
     assert!(!app.dupes_confirm_all);
 
+    assert!(app.dupes_report.is_none());
+    // Reject the old report before the missing file can trigger an ordinary move failure.
+    app.dupes_report = Some(old_report);
+    app.root_entry_mut().is_complete = false;
+    app.dupes_trash_selected(false);
+    assert!(app.dupes_report.is_none());
+    assert_eq!(
+        app.current_status(),
+        Some("Duplicate files changed. Press r to rescan before moving copies")
+    );
     // Restart scan via 'r' then close via Esc.
     handle_key_event(
         &mut app,
@@ -1832,6 +1869,12 @@ fn dupes_modal_navigates_guards_all_copies_and_trashes() {
     );
     handle_key_event(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert_eq!(app.active_view, ActiveView::Filesystem);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !app.poll_dupes() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!app.dupes_loading && app.dupes_report.is_none());
 }
 
 #[test]
@@ -1845,8 +1888,16 @@ fn ghost_inspector_hogs_tab_renders_empty_populated_and_navigation() {
     app.ghost_tab_index = 2;
     app.ghost_cursor_index = 0;
     assert!(render(app, 100, 24).contains("No Linux hidden-hog data"));
-
-    app.hidden_hogs = vec![
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    app.hogs_rx = Some(rx);
+    handle_key_event(app, KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(!app.poll_hogs());
+    assert!(render(app, 100, 24).contains("Inspecting system hogs"));
+    drop(tx);
+    assert!(app.poll_hogs());
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    app.hogs_rx = Some(rx);
+    tx.send(vec![
         crate::ghost::HiddenHogEntry {
             source: "Podman",
             status: "not installed".to_string(),
@@ -1861,7 +1912,9 @@ fn ghost_inspector_hogs_tab_renders_empty_populated_and_navigation() {
             reclaimable_bytes: Some(2 * 1024 * 1024),
             details: "cache \u{1b}[31mevil".to_string(),
         },
-    ];
+    ])
+    .unwrap();
+    assert!(app.poll_hogs());
     let out = render(app, 100, 24);
     assert!(out.contains("System Hogs"));
     assert!(out.contains("Pacman / AUR"));
@@ -1909,6 +1962,13 @@ fn mouse_hit_testing_scroll_single_and_double_click() {
         modifiers: KeyModifiers::NONE,
     };
 
+    app.active_view = ActiveView::ConfirmModal;
+    assert!(!handle_mouse_event(
+        &mut app,
+        ev(MouseEventKind::ScrollDown, rect.x, rect.y)
+    ));
+    assert_eq!(app.cursor_index, 0);
+    app.active_view = ActiveView::Filesystem;
     // Wheel scrolls cursor down/up safely.
     assert!(handle_mouse_event(
         &mut app,

@@ -2,8 +2,8 @@ use crate::fs::entry::{sanitize_control_chars, DeleteSafety, FileEntry, PathCurs
 use crate::fs::exclude::ExcludeMatcher;
 use crate::fs::validate_exclude_patterns;
 use std::collections::HashSet;
-use std::fs::File;
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// Maximum accepted size for `config.toml` (64 KiB).
@@ -105,15 +105,27 @@ fn load_config_with_default(
             None => return Ok(Config::default()),
         },
     };
-    if !path.exists() {
-        return if required {
-            Err(format!("Config file '{}' does not exist", path.display()))
-        } else {
-            Ok(Config::default())
-        };
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e)
+            if !required
+                && e.kind() == std::io::ErrorKind::NotFound
+                && path
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(Config::default())
+        }
+        Err(e) => return Err(format!("Cannot open config '{}': {e}", path.display())),
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) && !(required && path == Path::new("/dev/stdin"))
+    {
+        return Err(format!("Config '{}' is not a regular file", path.display()));
     }
-    let file =
-        File::open(&path).map_err(|e| format!("Cannot open config '{}': {e}", path.display()))?;
     let mut bytes = Vec::new();
     file.take(MAX_CONFIG_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -205,6 +217,9 @@ fn parse_quoted_string(raw: &str) -> Result<String, String> {
                 None => return Err("trailing backslash in string".to_string()),
             }
         } else {
+            if ch == '"' || ch.is_control() {
+                return Err("unescaped quote or control character in string".to_string());
+            }
             out.push(ch);
         }
     }
@@ -220,6 +235,10 @@ fn parse_bool(raw: &str) -> Result<bool, String> {
 }
 
 fn parse_positive_u64(raw: &str) -> Result<u64, String> {
+    let digits = raw.trim().strip_prefix('+').unwrap_or(raw.trim());
+    if digits.starts_with('0') && digits.len() > 1 {
+        return Err("leading zero in integer".to_string());
+    }
     let value: u64 = raw
         .trim()
         .parse()
@@ -377,28 +396,49 @@ pub fn apply_custom_rules_to_tree(
         return;
     }
     let mut cursor = PathCursor::new(root_path);
-    apply_node_rules(root, &mut cursor, rules);
+    apply_node_rules(root, &mut cursor, rules, true);
 }
 
-fn apply_node_rules(node: &mut FileEntry, cursor: &mut PathCursor, rules: &[CustomSafetyRule]) {
+/// Unattended cleanup accepts restrictions only. A custom SAFE rule cannot add targets.
+pub fn restrict_cleanup(root_path: &Path, root: &mut FileEntry, rules: &[CustomSafetyRule]) {
+    if !rules.is_empty() {
+        // A narrower scan cannot bypass a restriction on the enclosing directory.
+        if root_path.ancestors().skip(1).any(|p| {
+            match_custom_rule(p, DeleteSafety::UserData, rules)
+                .is_some_and(|r| r.safety == DeleteSafety::Recheck)
+        }) {
+            root.restrict_cleanup();
+            return;
+        }
+        apply_node_rules(root, &mut PathCursor::new(root_path), rules, false);
+    }
+}
+
+fn apply_node_rules(
+    node: &mut FileEntry,
+    cursor: &mut PathCursor,
+    rules: &[CustomSafetyRule],
+    allow_safe: bool,
+) {
     if let Some(rule) = match_custom_rule(cursor.as_path(), node.delete_safety, rules) {
-        node.delete_safety = rule.safety;
+        if rule.safety == DeleteSafety::Recheck {
+            node.restrict_cleanup();
+        }
+        if allow_safe || rule.safety == DeleteSafety::Recheck {
+            node.delete_safety = rule.safety;
+        }
     }
     if node.is_dir {
         let mut child_safe_bytes = 0u64;
         let mut child_safe_items = 0usize;
         for child in &mut node.children {
             let saved = cursor.push_entry_name(&child.name);
-            apply_node_rules(child, cursor, rules);
+            apply_node_rules(child, cursor, rules, allow_safe);
             cursor.pop_to(saved);
-            if child.delete_safety == DeleteSafety::Safe {
-                child_safe_bytes = child_safe_bytes.saturating_add(child.reclaimable);
-                child_safe_items = child_safe_items.saturating_add(child.items_count);
-            } else {
-                child_safe_bytes = child_safe_bytes.saturating_add(child.safe_reclaimable);
-                child_safe_items = child_safe_items.saturating_add(child.safe_items);
-            }
+            child_safe_bytes = child_safe_bytes.saturating_add(child.safe_reclaimable_bytes());
+            child_safe_items = child_safe_items.saturating_add(child.safe_items_count());
         }
+        node.refresh_rule_flags();
         node.safe_reclaimable = child_safe_bytes;
         node.safe_items = child_safe_items;
     } else if node.delete_safety == DeleteSafety::Safe {
@@ -496,12 +536,49 @@ safety = "recheck"
         assert_eq!(root.safe_reclaimable, 1024);
         assert_eq!(root.safe_items, 1);
 
+        let mut target = FileEntry::new_dir(
+            "target",
+            1024,
+            1024,
+            GhostKind::BuildCache,
+            DeleteSafety::Safe,
+        );
+        target.children.push(FileEntry::new_dir(
+            "important-cache",
+            1024,
+            1024,
+            GhostKind::BuildCache,
+            DeleteSafety::Safe,
+        ));
+        let path = Path::new("/repo/target");
+        restrict_cleanup(path, &mut target, &cfg.rules);
+        assert!(target.contains_recheck());
+        assert!(
+            crate::ops::collect_cleanable_groups_with_options(path, &target, true)
+                .iter()
+                .all(|g| g.items.is_empty())
+        );
+
+        let nested = Path::new("/repo/important-cache/target");
+        let mut cache =
+            FileEntry::new_dir("target", 42, 42, GhostKind::BuildCache, DeleteSafety::Safe);
+        restrict_cleanup(nested, &mut cache, &cfg.rules);
+        assert!(
+            crate::ops::collect_cleanable_groups_with_options(nested, &cache, true)
+                .iter()
+                .all(|g| g.items.is_empty())
+        );
+
         // Empty rules are a no-op.
         apply_custom_rules_to_tree(Path::new("/home/ron"), &mut root, &[]);
     }
 
     #[test]
     fn rejects_invalid_config_inputs_and_handles_loading() {
+        assert!(parse_config(r#"exclude = ["*.rs" "*.md"]"#).is_err());
+        assert!(parse_config("stale_days = 01").is_err());
+        assert!(parse_config("stale_days = +01").is_err());
+        assert!(parse_config("exclude = [\"a\x1bb\"]").is_err());
         for bad in [
             "[unknown]",
             "broken line",
@@ -560,6 +637,8 @@ safety = "recheck"
         let missing = dir.path().join("missing.toml");
         assert!(load_config(Some(&missing), false).is_err());
 
+        assert!(load_config_with_default(None, false, Some(missing)).is_ok());
+        assert!(load_config_with_default(None, false, Some(dir.path().to_owned())).is_err());
         let valid = dir.path().join("config.toml");
         std::fs::write(&valid, "stale_days = 14\n").unwrap();
         assert_eq!(

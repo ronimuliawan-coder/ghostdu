@@ -58,7 +58,7 @@ pub fn collect_extension_breakdown(
             }
             continue;
         }
-        if node.is_symlink {
+        if node.is_symlink || node.has_err {
             continue;
         }
         let bytes = node.display_size(apparent_size);

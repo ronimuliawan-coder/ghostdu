@@ -33,7 +33,7 @@ pub fn default_snapshots_dir() -> Option<PathBuf> {
 /// Parses a relative duration such as `30m`, `24h`, `7d`, or `4w` into seconds.
 pub fn parse_duration_secs(spec: &str) -> Result<u64, String> {
     let trimmed = spec.trim();
-    if trimmed.len() < 2 {
+    if !trimmed.is_ascii() || trimmed.len() < 2 {
         return Err(format!(
             "Invalid duration '{trimmed}' (expected e.g. 24h, 7d, 4w)"
         ));
@@ -69,60 +69,51 @@ pub fn parse_snapshot_epoch(file_name: &str) -> Option<u64> {
     stem.parse().ok()
 }
 
-/// Lists saved `snapshot-<epoch>.json` files sorted oldest-first.
-pub fn list_snapshots_sorted(dir: &Path) -> Vec<(u64, PathBuf)> {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut items: Vec<(u64, PathBuf)> = rd
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let epoch = parse_snapshot_epoch(name.to_str()?)?;
-            Some((epoch, entry.path()))
-        })
-        .collect();
-    items.sort_by_key(|(epoch, _)| *epoch);
-    items
-}
-
-/// Removes oldest saved snapshots so at most `keep` remain. Returns removed count.
-pub fn prune_old_snapshots(dir: &Path, keep: usize) -> usize {
-    let items = list_snapshots_sorted(dir);
-    let excess = items.len().saturating_sub(keep);
-    let mut removed = 0usize;
-    for (_, path) in items.into_iter().take(excess) {
-        if std::fs::remove_file(path).is_ok() {
-            removed += 1;
-        }
+/// Pin the store across staging, publication, listing and retention.
+pub fn open_store(dir: &Path, create: bool) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    if !dir.is_absolute()
+        || dir
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(std::io::Error::other("Invalid snapshot store path"));
     }
-    removed
-}
-
-/// Finds the newest saved snapshot at least `min_age_secs` old relative to `now_secs`.
-pub fn find_baseline_snapshot(
-    dir: &Path,
-    now_secs: u64,
-    min_age_secs: u64,
-) -> Result<(u64, PathBuf), String> {
-    let items = list_snapshots_sorted(dir);
-    if items.is_empty() {
-        return Err(format!(
-            "No saved snapshots found in {} (run --snapshot-save first)",
-            dir.display()
+    let handle = crate::ops::trash::open_data_directory(dir, create)?;
+    let m = handle.metadata()?;
+    if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o022 != 0 {
+        return Err(std::io::Error::other(
+            "Unsafe snapshot store ownership or permissions",
         ));
     }
-    let cutoff = now_secs.saturating_sub(min_age_secs);
-    items
-        .into_iter()
-        .rev()
-        .find(|(epoch, _)| *epoch <= cutoff)
-        .ok_or_else(|| {
-            format!(
-                "No saved snapshot old enough in {} (need age >= {min_age_secs}s)",
-                dir.display()
-            )
-        })
+    Ok(handle)
+}
+
+/// Ignore unrelated names and special files. Enumeration failures invalidate retention.
+pub fn list_snapshots_sorted(dir: &Path) -> std::io::Result<Vec<(u64, PathBuf)>> {
+    let mut items = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(epoch) = name.to_str().and_then(parse_snapshot_epoch) {
+            if entry.file_type()?.is_file()
+                && name == std::ffi::OsStr::new(&snapshot_filename(epoch))
+            {
+                items.push((epoch, entry.path()));
+            }
+        }
+    }
+    items.sort_by_key(|(epoch, _)| *epoch);
+    Ok(items)
+}
+
+pub fn prune_old_snapshots(dir: &Path, keep: usize) -> std::io::Result<usize> {
+    let items = list_snapshots_sorted(dir)?;
+    let excess = items.len().saturating_sub(keep);
+    for (_, path) in items.into_iter().take(excess) {
+        std::fs::remove_file(path)?;
+    }
+    Ok(excess)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -382,9 +373,12 @@ pub fn render_diff_tui(f: &mut Frame, state: &DiffTuiState) {
             .unwrap_or(1)
             .max(1);
         let max_path = (area.width as usize).saturating_sub(42).max(12);
+        let page = (chunks[1].height as usize).saturating_sub(3).max(1);
         let rows: Vec<Row> = visible
             .iter()
             .enumerate()
+            .skip((state.cursor + 1).saturating_sub(page))
+            .take(page)
             .map(|(idx, row)| {
                 let sign = if row.change >= 0 { '+' } else { '-' };
                 let bar_ch = if row.change >= 0 { '█' } else { '▓' };
@@ -441,7 +435,7 @@ pub fn render_diff_tui(f: &mut Frame, state: &DiffTuiState) {
     }
 
     f.render_widget(
-        Paragraph::new(" j/k: move │ Tab/f: filter │ s: sort │ q/Esc: quit")
+        Paragraph::new(" Top 10 per category │ j/k: move │ Tab/f: filter │ s: sort │ q/Esc: quit")
             .style(Style::default().fg(Color::DarkGray)),
         chunks[2],
     );
@@ -474,7 +468,7 @@ mod tests {
         assert_eq!(parse_duration_secs("24h").unwrap(), 86_400);
         assert_eq!(parse_duration_secs("7d").unwrap(), 7 * 86_400);
         assert_eq!(parse_duration_secs("2w").unwrap(), 14 * 86_400);
-        for bad in ["", "7", "0d", "xd", "7y", "999999999999999999w"] {
+        for bad in ["7日", "", "7", "0d", "xd", "7y", "999999999999999999w"] {
             assert!(parse_duration_secs(bad).is_err(), "expected err for {bad}");
         }
 
@@ -490,22 +484,30 @@ mod tests {
         let _ = default_snapshots_dir();
 
         let dir = tempfile::tempdir().unwrap();
-        assert!(find_baseline_snapshot(dir.path(), 1000, 100).is_err());
-        assert!(list_snapshots_sorted(&dir.path().join("missing")).is_empty());
+        assert!(open_store(Path::new("relative"), false).is_err());
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        assert!(open_store(&link, false).is_err());
+        let unsafe_dir = dir.path().join("unsafe");
+        std::fs::create_dir(&unsafe_dir).unwrap();
+        std::fs::set_permissions(
+            &unsafe_dir,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o777),
+        )
+        .unwrap();
+        assert!(open_store(&unsafe_dir, false).is_err());
+        std::os::unix::fs::symlink(&link, dir.path().join(snapshot_filename(500))).unwrap();
+        assert!(list_snapshots_sorted(&dir.path().join("missing")).is_err());
 
         for t in [100u64, 200, 300, 400] {
             std::fs::write(dir.path().join(snapshot_filename(t)), "{}").unwrap();
         }
         std::fs::write(dir.path().join("unrelated.json"), "{}").unwrap();
-        assert_eq!(prune_old_snapshots(dir.path(), 2), 2);
-        let remaining = list_snapshots_sorted(dir.path());
+        assert_eq!(prune_old_snapshots(dir.path(), 2).unwrap(), 2);
+        let remaining = list_snapshots_sorted(dir.path()).unwrap();
         assert_eq!(remaining.len(), 2);
         assert_eq!(remaining[0].0, 300);
         assert_eq!(remaining[1].0, 400);
-
-        let (picked, _) = find_baseline_snapshot(dir.path(), 500, 150).unwrap();
-        assert_eq!(picked, 300);
-        assert!(find_baseline_snapshot(dir.path(), 350, 200).is_err());
     }
 
     #[test]

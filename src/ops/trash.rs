@@ -45,29 +45,28 @@ pub(crate) fn move_to_trash_confirmed(
 /// against its scanned `(dev, ino, is_dir, is_symlink)` before entering the
 /// guarded trash move path.
 pub fn move_verified_to_trash(targets: &[super::plan::TrashPlanItem]) -> TrashResult {
+    move_verified_checked(targets, |_, _| Ok(()))
+}
+
+pub(super) fn move_verified_checked(
+    targets: &[super::plan::TrashPlanItem],
+    check: impl Fn(&Path, &File) -> io::Result<()>,
+) -> TrashResult {
     let mut overall = TrashResult::default();
     let preflight_failed = super::for_each_verified_batch(targets, &mut |paths, identities| {
-        let batch = move_to_trash_confirmed_strict(paths, identities);
+        let verify = |path: &Path, target: &File| {
+            super::verify_confirmed(identities, path, target)?;
+            check(path, target)
+        };
+        let mounts = fs::read("/proc/self/mountinfo");
+        let protected = protected_dir_identities();
+        let batch = trash_batch(paths, verify, trash_directory, mounts, protected, true);
         overall.succeeded.extend(batch.succeeded);
         overall.failed.extend(batch.failed);
         overall.warnings.extend(batch.warnings);
     });
     overall.failed.extend(preflight_failed);
     overall
-}
-
-fn move_to_trash_confirmed_strict(
-    paths: &[PathBuf],
-    identities: &super::TargetIdentities,
-) -> TrashResult {
-    trash_with_destination_mode(
-        paths,
-        |path, target| super::verify_confirmed(identities, path, target),
-        trash_directory,
-        fs::read("/proc/self/mountinfo"),
-        protected_dir_identities(),
-        true,
-    )
 }
 
 fn trash_with_verification<P: AsRef<Path>>(
@@ -98,10 +97,10 @@ fn trash_with_destination_impl<P: AsRef<Path>>(
     mountinfo: io::Result<Vec<u8>>,
     protected: Vec<(PathBuf, u64, u64)>,
 ) -> TrashResult {
-    trash_with_destination_mode(paths, verify, resolve, mountinfo, protected, false)
+    trash_batch(paths, verify, resolve, mountinfo, protected, false)
 }
 
-fn trash_with_destination_mode<P: AsRef<Path>>(
+fn trash_batch<P: AsRef<Path>>(
     paths: &[P],
     verify: impl Fn(&Path, &File) -> io::Result<()>,
     mut resolve: impl FnMut(&File) -> io::Result<(File, Option<PathBuf>, Option<String>)>,
@@ -151,9 +150,11 @@ fn trash_with_destination_mode<P: AsRef<Path>>(
                 Some(topdir) => original.strip_prefix(topdir).map_err(io::Error::other)?,
                 None => &original,
             };
+            let revalidate = || verify(path, &target);
             let noop = |_: MovePhase, _: &File, _: &str| {};
+            let source = (&parent, name.as_c_str(), &target);
             combine_notes(
-                move_prepared_with_hook(&parent, &name, &target, destination, restore_path, noop),
+                move_prepared_with_hook(source, destination, restore_path, revalidate, noop),
                 resolve_warning,
             )
         })();
@@ -411,6 +412,10 @@ pub(crate) fn data_home_path() -> io::Result<PathBuf> {
 }
 
 fn home_trash(data_home: &Path) -> io::Result<File> {
+    private_directory(&open_data_directory(data_home, true)?, Path::new("Trash"))
+}
+
+pub(crate) fn open_data_directory(data_home: &Path, create: bool) -> io::Result<File> {
     let mut directory = File::from(openat2(
         CWD,
         "/",
@@ -422,11 +427,12 @@ fn home_trash(data_home: &Path) -> io::Result<File> {
         match component {
             Component::RootDir => {}
             Component::Normal(name) => {
-                let created = match mkdirat(&directory, name, Mode::RWXU) {
-                    Ok(()) => true,
-                    Err(rustix::io::Errno::EXIST) => false,
-                    Err(error) => return Err(error.into()),
-                };
+                let created = create
+                    && match mkdirat(&directory, name, Mode::RWXU) {
+                        Ok(()) => true,
+                        Err(rustix::io::Errno::EXIST) => false,
+                        Err(error) => return Err(error.into()),
+                    };
                 // Flush the containing directory so a freshly created component is
                 // durable before anything is placed inside it. Best-effort.
                 if created {
@@ -434,10 +440,10 @@ fn home_trash(data_home: &Path) -> io::Result<File> {
                 }
                 directory = open_directory(&directory, Path::new(name), false)?;
             }
-            _ => return Err(io::Error::other("Invalid trash data directory")),
+            _ => return Err(io::Error::other("Invalid data directory")),
         }
     }
-    private_directory(&directory, Path::new("Trash"))
+    Ok(directory)
 }
 
 fn same_mount(left: &File, right: &File) -> io::Result<bool> {
@@ -596,7 +602,8 @@ fn move_verified_with_hook(
     hook: impl Fn(MovePhase, &File, &str),
 ) -> io::Result<Option<String>> {
     let destination = TrashDestination::open(parent, trash.try_clone()?, None, None)?;
-    move_prepared_with_hook(parent, name, target, &destination, original, hook)
+    let source = (parent, name, target);
+    move_prepared_with_hook(source, &destination, original, || Ok(()), hook)
 }
 
 // Process-global info-name sequence (module scope so tests can predict the
@@ -631,11 +638,10 @@ fn reserve_info_fd(
 }
 
 fn move_prepared_with_hook(
-    parent: &File,
-    name: &CStr,
-    target: &File,
+    (parent, name, target): (&File, &CStr, &File),
     destination: &TrashDestination,
     original: &Path,
+    revalidate: impl Fn() -> io::Result<()>,
     hook: impl Fn(MovePhase, &File, &str),
 ) -> io::Result<Option<String>> {
     destination.validate()?;
@@ -654,6 +660,9 @@ fn move_prepared_with_hook(
         // here must not leave moved data behind with no metadata to restore it.
         sync_directory(info)?;
         hook(MovePhase::MetadataSynced, info, &info_name);
+        // Metadata creation and sync can take time. Check mutable file stamps
+        // and the intended survivor again immediately before the final name check.
+        revalidate()?;
         verify_identity(parent, name, target)?;
         hook(MovePhase::Verified, info, &info_name);
         // Security Threat Model Note:
@@ -1355,8 +1364,9 @@ mod coverage_tests {
         let trash_file = File::open(&trash_dir).unwrap();
         let destination = TrashDestination::open(&parent, trash_file, None, None).unwrap();
         std::fs::remove_dir_all(trash_dir.join("info")).unwrap();
+        let checked = (&parent, name.as_c_str(), &target);
         let error =
-            move_prepared_with_hook(&parent, &name, &target, &destination, &source, |_, _, _| {})
+            move_prepared_with_hook(checked, &destination, &source, || Ok(()), |_, _, _| {})
                 .unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
     }
@@ -1388,9 +1398,9 @@ mod coverage_tests {
                 std::fs::remove_file(fd_path(info).unwrap().join(info_name)).unwrap();
             }
         };
-        let error =
-            move_prepared_with_hook(&parent, &name, &target, &destination, &source, sabotage)
-                .unwrap_err();
+        let checked = (&parent, name.as_c_str(), &target);
+        let error = move_prepared_with_hook(checked, &destination, &source, || Ok(()), sabotage)
+            .unwrap_err();
         assert!(error.to_string().contains("orphaned entry"));
     }
 

@@ -1,11 +1,12 @@
-use super::delete::permanently_delete;
 use super::trash::{data_home_path, open_directory, sync_directory, validate_private};
+use super::{delete, FileStamp};
 use crate::fs::scanner::parse_mount_points;
 use rustix::fs::{renameat_with, unlinkat, AtFlags, RenameFlags};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -21,6 +22,8 @@ pub struct TrashEntry {
     pub size: u64,
     pub exists_at_dest: bool,
     pub orphaned: bool,
+    sidecar: FileStamp,
+    payload: Option<FileStamp>,
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -138,179 +141,225 @@ fn open_trash_dirs(trash_root: &Path) -> io::Result<(File, File, File)> {
 }
 
 fn open_directory_from_path(path: &Path) -> io::Result<File> {
-    if !path.is_absolute() {
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
         return Err(io::Error::other("Path must be absolute"));
     }
-    let mut dir = File::from(rustix::fs::openat2(
-        rustix::fs::CWD,
-        "/",
-        rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-        rustix::fs::ResolveFlags::NO_SYMLINKS,
-    )?);
-    for comp in path.components() {
-        if let Component::Normal(name) = comp {
-            dir = open_directory(&dir, Path::new(name), false)?;
-        }
-    }
-    Ok(dir)
+    super::trash::open_data_directory(path, false)
 }
 
-/// Discovers readable private Trash entries under `$XDG_DATA_HOME/Trash` and
-/// same-mount `.Trash-<uid>` directories from `/proc/self/mountinfo`.
-pub fn list_trash_entries() -> Vec<TrashEntry> {
-    let data_home = data_home_path().ok();
+fn open_entry(dir: &File, name: &str) -> io::Result<File> {
+    use rustix::fs::{openat2, Mode, OFlags, ResolveFlags};
+    Ok(File::from(openat2(
+        dir,
+        name,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+    )?))
+}
+
+fn payload_at(dir: &File, name: &str) -> io::Result<Option<File>> {
+    match open_entry(dir, name) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn stamp(file: &File) -> io::Result<FileStamp> {
+    Ok(FileStamp::from_meta(&file.metadata()?))
+}
+
+#[derive(Default)]
+pub struct TrashListing {
+    pub entries: Vec<TrashEntry>,
+    pub incomplete: bool,
+}
+
+pub fn list_trash_entries() -> TrashListing {
+    let home = data_home_path().ok();
+    let mounts = fs::read("/proc/self/mountinfo").ok();
     #[cfg(test)]
-    if super::trash::has_test_data_home_override() {
-        return list_trash_entries_from(data_home.as_deref(), None);
-    }
-    let mountinfo = fs::read("/proc/self/mountinfo").ok();
-    list_trash_entries_from(data_home.as_deref(), mountinfo.as_deref())
+    let mounts = mounts.map(|mut data| {
+        if super::trash::has_test_data_home_override() {
+            data.clear();
+        }
+        data
+    });
+    list_trash_entries_from(home.as_deref(), mounts.as_deref())
 }
 
-fn list_trash_entries_from(data_home: Option<&Path>, mountinfo: Option<&[u8]>) -> Vec<TrashEntry> {
-    let mut entries = Vec::new();
-    if let Some(home) = data_home {
-        collect_trash_entries_in(&home.join("Trash"), None, &mut entries);
+fn list_trash_entries_from(home: Option<&Path>, mounts: Option<&[u8]>) -> TrashListing {
+    let mut listing = TrashListing {
+        entries: Vec::new(),
+        incomplete: home.is_none() || mounts.is_none(),
+    };
+    let mut add = |dir: &Path, top: Option<&Path>| match collect_trash_entries_in(
+        dir,
+        top,
+        &mut listing.entries,
+    ) {
+        Ok(skipped) => listing.incomplete |= skipped,
+        Err(e) => listing.incomplete |= e.kind() != io::ErrorKind::NotFound,
+    };
+    if let Some(home) = home {
+        add(&home.join("Trash"), None);
     }
     let uid = unsafe { libc::geteuid() };
-    if let Some(bytes) = mountinfo {
-        let mut seen = std::collections::HashSet::new();
-        for mount in parse_mount_points(bytes) {
-            if seen.insert(mount.clone()) {
-                let candidate = mount.join(format!(".Trash-{uid}"));
-                collect_trash_entries_in(&candidate, Some(&mount), &mut entries);
-            }
+    for mount in parse_mount_points(mounts.unwrap_or_default()) {
+        if mount.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+            continue;
+        }
+        add(&mount.join(format!(".Trash-{uid}")), Some(&mount));
+        let shared = mount.join(".Trash");
+        if open_directory_from_path(&shared)
+            .and_then(|d| d.metadata())
+            .is_ok_and(|m| m.mode() & 0o1000 != 0)
+        {
+            add(&shared.join(uid.to_string()), Some(&mount));
         }
     }
-    entries.sort_by(|a, b| {
+    listing.entries.sort_by(|a, b| {
         b.deletion_date
             .cmp(&a.deletion_date)
             .then_with(|| a.entry_name.cmp(&b.entry_name))
     });
-    entries
+    listing
 }
 
-/// Collects valid entries from a single Trash directory (`info/` + `files/`).
-/// Skips non-private directories, malformed `.trashinfo` files, and surfaces
-/// missing payloads as `orphaned: true`.
+/// Read only regular metadata through the pinned inode. Never open a FIFO or device for I/O.
+fn read_entry(
+    root: &Path,
+    top: Option<&Path>,
+    info: &File,
+    files: &File,
+    name: &str,
+) -> io::Result<TrashEntry> {
+    validate_entry_name(name)?;
+    let handle = open_entry(info, &format!("{name}.trashinfo"))?;
+    let meta = handle.metadata()?;
+    if !meta.is_file() || meta.len() > MAX_TRASHINFO_BYTES {
+        return Err(io::Error::other("Invalid Trash metadata file"));
+    }
+    let mut buf = Vec::new();
+    File::open(format!("/proc/self/fd/{}", handle.as_raw_fd()))?
+        .take(MAX_TRASHINFO_BYTES + 1)
+        .read_to_end(&mut buf)?;
+    let (original_path, deletion_date) = parse_trashinfo(&buf, top).map_err(io::Error::other)?;
+    let payload = payload_at(files, name)?.map(|f| f.metadata()).transpose()?;
+    Ok(TrashEntry {
+        trash_root: root.to_path_buf(),
+        entry_name: name.to_string(),
+        exists_at_dest: fs::symlink_metadata(&original_path).is_ok(),
+        original_path,
+        deletion_date,
+        size: payload
+            .as_ref()
+            .map_or(0, |m| m.blocks().saturating_mul(512)),
+        orphaned: payload.is_none(),
+        payload: payload.as_ref().map(FileStamp::from_meta),
+        sidecar: FileStamp::from_meta(&meta),
+    })
+}
+
+/// Returns true if at least one entry could not be inspected.
 pub fn collect_trash_entries_in(
-    trash_root: &Path,
-    topdir: Option<&Path>,
+    root: &Path,
+    top: Option<&Path>,
     out: &mut Vec<TrashEntry>,
-) {
-    if open_trash_dirs(trash_root).is_err() {
-        return;
-    }
-    let info_dir = trash_root.join("info");
-    let files_dir = trash_root.join("files");
-    let Ok(rd) = fs::read_dir(&info_dir) else {
-        return;
-    };
-    for dent in rd.flatten() {
-        let file_name = dent.file_name();
-        let Some(name_str) = file_name.to_str() else {
+) -> io::Result<bool> {
+    let (_, files, info) = open_trash_dirs(root)?;
+    let mut skipped = false;
+    for dent in fs::read_dir(format!("/proc/self/fd/{}", info.as_raw_fd()))? {
+        let filename = dent?.file_name();
+        let Some(name) = filename.to_str().and_then(|s| s.strip_suffix(".trashinfo")) else {
             continue;
         };
-        let Some(entry_name) = name_str.strip_suffix(".trashinfo") else {
-            continue;
-        };
-        if validate_entry_name(entry_name).is_err() {
-            continue;
+        match read_entry(root, top, &info, &files, name) {
+            Ok(entry) => out.push(entry),
+            Err(_) => skipped = true,
         }
-        let info_path = dent.path();
-        let Ok(file) = File::open(&info_path) else {
-            continue;
-        };
-        let mut buf = Vec::new();
-        if file
-            .take(MAX_TRASHINFO_BYTES + 1)
-            .read_to_end(&mut buf)
-            .is_err()
-        {
-            continue;
-        }
-        let Ok((original_path, deletion_date)) = parse_trashinfo(&buf, topdir) else {
-            continue;
-        };
-        let payload_path = files_dir.join(entry_name);
-        let (orphaned, size) = match fs::symlink_metadata(&payload_path) {
-            Ok(meta) => (false, meta.blocks() * 512),
-            Err(_) => (true, 0),
-        };
-        let exists_at_dest = fs::symlink_metadata(&original_path).is_ok();
-        out.push(TrashEntry {
-            trash_root: trash_root.to_path_buf(),
-            entry_name: entry_name.to_string(),
-            original_path,
-            deletion_date,
-            size,
-            exists_at_dest,
-            orphaned,
-        });
     }
+    Ok(skipped)
 }
 
-/// Restores `entry` atomically back to `entry.original_path` using
-/// `openat2(..., NO_SYMLINKS)` and `RenameFlags::NOREPLACE` (refuses to
-/// overwrite existing files, directories, or symlinks).
-pub fn restore_trash_entry(entry: &TrashEntry) -> io::Result<PathBuf> {
-    if entry.orphaned {
-        return Err(io::Error::other(
-            "Trashed payload is missing (orphaned .trashinfo)",
-        ));
-    }
+fn check_entry(condition: bool) -> io::Result<()> {
+    condition.then_some(()).ok_or(io::Error::other(
+        "Trash entry changed. Refresh and select again",
+    ))
+}
+
+/// Keep both selected inodes pinned through mutation. An orphan permits metadata removal only.
+fn act(
+    entry: &TrashEntry,
+    dest: Option<(&File, &std::ffi::OsStr)>,
+) -> io::Result<Option<io::Error>> {
     validate_entry_name(&entry.entry_name)?;
-    let dest_parent_path = entry
-        .original_path
-        .parent()
-        .ok_or_else(|| io::Error::other("Restore destination has no parent directory"))?;
-    let dest_name = entry
+    let (_, files, info) = open_trash_dirs(&entry.trash_root)?;
+    let name = entry.entry_name.as_str();
+    let info_name = format!("{name}.trashinfo");
+    let metadata = open_entry(&info, &info_name)?;
+    let payload = payload_at(&files, name)?;
+    check_entry(
+        stamp(&metadata)? == entry.sidecar
+            && payload.as_ref().map(stamp).transpose()? == entry.payload,
+    )?;
+    if let Some((parent, target)) = dest {
+        check_entry(payload.is_some())?;
+        renameat_with(&files, name, parent, target, RenameFlags::NOREPLACE)?;
+    } else if let Some(file) = &payload {
+        let path = entry.trash_root.join("files").join(name);
+        let (parent, basename, target) = delete::prepare_target_strict_with_mount_roots(
+            &path,
+            &delete::read_mount_roots()?,
+            &delete::protected_dir_identities(),
+        )?;
+        check_entry(stamp(&parent)? == stamp(&files)? && stamp(&target)? == stamp(file)?)?;
+        delete::inspect_tree(file)?;
+        delete::verify_identity(
+            &info,
+            &std::ffi::CString::new(info_name.as_bytes())?,
+            &metadata,
+        )?;
+        delete::remove_at(&files, &basename, file)?;
+    }
+    // A new payload must keep its sidecar, even when the selected entry was an orphan.
+    let cleanup = (|| -> io::Result<()> {
+        check_entry(
+            payload_at(&files, name)?.is_none()
+                && stamp(&open_entry(&info, &info_name)?)? == entry.sidecar,
+        )?;
+        unlinkat(&info, info_name.as_str(), AtFlags::empty())?;
+        Ok(())
+    })();
+    if payload.is_none() {
+        cleanup?;
+        return Ok(sync_directory(&info).err());
+    }
+    // The payload move/delete already committed. Report cleanup failures as warnings.
+    Ok(cleanup
+        .and(sync_directory(&files))
+        .and(sync_directory(&info))
+        .and(dest.map_or(Ok(()), |(parent, _)| sync_directory(parent)))
+        .err())
+}
+
+pub fn restore_trash_entry(entry: &TrashEntry) -> io::Result<Option<io::Error>> {
+    let parent = open_directory_from_path(
+        entry
+            .original_path
+            .parent()
+            .ok_or(io::Error::other("Missing parent"))?,
+    )?;
+    let name = entry
         .original_path
         .file_name()
-        .ok_or_else(|| io::Error::other("Restore destination has no file name"))?;
-    let (_root, files_dir, info_dir) = open_trash_dirs(&entry.trash_root)?;
-    let dest_parent = open_directory_from_path(dest_parent_path)?;
-
-    renameat_with(
-        &files_dir,
-        OsStr::from_bytes(entry.entry_name.as_bytes()),
-        &dest_parent,
-        dest_name,
-        RenameFlags::NOREPLACE,
-    )?;
-
-    let info_name = format!("{}.trashinfo", entry.entry_name);
-    let _ = unlinkat(
-        &info_dir,
-        OsStr::from_bytes(info_name.as_bytes()),
-        AtFlags::empty(),
-    );
-    let _ = sync_directory(&dest_parent);
-    let _ = sync_directory(&files_dir);
-    let _ = sync_directory(&info_dir);
-    Ok(entry.original_path.clone())
+        .ok_or(io::Error::other("Missing name"))?;
+    act(entry, Some((&parent, name)))
 }
 
-/// Permanently removes a trashed payload (if present) and its `.trashinfo` file.
-pub fn delete_trash_entry_permanently(entry: &TrashEntry) -> io::Result<()> {
-    validate_entry_name(&entry.entry_name)?;
-    let (_root, _files_dir, info_dir) = open_trash_dirs(&entry.trash_root)?;
-    if !entry.orphaned {
-        let payload = entry.trash_root.join("files").join(&entry.entry_name);
-        let result = permanently_delete(&[payload]);
-        if let Some((_, err)) = result.failed.into_iter().next() {
-            return Err(io::Error::other(err));
-        }
-    }
-    let info_name = format!("{}.trashinfo", entry.entry_name);
-    unlinkat(
-        &info_dir,
-        OsStr::from_bytes(info_name.as_bytes()),
-        AtFlags::empty(),
-    )?;
-    let _ = sync_directory(&info_dir);
-    Ok(())
+pub fn delete_trash_entry_permanently(entry: &TrashEntry) -> io::Result<Option<io::Error>> {
+    act(entry, None)
 }
 
 #[cfg(test)]
@@ -359,6 +408,38 @@ mod tests {
     }
 
     #[test]
+    fn listing_does_not_authorize_a_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = make_private_trash(temp.path());
+        let payload = root.join("files/x");
+        let sidecar = root.join("info/x.trashinfo");
+        let dest = temp.path().join("dest");
+        let listing = || {
+            let mut items = vec![];
+            collect_trash_entries_in(&root, None, &mut items).unwrap();
+            items.pop().unwrap()
+        };
+        let data = format!("[Trash Info]\nPath={}\n", dest.display());
+        fs::write(&sidecar, &data).unwrap();
+        let orphan = listing();
+        let (_, files, _) = open_trash_dirs(&root).unwrap();
+        assert!(payload_at(&files, &"x".repeat(300)).is_err());
+        fs::write(&payload, "first").unwrap();
+        assert!(delete_trash_entry_permanently(&orphan).is_err());
+        let first = listing();
+        fs::rename(&payload, temp.path().join("saved")).unwrap();
+        fs::write(&payload, "second").unwrap();
+        assert!(restore_trash_entry(&first).is_err());
+        assert!(delete_trash_entry_permanently(&first).is_err());
+        let second = listing();
+        fs::rename(&sidecar, temp.path().join("old")).unwrap();
+        fs::write(&sidecar, &data).unwrap();
+        assert!(delete_trash_entry_permanently(&second).is_err());
+        assert_eq!(fs::read_to_string(&payload).unwrap(), "second");
+        assert!(!dest.exists());
+    }
+
+    #[test]
     fn round_trip_restore_collision_orphan_and_permanent_delete() {
         let dir = tempfile::tempdir().unwrap();
         let trash = make_private_trash(dir.path());
@@ -390,7 +471,7 @@ mod tests {
         fs::write(trash.join("info/ignore.txt"), "nope").unwrap();
 
         let mut entries = Vec::new();
-        collect_trash_entries_in(&trash, None, &mut entries);
+        assert!(collect_trash_entries_in(&trash, None, &mut entries).unwrap());
         assert_eq!(entries.len(), 2);
         let hello = entries
             .iter()
@@ -412,7 +493,7 @@ mod tests {
         fs::remove_file(&orig).unwrap();
 
         // Successful restore preserves content and cleans .trashinfo.
-        assert_eq!(restore_trash_entry(&hello).unwrap(), orig);
+        assert!(restore_trash_entry(&hello).unwrap().is_none());
         assert_eq!(fs::read_to_string(&orig).unwrap(), "restored");
         assert!(!trash.join("info/hello.txt.trashinfo").exists());
 
@@ -432,37 +513,47 @@ mod tests {
         )
         .unwrap();
         let mut bye_list = Vec::new();
-        collect_trash_entries_in(&trash, None, &mut bye_list);
+        collect_trash_entries_in(&trash, None, &mut bye_list).unwrap();
         assert_eq!(bye_list.len(), 1);
         delete_trash_entry_permanently(&bye_list[0]).unwrap();
         assert!(!trash.join("files/bye.txt").exists());
         assert!(!trash.join("info/bye.txt.trashinfo").exists());
 
         // Missing payload after listing triggers permanent delete error path.
-        let missing_payload = TrashEntry {
-            trash_root: trash.clone(),
-            entry_name: "gone.txt".to_string(),
-            original_path: dest_dir.join("gone.txt"),
-            deletion_date: "Unknown".to_string(),
-            size: 0,
-            exists_at_dest: false,
-            orphaned: false,
-        };
-        assert!(delete_trash_entry_permanently(&missing_payload).is_err());
+        assert!(delete_trash_entry_permanently(&bye_list[0]).is_err());
+
+        // Discover a sticky shared mount-local Trash without following metadata symlinks.
+        let shared = dir.path().join(".Trash");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+        let user = shared.join(unsafe { libc::geteuid() }.to_string());
+        fs::rename(&trash, &user).unwrap();
+        std::os::unix::fs::symlink(&orig, user.join("info/link.trashinfo")).unwrap();
+        fs::write(
+            user.join("info/item.trashinfo"),
+            "[Trash Info]\nPath=local\n",
+        )
+        .unwrap();
+        let mounts = format!(
+            "1 0 8:1 / {} rw - ext4 /dev/test rw\n",
+            dir.path().display()
+        );
+        let file_mount = format!("1 0 8:1 / {} rw - ext4 /dev/test rw\n", orig.display());
+        assert!(!list_trash_entries_from(Some(dir.path()), Some(file_mount.as_bytes())).incomplete);
+        let listed = list_trash_entries_from(Some(dir.path()), Some(mounts.as_bytes()));
+        assert!(listed.incomplete);
+        assert_eq!(listed.entries.len(), 1);
+        assert_eq!(listed.entries[0].original_path, dir.path().join("local"));
 
         // Validation guards.
         assert!(validate_entry_name("../x").is_err());
         assert!(open_directory_from_path(Path::new("relative")).is_err());
         let mut bad_dir = Vec::new();
-        collect_trash_entries_in(&dir.path().join("nope"), None, &mut bad_dir);
+        assert!(collect_trash_entries_in(&dir.path().join("nope"), None, &mut bad_dir).is_err());
         assert!(bad_dir.is_empty());
 
-        // Cover both override and live read-only mountinfo path.
-        let _ = list_trash_entries();
         let _xdg = crate::XdgGuard::set(dir.path());
-        assert!(list_trash_entries().is_empty());
-        assert!(
-            list_trash_entries_from(None, Some(b"1 0 0:1 / / rw - tmpfs tmpfs rw\n")).is_empty()
-        );
+        assert!(list_trash_entries().entries.is_empty());
+        assert!(list_trash_entries_from(None, Some(b"")).incomplete);
     }
 }

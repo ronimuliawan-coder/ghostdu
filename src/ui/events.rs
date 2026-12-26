@@ -431,6 +431,15 @@ pub fn hit_test_table_row(
 /// never triggered by mouse clicks. Returns `true` when state changed.
 pub fn handle_mouse_event(app: &mut App, mouse: crossterm::event::MouseEvent) -> bool {
     use crossterm::event::{MouseButton, MouseEventKind};
+    if app.active_view != ActiveView::Filesystem {
+        return false;
+    }
+    if !matches!(
+        mouse.kind,
+        MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
+    ) {
+        app.last_click = None;
+    }
     match mouse.kind {
         MouseEventKind::ScrollDown => {
             app.cursor_down();
@@ -469,6 +478,7 @@ pub fn handle_mouse_event(app: &mut App, mouse: crossterm::event::MouseEvent) ->
 }
 
 pub fn handle_key_event(app: &mut App, key: KeyEvent) -> EventResult {
+    app.last_click = None;
     // Global interrupt: Ctrl+C always quits
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return EventResult::Exit;
@@ -645,6 +655,9 @@ fn handle_types_keys(app: &mut App, key: KeyEvent) -> EventResult {
 }
 
 fn handle_dupes_keys(app: &mut App, key: KeyEvent) -> EventResult {
+    if app.dupes_loading && !matches!(key.code, KeyCode::Char('f' | 'q') | KeyCode::Esc) {
+        return EventResult::Continue;
+    }
     if app.dupes_confirm_all {
         match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => app.dupes_trash_selected(true),
@@ -775,6 +788,7 @@ fn handle_ghost_keys(app: &mut App, key: KeyEvent) -> EventResult {
                 }
             }
         }
+        KeyCode::Char('r') | KeyCode::F(5) if app.ghost_tab_index == 2 => app.start_hog_scan(),
         KeyCode::Char('r') | KeyCode::F(5) => return EventResult::RefreshRequested,
         KeyCode::Char('q') => {
             app.active_view = ActiveView::Filesystem;
@@ -784,6 +798,12 @@ fn handle_ghost_keys(app: &mut App, key: KeyEvent) -> EventResult {
             app.active_view = ActiveView::HelpModal;
         }
         _ => {}
+    }
+    if app.ghost_tab_index == 2
+        && app.hidden_hogs.is_empty()
+        && matches!(key.code, KeyCode::Char('3') | KeyCode::Right)
+    {
+        app.start_hog_scan();
     }
     EventResult::Continue
 }

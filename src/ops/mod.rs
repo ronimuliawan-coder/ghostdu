@@ -33,6 +33,28 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// A bounded listing fingerprint. Reopen and pin before performing an action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    len: u64,
+    changed: (i64, i64),
+}
+
+impl FileStamp {
+    fn from_meta(m: &std::fs::Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            mode: m.mode(),
+            len: m.len(),
+            changed: (m.ctime(), m.ctime_nsec()),
+        }
+    }
+}
+
 /// Holding the inode open prevents reuse while a selection or confirmation is live.
 #[derive(Clone, Debug)]
 pub(crate) struct TargetIdentity(Arc<File>);

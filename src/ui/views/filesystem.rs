@@ -638,14 +638,24 @@ fn render_preview_pane(
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         )));
-        if entry.children.is_empty() {
+        if !entry.is_complete || entry.has_excluded_descendant() {
+            lines.push(Line::from("  Partial directory listing"));
+        }
+        if entry.children.is_empty() && entry.is_complete && !entry.has_excluded_descendant() {
             lines.push(Line::from(Span::styled(
                 "  (empty directory)",
                 Style::default().fg(Color::DarkGray),
             )));
         } else {
-            let mut sorted: Vec<&FileEntry> = entry.children.iter().collect();
-            sorted.sort_by_key(|c| std::cmp::Reverse(c.display_size(app.apparent_size)));
+            let mut sorted: Vec<&FileEntry> = Vec::with_capacity(PREVIEW_MAX_ENTRIES + 1);
+            for child in &entry.children {
+                let size = child.display_size(app.apparent_size);
+                let idx = sorted.partition_point(|c| c.display_size(app.apparent_size) >= size);
+                if idx < PREVIEW_MAX_ENTRIES {
+                    sorted.insert(idx, child);
+                    sorted.truncate(PREVIEW_MAX_ENTRIES);
+                }
+            }
             let denom = dir_size.max(1) as f64;
             let name_budget = inner_w.saturating_sub(15).max(6);
             for child in sorted.iter().take(PREVIEW_MAX_ENTRIES) {
@@ -663,9 +673,9 @@ fn render_preview_pane(
                     pct
                 )));
             }
-            if sorted.len() > PREVIEW_MAX_ENTRIES {
+            if entry.children.len() > PREVIEW_MAX_ENTRIES {
                 lines.push(Line::from(Span::styled(
-                    format!("  … (+{} more)", sorted.len() - PREVIEW_MAX_ENTRIES),
+                    format!("  … (+{} more)", entry.children.len() - PREVIEW_MAX_ENTRIES),
                     Style::default().fg(Color::DarkGray),
                 )));
             }

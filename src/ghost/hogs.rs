@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -94,48 +95,92 @@ fn scan_linux_hidden_hogs_with_env(
     entries
 }
 
-/// Bounded recursive directory byte walk using `symlink_metadata` (never follows
-/// symlinks). Returns `(total_bytes, truncated)`.
-pub(crate) fn bounded_dir_size(root: &Path, limit: usize) -> Option<(u64, bool)> {
-    let meta = std::fs::symlink_metadata(root).ok()?;
-    if !meta.is_dir() {
-        return None;
-    }
-    let mut total = 0u64;
-    let mut seen = 0usize;
-    let mut truncated = false;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for item in rd.flatten() {
-            seen += 1;
-            if seen > limit {
-                truncated = true;
-                return Some((total, truncated));
-            }
-            let Ok(m) = std::fs::symlink_metadata(item.path()) else {
-                continue;
-            };
-            if m.file_type().is_symlink() {
-                continue;
-            }
-            if m.is_dir() {
-                stack.push(item.path());
-            } else if m.is_file() {
-                total = total.saturating_add(m.blocks().saturating_mul(512));
-            }
+/// A single entry budget and inode set per probe, including outer cache directories.
+struct Walk {
+    left: usize,
+    partial: bool,
+    seen: std::collections::HashSet<(u64, u64)>,
+}
+
+impl Walk {
+    fn new(left: usize) -> Self {
+        Self {
+            left,
+            partial: false,
+            seen: Default::default(),
         }
     }
-    Some((total, truncated))
+
+    fn reserve_entry(&mut self) -> bool {
+        if self.left == 0 {
+            self.partial = true;
+            return false;
+        }
+        self.left -= 1;
+        true
+    }
+
+    fn entries(&mut self, dir: &Path) -> Option<Vec<(PathBuf, std::fs::Metadata)>> {
+        use rustix::fs::{openat2, Mode, OFlags, ResolveFlags, CWD};
+        let handle = match openat2(
+            CWD,
+            dir,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        ) {
+            Ok(handle) => handle,
+            Err(e) => {
+                self.partial |= e != rustix::io::Errno::NOENT;
+                return None;
+            }
+        };
+        let mut items = Vec::new();
+        let result = (|| -> io::Result<()> {
+            for item in std::fs::read_dir(format!("/proc/self/fd/{}", handle.as_raw_fd()))? {
+                if !self.reserve_entry() {
+                    break;
+                }
+                let item = item?;
+                let m = item.metadata()?;
+                if (m.is_file() || m.is_dir()) && self.seen.insert((m.dev(), m.ino())) {
+                    items.push((dir.join(item.file_name()), m));
+                }
+            }
+            Ok(())
+        })();
+        self.partial |= result.is_err();
+        Some(items)
+    }
+
+    fn size(&mut self, root: &Path) -> Option<u64> {
+        let mut stack = self.entries(root)?;
+        let mut total = 0u64;
+        while let Some((path, meta)) = stack.pop() {
+            if meta.is_dir() {
+                if self.left == 0 {
+                    self.partial = true;
+                } else if let Some(children) = self.entries(&path) {
+                    stack.extend(children);
+                }
+            } else {
+                total = total.saturating_add(meta.blocks().saturating_mul(512));
+            }
+        }
+        Some(total)
+    }
+
+    fn status(&self) -> String {
+        if self.partial { "partial" } else { "read-only" }.to_string()
+    }
 }
 
 /// Inspects rootless Podman socket and container storage directory (read-only).
 pub fn inspect_podman(socket_path: &Path, storage_dir: &Path) -> HiddenHogEntry {
     let has_socket = std::fs::symlink_metadata(socket_path).is_ok();
-    let storage = bounded_dir_size(storage_dir, MAX_WALK_ENTRIES);
-    if !has_socket && storage.is_none() {
+    let mut walk = Walk::new(MAX_WALK_ENTRIES);
+    let storage = walk.size(storage_dir);
+    if !has_socket && storage.is_none() && !walk.partial {
         return HiddenHogEntry {
             source: "Podman",
             status: "not installed".to_string(),
@@ -144,19 +189,20 @@ pub fn inspect_podman(socket_path: &Path, storage_dir: &Path) -> HiddenHogEntry 
             details: "No rootless socket or container storage found".to_string(),
         };
     }
-    let (size_bytes, truncated) = match storage {
-        Some((b, t)) => (Some(b), t),
-        None => (Some(0), false),
-    };
+    let size_bytes = storage.or_else(|| (!walk.partial).then_some(0));
     let sock_note = if has_socket {
         "socket present"
     } else {
         "socket inactive"
     };
-    let cap_note = if truncated { " (capped)" } else { "" };
+    let cap_note = if walk.partial {
+        " (capped or inaccessible)"
+    } else {
+        ""
+    };
     HiddenHogEntry {
         source: "Podman",
-        status: "read-only".to_string(),
+        status: walk.status(),
         size_bytes,
         reclaimable_bytes: None,
         details: format!("{sock_note}; storage dir{cap_note} (use `podman system df`)"),
@@ -166,6 +212,9 @@ pub fn inspect_podman(socket_path: &Path, storage_dir: &Path) -> HiddenHogEntry 
 /// Strips `-<ver>-<rel>-<arch>.pkg.tar.*` from an Arch package filename to
 /// group versions of the same package stem for reclaimable cache estimation.
 pub fn parse_pacman_pkg_stem(file_name: &str) -> Option<&str> {
+    if file_name.ends_with(".sig") || file_name.ends_with(".part") {
+        return None;
+    }
     let pkg_idx = file_name.find(".pkg.tar")?;
     let base = &file_name[..pkg_idx];
     let mut parts = base.rsplitn(4, '-');
@@ -188,20 +237,22 @@ pub fn inspect_pacman_and_aur(
     let mut found_any = false;
     let mut notes = Vec::new();
 
-    if let Ok(rd) = std::fs::read_dir(pacman_dir) {
+    let mut walk = Walk::new(MAX_WALK_ENTRIES);
+    if let Some(rd) = walk.entries(pacman_dir) {
         found_any = true;
         let mut by_pkg: HashMap<String, Vec<(std::time::SystemTime, u64)>> = HashMap::new();
         let mut pac_total = 0u64;
-        for entry in rd.flatten() {
-            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
-                continue;
-            };
+        for (path, meta) in rd {
             if !meta.is_file() {
                 continue;
             }
             let bytes = meta.blocks().saturating_mul(512);
             pac_total = pac_total.saturating_add(bytes);
-            if let Some(stem) = entry.file_name().to_str().and_then(parse_pacman_pkg_stem) {
+            if let Some(stem) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(parse_pacman_pkg_stem)
+            {
                 let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
                 by_pkg
                     .entry(stem.to_string())
@@ -222,14 +273,14 @@ pub fn inspect_pacman_and_aur(
     }
 
     for (label, dir) in [("yay", yay_dir), ("paru", paru_dir)] {
-        if let Some((bytes, _)) = bounded_dir_size(dir, MAX_WALK_ENTRIES) {
+        if let Some(bytes) = walk.size(dir) {
             found_any = true;
             total = total.saturating_add(bytes);
             notes.push(label.to_string());
         }
     }
 
-    if !found_any {
+    if !found_any && !walk.partial {
         return HiddenHogEntry {
             source: "Pacman / AUR",
             status: "not installed".to_string(),
@@ -241,9 +292,9 @@ pub fn inspect_pacman_and_aur(
 
     HiddenHogEntry {
         source: "Pacman / AUR",
-        status: "read-only".to_string(),
-        size_bytes: Some(total),
-        reclaimable_bytes: Some(reclaimable),
+        status: walk.status(),
+        size_bytes: found_any.then_some(total),
+        reclaimable_bytes: (!walk.partial).then_some(reclaimable),
         details: format!(
             "Caches: {} (reclaimable estimates keeping {PACMAN_KEEP_VERSIONS} versions)",
             notes.join(", ")
@@ -305,25 +356,48 @@ pub fn run_command_bounded(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| "not installed")?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("timed out");
-            }
-        }
-    }
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let fd = stdout.as_raw_fd();
+    // SAFETY: stdout owns this live descriptor for the duration of both calls.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    let nonblocking =
+        flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == 0;
+    let start = Instant::now();
     let mut buf = Vec::new();
-    if let Some(stdout) = child.stdout.take() {
-        let _ = stdout.take(max_bytes as u64).read_to_end(&mut buf);
+    let mut chunk = [0; 8192];
+    let result = (|| loop {
+        if !nonblocking || start.elapsed() >= timeout {
+            break Err("timed out");
+        }
+        let read = match stdout.read(&mut chunk) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
+            result => Some(result.map_err(|_| "read failed")?),
+        };
+        match read {
+            Some(0) => {
+                if let Some(status) = child.try_wait().map_err(|_| "command failed")? {
+                    break status
+                        .success()
+                        .then(|| String::from_utf8_lossy(&buf).into_owned())
+                        .ok_or("command failed");
+                }
+            }
+            Some(n) => {
+                if n > max_bytes - buf.len() {
+                    break Err("output limit exceeded");
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                continue;
+            }
+            None => (),
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    result
 }
 
 /// Queries `journalctl --disk-usage` with a strict 2 s deadline and 64 KiB cap.
@@ -360,31 +434,34 @@ pub fn inspect_flatpak(user_dir: &Path, system_dir: &Path, var_app_dir: &Path) -
     let mut total = 0u64;
     let mut cache_bytes = 0u64;
     let mut found_any = false;
-    let mut truncated = false;
+    let mut walk = Walk::new(MAX_WALK_ENTRIES);
 
     for dir in [user_dir, system_dir] {
-        if let Some((b, t)) = bounded_dir_size(dir, MAX_WALK_ENTRIES) {
+        if let Some(b) = walk.size(dir) {
             found_any = true;
             total = total.saturating_add(b);
-            truncated |= t;
         }
     }
 
     let mut app_count = 0usize;
-    if let Ok(rd) = std::fs::read_dir(var_app_dir) {
+    if let Some(rd) = walk.entries(var_app_dir) {
         found_any = true;
-        for entry in rd.flatten() {
-            let cache_dir = entry.path().join("cache");
-            if let Some((b, t)) = bounded_dir_size(&cache_dir, MAX_WALK_ENTRIES) {
+        for (path, m) in rd {
+            if !m.is_dir() {
+                continue;
+            }
+            if !walk.reserve_entry() {
+                break;
+            }
+            if let Some(b) = walk.size(&path.join("cache")) {
                 app_count += 1;
                 cache_bytes = cache_bytes.saturating_add(b);
                 total = total.saturating_add(b);
-                truncated |= t;
             }
         }
     }
 
-    if !found_any {
+    if !found_any && !walk.partial {
         return HiddenHogEntry {
             source: "Flatpak",
             status: "not installed".to_string(),
@@ -394,12 +471,16 @@ pub fn inspect_flatpak(user_dir: &Path, system_dir: &Path, var_app_dir: &Path) -
         };
     }
 
-    let cap_note = if truncated { " (capped)" } else { "" };
+    let cap_note = if walk.partial {
+        " (capped or inaccessible)"
+    } else {
+        ""
+    };
     HiddenHogEntry {
         source: "Flatpak",
-        status: "read-only".to_string(),
-        size_bytes: Some(total),
-        reclaimable_bytes: Some(cache_bytes),
+        status: walk.status(),
+        size_bytes: found_any.then_some(total),
+        reclaimable_bytes: (!walk.partial).then_some(cache_bytes),
         details: format!("{app_count} app cache(s) in ~/.var/app{cap_note}"),
     }
 }
@@ -457,9 +538,25 @@ mod tests {
         assert_eq!(pod.status, "read-only");
         assert!(pod.details.contains("socket present"));
         assert!(pod.size_bytes.unwrap() >= 4096);
-        let (_, capped) = bounded_dir_size(&p_store, 1).unwrap();
-        assert!(capped);
-        assert!(bounded_dir_size(&sock, 10).is_none());
+        let mut walk = Walk::new(1);
+        walk.size(&p_store).unwrap();
+        assert!(walk.partial);
+        assert!(walk.size(&sock).is_none());
+        assert_eq!(inspect_podman(&missing, &sock).status, "partial");
+        std::fs::hard_link(p_store.join("layer.bin"), p_store.join("another")).unwrap();
+        assert_eq!(Walk::new(10).size(&p_store), pod.size_bytes);
+        std::os::unix::fs::symlink(&p_store, dir.path().join("linked")).unwrap();
+        assert_eq!(
+            inspect_flatpak(&dir.path().join("linked"), &missing, &missing).status,
+            "partial"
+        );
+        assert!(parse_pacman_pkg_stem("pkg-1-2-any.pkg.tar.zst.sig").is_none());
+        assert!(run_command_bounded("false", &[], Duration::from_secs(1), 64).is_err());
+        assert!(run_command_bounded("yes", &[], Duration::from_secs(1), 64).is_err());
+        assert_eq!(
+            run_command_bounded("sh", &["-c", "sleep 0.2 &"], Duration::from_millis(40), 64),
+            Err("timed out")
+        );
 
         // Podman socket only (no storage dir) and storage only (no socket).
         assert_eq!(inspect_podman(&sock, &missing).size_bytes, Some(0));

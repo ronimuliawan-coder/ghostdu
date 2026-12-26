@@ -149,8 +149,8 @@ ghostdu --import before.json        # browse a snapshot read-only (works with --
 ghostdu diff before.json after.json # see what grew between two scans
 ghostdu --diff-tui before.json after.json # interactive +/- bar diff viewer (j/k, Tab/f filter, s sort)
 
-ghostdu --snapshot-save ~           # save timestamped snapshot under $XDG_STATE_HOME/ghostdu/snapshots/ (keeps last 10)
-ghostdu --since 7d ~                # diff live scan against closest saved snapshot >= 7d old (m/h/d/w)
+ghostdu --snapshot-save ~           # save under $XDG_STATE_HOME/ghostdu/snapshots/ (last 10 across all roots)
+ghostdu --since 7d ~                # compare this directory with its newest snapshot >= 7d old (m/h/d/w)
 
 ghostdu --types ~                   # text extension breakdown (keeps schema_version: 1 untouched)
 ghostdu --stale-artifacts --stale-days 90 ~/Projects # dev build dirs in dormant projects (read-only)
@@ -187,6 +187,8 @@ pattern = "*.tmpcache"
 safety = "safe"          # only "safe" or "recheck"; never downgrades protected System paths
 label = "local temp cache"
 ```
+
+A `recheck` rule keeps the matching path and its contents out of unattended cleanup. A `safe` rule cannot expand unattended cleanup. In Janitor, select stale artifacts individually. Duplicate scans skip Trash, and changed copies require a rescan before moving files.
 
 ### Optional systemd user timer (growth snapshots)
 
