@@ -960,6 +960,56 @@ fn test_summary_columns_align_for_unicode_names() {
 }
 
 #[test]
+fn json_honors_restrictions_from_piped_config_and_snapshot() {
+    use std::process::{Command, Stdio};
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("protected");
+    fs::create_dir_all(repo.join("target")).unwrap();
+    fs::write(repo.join("Cargo.toml"), "").unwrap();
+    fs::write(repo.join("target/data"), [1; 8192]).unwrap();
+    let snapshot = tmp.path().join("tree.json");
+    let bin = env!("CARGO_BIN_EXE_ghostdu");
+    assert!(Command::new(bin)
+        .args(["--no-config", "--export"])
+        .arg(&snapshot)
+        .arg(&repo)
+        .status()
+        .unwrap()
+        .success());
+    for imported in [false, true] {
+        let mut cmd = Command::new(bin);
+        cmd.args(["--config", "/dev/stdin", "--json"]);
+        if imported {
+            cmd.arg("--import").arg(&snapshot);
+        } else {
+            cmd.arg(&repo);
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        stdin
+            .write_all(b"[[rules]]\npattern=\"**/protected\"\nsafety=\"recheck\"\n")
+            .unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["live"], !imported);
+        assert_eq!(report["safe_reclaimable"], 0);
+        assert_eq!(report["safe_items"], 0);
+        assert!(report["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["safe_items"] == 0 && c["safe_reclaimable"] == 0));
+    }
+}
+
+#[test]
 fn test_summary_flags_truncated_scan() {
     let dir = tempfile::tempdir().unwrap();
     let sub = dir.path().join("sub");

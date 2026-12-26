@@ -38,104 +38,123 @@ pub struct StaleDevArtifact {
     pub safety: DeleteSafety,
 }
 
-/// Computes the newest `mtime_secs` beneath `project` excluding `.git`,
-/// symlinks, and known dev-artifact directories so touched caches do not mask
-/// dormant projects and old build dirs inside active projects do not trigger.
-fn newest_source_mtime(project: &FileEntry) -> i64 {
-    let mut newest = 0i64;
-    let mut stack: Vec<&FileEntry> = project.children.iter().collect();
-    while let Some(node) = stack.pop() {
-        if node.is_symlink {
-            continue;
-        }
-        if node.is_dir {
-            let name = node.name.as_os_str().to_string_lossy();
-            if name == ".git" || is_dev_artifact_dir(&name) {
-                continue;
-            }
-            newest = newest.max(node.own_mtime_secs);
-            for child in &node.children {
-                stack.push(child);
-            }
-        } else if node.mtime_secs > newest {
-            newest = node.mtime_secs;
-        }
-    }
-    newest
+/// A nested Git checkout has its own activity. Within a workspace, module
+/// manifests belong to the enclosing project, even if the module is idle.
+pub(crate) fn starts_project(dir: &FileEntry, in_project: bool) -> bool {
+    dir.children.iter().any(|child| {
+        !child.is_symlink
+            && (child.name == ".git"
+                || (!in_project
+                    && !child.is_dir
+                    && matches!(
+                        child.name.as_os_str().to_str(),
+                        Some(
+                            "Cargo.toml"
+                                | "go.work"
+                                | "go.mod"
+                                | "package.json"
+                                | "pnpm-workspace.yaml"
+                                | "pyproject.toml"
+                                | "pom.xml"
+                                | "settings.gradle"
+                                | "settings.gradle.kts"
+                        )
+                    )))
+    })
 }
 
-/// Walks the scanned tree in memory to locate dev-artifact directories whose
-/// enclosing project has had no source edits for at least `stale_days`.
-/// Never follows symlinks, skips `DeleteSafety::System`, preserves each
-/// artifact's original `DeleteSafety` tier (never promoting `RECHECK` to `SAFE`),
-/// and does not descend inside matched artifact directories.
+/// Locate dev-artifact directories whose enclosing project has been idle.
+/// Symlinks, Git metadata and artifact contents never count as source edits.
 pub fn collect_stale_dev_artifacts(
     root_path: &Path,
     root: &FileEntry,
     now_secs: i64,
     stale_days: u64,
 ) -> Vec<StaleDevArtifact> {
-    if !root.is_dir || root.is_symlink {
+    if !root.is_dir || root.is_symlink || root.rule_recheck() {
         return Vec::new();
     }
-    let mut results = Vec::new();
-    let mut cursor = PathCursor::new(root_path);
-    walk_projects(root, &mut cursor, now_secs, stale_days, &mut results);
-    results.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
-    results
+    let mut scan = StaleScan {
+        now_secs,
+        stale_days,
+        pending: Vec::new(),
+        results: Vec::new(),
+    };
+    scan.walk(root, &mut PathCursor::new(root_path), false);
+    scan.results
+        .sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+    scan.results
 }
 
-fn walk_projects(
-    dir: &FileEntry,
-    cursor: &mut PathCursor,
+struct StaleScan {
     now_secs: i64,
     stale_days: u64,
-    out: &mut Vec<StaleDevArtifact>,
-) {
-    let mut lazy_source_mtime: Option<i64> = None;
-    for child in &dir.children {
-        if !child.is_dir || child.is_symlink {
-            continue;
+    pending: Vec<(PathBuf, u64, DeleteSafety)>,
+    results: Vec<StaleDevArtifact>,
+}
+
+impl StaleScan {
+    /// Visit each source subtree once. A project consumes its candidates on
+    /// return, when the newest timestamp across all modules is known. Outside
+    /// marked projects each directory owns only its immediate artifacts.
+    fn walk(&mut self, dir: &FileEntry, cursor: &mut PathCursor, in_project: bool) -> i64 {
+        let start = self.pending.len();
+        let project = starts_project(dir, in_project);
+        let mut newest = 0;
+        for child in &dir.children {
+            if child.is_symlink || child.name == ".git" {
+                continue;
+            }
+            if !child.is_dir {
+                newest = newest.max(child.mtime_secs);
+                continue;
+            }
+            let saved = cursor.push_entry_name(&child.name);
+            if is_dev_artifact_dir(&child.name.as_os_str().to_string_lossy()) {
+                if child.is_complete
+                    && !child.has_err
+                    && !child.has_excluded_descendant()
+                    && !child.rule_recheck()
+                    && !child.contains_recheck()
+                    && child.delete_safety != DeleteSafety::System
+                {
+                    self.pending.push((
+                        cursor.as_path().to_owned(),
+                        child.disk_usage,
+                        child.delete_safety,
+                    ));
+                }
+            } else {
+                // Aggregate mtime includes touched caches. Only count the
+                // directory's own timestamp and its non-artifact sources.
+                let below = self.walk(child, cursor, project || in_project);
+                newest = newest.max(child.own_mtime_secs).max(below);
+            }
+            cursor.pop_to(saved);
         }
-        let name = child.name.as_os_str().to_string_lossy();
-        if name == ".git" {
-            continue;
-        }
-        let saved = cursor.push_entry_name(&child.name);
-        if is_dev_artifact_dir(&name) {
-            if dir.is_complete
+        if project || !in_project {
+            let idle_days = (self.now_secs.saturating_sub(newest) / DAY_SECS).max(0) as u64;
+            if newest > 0
+                && idle_days >= self.stale_days
+                && dir.is_complete
                 && !dir.has_err
                 && !dir.has_excluded_descendant()
-                && child.is_complete
-                && !child.has_err
-                && !child.has_excluded_descendant()
-                && !child.contains_recheck()
-                && child.delete_safety != DeleteSafety::System
             {
-                let src_mtime = *lazy_source_mtime.get_or_insert_with(|| newest_source_mtime(dir));
-                if src_mtime > 0 {
-                    let idle_days = (now_secs.saturating_sub(src_mtime) / DAY_SECS).max(0) as u64;
-                    if idle_days >= stale_days {
-                        let path = cursor.as_path().to_path_buf();
-                        let project_path = path
-                            .parent()
-                            .map(|p| p.to_path_buf())
-                            .unwrap_or_else(|| path.clone());
-                        out.push(StaleDevArtifact {
-                            path,
-                            project_path,
-                            size: child.disk_usage,
-                            last_source_mtime: src_mtime,
-                            idle_days,
-                            safety: child.delete_safety,
-                        });
-                    }
+                for (path, size, safety) in self.pending.drain(start..) {
+                    self.results.push(StaleDevArtifact {
+                        path,
+                        project_path: cursor.as_path().to_owned(),
+                        size,
+                        last_source_mtime: newest,
+                        idle_days,
+                        safety,
+                    });
                 }
+            } else {
+                self.pending.truncate(start);
             }
-        } else if !child.rule_recheck() {
-            walk_projects(child, cursor, now_secs, stale_days, out);
         }
-        cursor.pop_to(saved);
+        newest
     }
 }
 
@@ -310,6 +329,42 @@ mod tests {
 
         let empty_text = format_stale_artifacts_report(Path::new("/ws"), &[], 90);
         assert!(empty_text.contains("No stale dev artifacts found."));
+    }
+
+    #[test]
+    fn workspace_activity_and_recheck_rules_cover_nested_artifacts() {
+        let now = 2_000_000_000;
+        let old = now - 120 * DAY_SECS;
+        let path = Path::new("/ws");
+        let mut repo = FileEntry::new_dir("ws", 1, 1, GhostKind::None, DeleteSafety::UserData);
+        repo.children.push(file_with_mtime(".git", 1, now));
+        let mut module =
+            FileEntry::new_dir("module", 1, 2, GhostKind::None, DeleteSafety::UserData);
+        module.children.push(file_with_mtime("Cargo.toml", 1, old));
+        module.children.push(FileEntry::new_dir(
+            "target",
+            1,
+            3,
+            GhostKind::BuildCache,
+            DeleteSafety::Safe,
+        ));
+        repo.children.push(module);
+        repo.children.push(file_with_mtime("lib.rs", 1, now));
+        assert!(collect_stale_dev_artifacts(path, &repo, now, 90).is_empty());
+        repo.children.pop();
+        let found = collect_stale_dev_artifacts(path, &repo, now, 90);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].project_path, path);
+        assert_eq!(found[0].idle_days, 120);
+        for pattern in ["**/target", "**/ws"] {
+            let mut tree = repo.clone();
+            let cfg = crate::config::parse_config(&format!(
+                "[[rules]]\npattern=\"{pattern}\"\nsafety=\"recheck\""
+            ))
+            .unwrap();
+            crate::config::apply_custom_rules_to_tree(path, &mut tree, &cfg.rules);
+            assert!(collect_stale_dev_artifacts(path, &tree, now, 90).is_empty());
+        }
     }
 
     #[test]

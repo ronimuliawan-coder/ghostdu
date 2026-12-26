@@ -106,11 +106,28 @@ impl App {
         }
     }
 
+    /// A scoped Janitor still needs sibling activity from the project in
+    /// the scanned tree. Stop at the first enclosing project or the scope.
+    fn stale_scan_root(&self) -> (PathBuf, &FileEntry) {
+        let mut path = self.root_path.clone();
+        let mut dir: &FileEntry = &self.root_entry;
+        if self.janitor_scope == JanitorScope::Current {
+            for &index in &self.path_stack {
+                if crate::ops::stale::starts_project(dir, false) || index >= dir.children.len() {
+                    break;
+                }
+                dir = &dir.children[index];
+                path.push(dir.name.as_os_str());
+            }
+        }
+        (path, dir)
+    }
+
     pub(super) fn rebuild_janitor(&mut self) {
         // Borrow the scope for collection; store the owned rows after it ends.
         let cats = {
             let (scope_path, scope) = self.janitor_scope_root();
-            Self::collect_janitor(&scope_path, scope, self.stale_days)
+            self.collect_janitor(&scope_path, scope)
         };
         self.janitor_cats = cats;
         self.janitor_cursor = self.janitor_cursor.min(self.janitor_row_count().max(1) - 1);
@@ -372,11 +389,7 @@ impl App {
     /// Collect toggleable janitor rows under `scope` using the shared planner
     /// plus a separate opt-in `Stale Dev Artifacts` section (kept out of
     /// `ops::plan` so unattended `--trash`/`--delete --yes` never touches `RECHECK`).
-    fn collect_janitor(
-        scope_path: &Path,
-        scope: &FileEntry,
-        stale_days: u64,
-    ) -> Vec<JanitorCategory> {
+    fn collect_janitor(&self, scope_path: &Path, scope: &FileEntry) -> Vec<JanitorCategory> {
         let mut cats: Vec<JanitorCategory> = collect_cleanable_groups(scope_path, scope)
             .into_iter()
             .map(|mut group| {
@@ -403,11 +416,12 @@ impl App {
                 }
             })
             .collect();
+        let (base_path, base) = self.stale_scan_root();
         let mut stale = crate::ops::collect_stale_dev_artifacts(
-            scope_path,
-            scope,
+            &base_path,
+            base,
             crate::fs::unix_now_secs(),
-            stale_days,
+            self.stale_days,
         );
         let planned: std::collections::BTreeSet<&Path> = cats
             .iter()
@@ -417,6 +431,8 @@ impl App {
             .collect();
         stale.retain(|item| {
             item.safety != crate::fs::entry::DeleteSafety::UserData
+                && item.path != scope_path
+                && item.path.starts_with(scope_path)
                 && !item.path.ancestors().any(|p| planned.contains(p))
                 && !planned
                     .range(item.path.as_path()..)
@@ -463,6 +479,85 @@ impl App {
 mod tests {
     use super::*;
     use crate::fs::entry::{DeleteSafety, GhostKind};
+
+    #[test]
+    fn scoped_janitor_uses_sibling_activity_without_offering_sibling_artifacts() {
+        let now = crate::fs::unix_now_secs();
+        let old = now - 200 * 86_400;
+        let mut root = FileEntry::new_dir("ws", 1, 1, GhostKind::None, DeleteSafety::UserData);
+        let mut repo = FileEntry::new_dir("repo", 1, 5, GhostKind::None, DeleteSafety::UserData);
+        let mut manifest = FileEntry::new_file(
+            "package.json",
+            1,
+            1,
+            false,
+            1,
+            2,
+            GhostKind::None,
+            DeleteSafety::UserData,
+        );
+        manifest.mtime_secs = old;
+        let mut module = FileEntry::new_dir("pkg", 1, 3, GhostKind::None, DeleteSafety::UserData);
+        let artifact = FileEntry::new_dir(
+            "node_modules",
+            1,
+            4,
+            GhostKind::DependencyTree,
+            DeleteSafety::Recheck,
+        );
+        module.children.extend([manifest.clone(), artifact.clone()]);
+        manifest.mtime_secs = now;
+        repo.children.extend([module, manifest, artifact]);
+        root.children.push(repo);
+        let mut app = App::new(Path::new("/ws"), root);
+        app.path_stack = vec![0, 0];
+        app.open_janitor();
+        assert!(app.janitor_cats.iter().all(|c| c.items.is_empty()));
+        app.root_entry_mut().children[0].children[1].mtime_secs = old;
+        app.rebuild_janitor();
+        let items: Vec<_> = app.janitor_cats.iter().flat_map(|c| &c.items).collect();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].targets,
+            [PathBuf::from("/ws/repo/pkg/node_modules")]
+        );
+    }
+
+    #[test]
+    fn restricted_ancestor_blocks_janitor_and_warns_on_manual_selection_after_refresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("protected/project");
+        let path = project.join("target");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(project.join("Cargo.toml"), "").unwrap();
+        let target = FileEntry::new_dir("target", 1, 2, GhostKind::BuildCache, DeleteSafety::Safe);
+        let mut root = FileEntry::new_dir("project", 1, 1, GhostKind::None, DeleteSafety::UserData);
+        root.children.push(target.clone());
+        let mut app = App::new(&project, root.clone());
+        assert_eq!(
+            app.action_safety_flags(std::slice::from_ref(&path)),
+            (false, false)
+        );
+        app.config_rules =
+            crate::config::parse_config("[[rules]]\npattern=\"**/protected\"\nsafety=\"recheck\"")
+                .unwrap()
+                .rules;
+        app.replace_subtree(&project, root);
+        assert_eq!(
+            app.action_safety_flags(std::slice::from_ref(&path)),
+            (false, true)
+        );
+        app.open_janitor();
+        assert!(app.janitor_cats.iter().all(|c| c.items.is_empty()));
+        app.replace_subtree(&path, target);
+        assert_eq!(app.root_entry.safe_items_count(), 0);
+        assert_eq!(
+            app.find_entry(&path).unwrap().delete_safety,
+            DeleteSafety::Recheck
+        );
+        app.rebuild_janitor();
+        assert!(app.janitor_cats.iter().all(|c| c.items.is_empty()));
+    }
 
     #[test]
     fn janitor_includes_stale_dev_artifacts_category_when_present() {

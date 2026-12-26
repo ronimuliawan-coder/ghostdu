@@ -51,6 +51,10 @@ struct Cli {
     #[arg(long, visible_alias = "cm")]
     cross_mounts: bool,
 
+    /// Stop at mount boundaries even when cross_mounts is configured
+    #[arg(long, overrides_with = "cross_mounts")]
+    no_cross_mounts: bool,
+
     /// Skip paths matching PATTERN (substring, glob `*`/`?`/`**`/`[...]`, or `!` negation; repeatable, last match wins, excluded dirs are pruned)
     #[arg(long, value_name = "PATTERN")]
     exclude: Vec<String>,
@@ -75,6 +79,10 @@ struct Cli {
     #[arg(long)]
     apparent_size: bool,
 
+    /// Use disk usage even when apparent_size is configured
+    #[arg(long, overrides_with = "apparent_size")]
+    no_apparent_size: bool,
+
     /// Show per-file Btrfs CoW sharing in the item panel
     #[arg(long)]
     cow: bool,
@@ -82,6 +90,10 @@ struct Cli {
     /// Enable opt-in mouse support (scroll wheel, click select, double-click enter; default off)
     #[arg(long)]
     mouse: bool,
+
+    /// Disable mouse capture even when mouse is configured
+    #[arg(long, overrides_with = "mouse")]
+    no_mouse: bool,
 
     /// Query Btrfs subvolume and qgroup exclusive/shared space (requires CAP_SYS_ADMIN and enabled quotas)
     #[arg(long, conflicts_with_all = ["export", "import", "plan", "trash", "delete", "yes", "btrfs_extents"])]
@@ -339,7 +351,7 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
         );
     }
     if cli.json {
-        return run_headless_json(target_path, &scan_options);
+        return run_headless_json(target_path, &scan_options, &cli.config_rules);
     }
 
     // Auto-detect non-interactive terminal (e.g. piped or redirected)
@@ -978,6 +990,7 @@ fn run_imported(
         return Ok(status);
     }
     if cli.json {
+        ghostdu::config::restrict_cleanup(&tree.root_path, &mut tree.root, &cli.config_rules);
         println!(
             "{}",
             build_summary_json(&tree.root, &tree.root_path, false, None, None, None)
@@ -1617,13 +1630,13 @@ struct ErrorReportJson {
 }
 
 fn apply_config_defaults(cli: &mut Cli, cfg: ghostdu::config::Config) {
-    if !cli.apparent_size {
+    if !cli.apparent_size && !cli.no_apparent_size {
         cli.apparent_size = cfg.apparent_size.unwrap_or(false);
     }
-    if !cli.cross_mounts {
+    if !cli.cross_mounts && !cli.no_cross_mounts {
         cli.cross_mounts = cfg.cross_mounts.unwrap_or(false);
     }
-    if !cli.mouse {
+    if !cli.mouse && !cli.no_mouse {
         cli.mouse = cfg.mouse.unwrap_or(false);
     }
     if cli.stale_days.is_none() {
@@ -2520,8 +2533,9 @@ fn run_plan(
 fn run_headless_json(
     target_path: PathBuf,
     opts: &ScannerOptions,
+    rules: &[ghostdu::config::CustomSafetyRule],
 ) -> Result<i32, Box<dyn std::error::Error>> {
-    with_cli_scan(&target_path, opts, &[], true, "summary", |scanned| {
+    with_cli_scan(&target_path, opts, rules, true, "summary", |scanned| {
         let fs_info = ghostdu::fs::query_fs_info(&scanned.root_path);
         let docker_info = ghostdu::ghost::fetch_docker_disk_info();
         let deleted_open = ghostdu::ghost::scan_deleted_open_files();
@@ -4169,6 +4183,34 @@ mod cli_tests {
         );
     }
 
+    #[test]
+    fn negative_cli_flags_preserve_config_rules_and_excludes() {
+        let cfg = ghostdu::config::parse_config(
+            "mouse=true\napparent_size=true\ncross_mounts=true\nexclude=[\"*.log\"]\n[[rules]]\npattern=\"keep\"\nsafety=\"recheck\""
+        ).unwrap();
+        let mut cli = parse(&[
+            "ghostdu",
+            "--cm",
+            "--no-cross-mounts",
+            "--no-mouse",
+            "--no-apparent-size",
+        ]);
+        apply_config_defaults(&mut cli, cfg);
+        assert!(!cli.cross_mounts && !cli.mouse && !cli.apparent_size);
+        assert_eq!(cli.exclude, ["*.log"]);
+        assert_eq!(cli.config_rules.len(), 1);
+        let cli = parse(&[
+            "ghostdu",
+            "--no-mouse",
+            "--mouse",
+            "--no-apparent-size",
+            "--apparent-size",
+            "--no-cross-mounts",
+            "--cm",
+        ]);
+        assert!(cli.cross_mounts && cli.mouse && cli.apparent_size);
+    }
+
     fn sort_name(sort: SortArg) -> &'static str {
         match sort {
             SortArg::Size => "size",
@@ -4333,14 +4375,17 @@ mod pty_session_tests {
                 path,
                 summary: false,
                 cross_mounts: false,
+                no_cross_mounts: false,
                 exclude: Vec::new(),
                 depth: None,
                 safe_only: false,
                 ghost_only: false,
                 hide_ghost: false,
                 apparent_size: false,
+                no_apparent_size: false,
                 cow: false,
                 mouse: false,
+                no_mouse: false,
                 btrfs_qgroups: false,
                 btrfs_extents: false,
                 types: false,
@@ -4453,14 +4498,17 @@ mod interactive_driver_tests {
                 path,
                 summary: false,
                 cross_mounts: false,
+                no_cross_mounts: false,
                 exclude: Vec::new(),
                 depth: None,
                 safe_only: false,
                 ghost_only: false,
                 hide_ghost: false,
                 apparent_size: false,
+                no_apparent_size: false,
                 cow: false,
                 mouse: false,
+                no_mouse: false,
                 btrfs_qgroups: false,
                 btrfs_extents: false,
                 types: false,

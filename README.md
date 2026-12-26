@@ -167,7 +167,11 @@ scan shows a warning in the modal and returns exit code `3` with `--types`.
 
 ### Configuration file (`~/.config/ghostdu/config.toml`)
 
-`ghostdu` loads `$XDG_CONFIG_HOME/ghostdu/config.toml` (or `~/.config/ghostdu/config.toml`) if present. CLI flags always override config defaults; use `--config <FILE>` or `--no-config` to override or bypass it. Invalid TOML, unknown keys (including `yes`), invalid globs, or attempting to set `safety = "system"` exits with code `2`.
+`ghostdu` loads `$XDG_CONFIG_HOME/ghostdu/config.toml` (or `~/.config/ghostdu/config.toml`) if present. Use `--config <FILE>` to select another file, `--config /dev/stdin` for piped settings or `--no-config` to skip loading settings. The input limit is 64 KiB.
+
+CLI flags override config defaults. Use `--no-cross-mounts`, `--no-apparent-size` or `--no-mouse` to turn off an individual setting while keeping exclusions and safety rules. When both forms are present, the last one wins.
+
+The supported TOML subset uses the keys below, double-quoted strings with escapes, and `[[rules]]` tables. The `exclude` array can span lines and include comments and a trailing comma. Invalid settings, unknown keys (including `yes`), invalid globs and `safety = "system"` cause exit code `2`.
 
 ```toml
 apparent_size = false
@@ -183,7 +187,9 @@ safety = "safe"          # only "safe" or "recheck"; never downgrades protected 
 label = "local temp cache"
 ```
 
-A `recheck` rule keeps the matching path and its contents out of unattended cleanup. A `safe` rule cannot expand unattended cleanup. In Janitor, select stale artifacts individually.
+A `recheck` rule keeps the matching path and its contents out of Janitor, unattended cleanup and JSON safe totals, even when a scan starts inside the protected directory. Manual selection still shows a warning. A `safe` rule cannot expand unattended cleanup or JSON safe totals.
+
+For stale artifacts, ghostdu checks activity across the enclosing Git checkout or project marked by a manifest such as `Cargo.toml`, `package.json`, `pyproject.toml` or `settings.gradle`. Only markers and sources within the scanned tree are available. Without a marker, the artifact's parent is the project. Select stale artifacts individually in Janitor.
 
 Run `ghostdu --help` for every flag (`--cross-mounts`/`--cm`, `--exclude`, `--depth`, `--safe-only`, `--ghost-only`, `--hide-ghost`, `--apparent-size`, `--cow`, `--sort`, `--config`, `--no-config`, `--mouse`, `--print-completions`, `--print-manpage`). See [JSON_SCHEMA.md](JSON_SCHEMA.md) for the frozen JSON format and exit codes (`0` ok, `1` error/refused, `2` bad flags, `3` partial).
 

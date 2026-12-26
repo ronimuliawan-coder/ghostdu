@@ -1,4 +1,4 @@
-use crate::fs::entry::{DeleteSafety, FileEntry, PathCursor};
+use crate::fs::entry::{FileEntry, PathCursor};
 use crate::fs::scanner::ScannerOptions;
 /// Live-daemon prune; gated with its definition (excluded from coverage).
 #[cfg(not(tarpaulin_include))]
@@ -511,13 +511,7 @@ impl App {
                 .map(|c| c.mtime_secs)
                 .fold(0, Ord::max);
             entry.mtime_secs = entry.own_mtime_secs.max(newest_child);
-            if entry.delete_safety == DeleteSafety::Safe && !entry.contains_recheck() {
-                entry.safe_reclaimable = total_reclaimable;
-                entry.safe_items = 1;
-            } else {
-                entry.safe_reclaimable = total_safe_reclaimable;
-                entry.safe_items = total_safe_items;
-            }
+            entry.update_safe_totals(total_safe_reclaimable, total_safe_items);
         }
 
         fn apply(

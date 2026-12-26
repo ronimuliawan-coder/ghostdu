@@ -559,6 +559,17 @@ impl FileEntry {
         );
     }
 
+    /// Shared by full rule application and incremental ancestor recomputation.
+    pub(crate) fn update_safe_totals(&mut self, child_bytes: u64, child_items: usize) {
+        (self.safe_reclaimable, self.safe_items) = if self.rule_recheck() {
+            (0, 0)
+        } else if self.delete_safety == DeleteSafety::Safe && !self.contains_recheck() {
+            (self.reclaimable, 1)
+        } else {
+            (child_bytes, child_items)
+        };
+    }
+
     fn set_scan_flag(&mut self, mask: u8, value: bool) {
         if value {
             self.scan_flags |= mask;

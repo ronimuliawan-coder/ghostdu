@@ -87,13 +87,19 @@ pub fn resolve_default_config_path() -> Option<PathBuf> {
 /// A missing default config returns `Config::default()`, whereas a missing
 /// explicit `--config PATH` or any parse/validation error returns `Err`.
 pub fn load_config(explicit_path: Option<&Path>, no_config: bool) -> Result<Config, String> {
-    load_config_with_default(explicit_path, no_config, resolve_default_config_path())
+    load_config_with_default(
+        explicit_path,
+        no_config,
+        resolve_default_config_path(),
+        &mut std::io::stdin(),
+    )
 }
 
 fn load_config_with_default(
     explicit_path: Option<&Path>,
     no_config: bool,
     default_path: Option<PathBuf>,
+    stdin: &mut dyn Read,
 ) -> Result<Config, String> {
     if no_config {
         return Ok(Config::default());
@@ -105,7 +111,12 @@ fn load_config_with_default(
             None => return Ok(Config::default()),
         },
     };
-    let file = match std::fs::OpenOptions::new()
+    // Only explicit stdin may wait for a producer. Keep arbitrary FIFOs
+    // nonblocking until we can check the opened file's type.
+    if required && path == Path::new("/dev/stdin") {
+        return read_config(&path, stdin);
+    }
+    let mut file = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(&path)
@@ -122,12 +133,16 @@ fn load_config_with_default(
         }
         Err(e) => return Err(format!("Cannot open config '{}': {e}", path.display())),
     };
-    if !file.metadata().is_ok_and(|m| m.is_file()) && !(required && path == Path::new("/dev/stdin"))
-    {
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
         return Err(format!("Config '{}' is not a regular file", path.display()));
     }
+    read_config(&path, &mut file)
+}
+
+fn read_config(path: &Path, reader: &mut dyn Read) -> Result<Config, String> {
     let mut bytes = Vec::new();
-    file.take(MAX_CONFIG_BYTES + 1)
+    reader
+        .take(MAX_CONFIG_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Cannot read config '{}': {e}", path.display()))?;
     if bytes.len() as u64 > MAX_CONFIG_BYTES {
@@ -213,11 +228,32 @@ fn parse_quoted_string(raw: &str) -> Result<String, String> {
             match chars.next() {
                 Some('"') => out.push('"'),
                 Some('\\') => out.push('\\'),
+                Some('b') => out.push('\x08'),
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('f') => out.push('\x0c'),
+                Some('r') => out.push('\r'),
+                Some('e') => out.push('\x1b'),
+                Some(escape @ ('x' | 'u' | 'U')) => {
+                    let digits = match escape {
+                        'x' => 2,
+                        'u' => 4,
+                        _ => 8,
+                    };
+                    let mut code = 0;
+                    for _ in 0..digits {
+                        let hex = chars.next().and_then(|c| c.to_digit(16)).ok_or_else(|| {
+                            format!("expected {digits} hex digits after '\\{escape}'")
+                        })?;
+                        code = code * 16 + hex;
+                    }
+                    out.push(char::from_u32(code).ok_or("invalid Unicode scalar in string")?);
+                }
                 Some(other) => return Err(format!("unsupported escape '\\{other}'")),
                 None => return Err("trailing backslash in string".to_string()),
             }
         } else {
-            if ch == '"' || ch.is_control() {
+            if ch == '"' || (ch.is_control() && ch != '\t') {
                 return Err("unescaped quote or control character in string".to_string());
             }
             out.push(ch);
@@ -295,7 +331,8 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
     let mut seen_top = HashSet::new();
     let mut current_rule: Option<PendingRule> = None;
 
-    for (idx, raw_line) in text.lines().enumerate() {
+    let mut lines = text.lines().enumerate();
+    while let Some((idx, raw_line)) = lines.next() {
         let line_no = idx + 1;
         let line = strip_comment(raw_line).trim();
         if line.is_empty() {
@@ -355,7 +392,20 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
             "stale_days" => config.stale_days = Some(parse_positive_u64(val)?),
             "sort" => config.sort = Some(ConfigSort::parse(&parse_quoted_string(val)?)?),
             "exclude" => {
-                let patterns = parse_string_array(val)?;
+                let mut array = val.to_owned();
+                if val.starts_with('[') && !val.ends_with(']') {
+                    for (_, continuation) in lines.by_ref() {
+                        let part = strip_comment(continuation).trim();
+                        // Preserve newlines so split basic strings remain invalid.
+                        array.push('\n');
+                        array.push_str(part);
+                        if part.ends_with(']') {
+                            break;
+                        }
+                    }
+                }
+                let patterns =
+                    parse_string_array(&array).map_err(|e| format!("line {line_no}: {e}"))?;
                 validate_exclude_patterns(&patterns).map_err(|e| format!("line {line_no}: {e}"))?;
                 config.exclude = patterns;
             }
@@ -371,46 +421,57 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
     Ok(config)
 }
 
-/// Last matching custom rule for `path`, or `None`.
-/// Hard invariant: protected `DeleteSafety::System` paths can never be overridden.
+fn direct_rule<'a>(path: &Path, rules: &'a [CustomSafetyRule]) -> Option<&'a CustomSafetyRule> {
+    rules.iter().rev().find(|rule| rule.matches(path))
+}
+
+fn ancestor_restriction<'a>(
+    path: &Path,
+    rules: &'a [CustomSafetyRule],
+) -> Option<&'a CustomSafetyRule> {
+    path.ancestors().skip(1).find_map(|parent| {
+        direct_rule(parent, rules).filter(|rule| rule.safety == DeleteSafety::Recheck)
+    })
+}
+
+/// Last match per path. A restriction on any enclosing directory takes
+/// precedence over a SAFE rule on a child, even outside the scan root.
 pub fn match_custom_rule<'a>(
     path: &Path,
     base_safety: DeleteSafety,
     rules: &'a [CustomSafetyRule],
 ) -> Option<&'a CustomSafetyRule> {
-    if base_safety == DeleteSafety::System {
+    if base_safety == DeleteSafety::System || rules.is_empty() {
         return None;
     }
-    rules.iter().rev().find(|rule| rule.matches(path))
+    ancestor_restriction(path, rules).or_else(|| direct_rule(path, rules))
 }
 
-/// Applies custom `[[rules]]` in memory after scanning and recomputes
-/// `safe_reclaimable` / `safe_items` bottom-up so Explorer headers, `c` filter,
-/// and Janitor reflect custom tiers without changing `FileEntry` size.
+/// Apply interactive tiers in memory, including on incremental subtree refreshes.
 pub fn apply_custom_rules_to_tree(
     root_path: &Path,
     root: &mut FileEntry,
     rules: &[CustomSafetyRule],
 ) {
-    if rules.is_empty() {
-        return;
-    }
-    let mut cursor = PathCursor::new(root_path);
-    apply_node_rules(root, &mut cursor, rules, true);
+    apply_rules(root_path, root, rules, true);
 }
 
 /// Unattended cleanup accepts restrictions only. A custom SAFE rule cannot add targets.
 pub fn restrict_cleanup(root_path: &Path, root: &mut FileEntry, rules: &[CustomSafetyRule]) {
+    apply_rules(root_path, root, rules, false);
+}
+
+fn apply_rules(path: &Path, root: &mut FileEntry, rules: &[CustomSafetyRule], allow_safe: bool) {
     if !rules.is_empty() {
-        // A narrower scan cannot bypass a restriction on the enclosing directory.
-        if root_path.ancestors().skip(1).any(|p| {
-            match_custom_rule(p, DeleteSafety::UserData, rules)
-                .is_some_and(|r| r.safety == DeleteSafety::Recheck)
-        }) {
-            root.restrict_cleanup();
-            return;
-        }
-        apply_node_rules(root, &mut PathCursor::new(root_path), rules, false);
+        // Check outside the scan once, then carry protection down the tree.
+        let inherited = ancestor_restriction(path, rules).is_some();
+        apply_node_rules(
+            root,
+            &mut PathCursor::new(path),
+            rules,
+            allow_safe,
+            inherited,
+        );
     }
 }
 
@@ -419,34 +480,44 @@ fn apply_node_rules(
     cursor: &mut PathCursor,
     rules: &[CustomSafetyRule],
     allow_safe: bool,
+    inherited: bool,
 ) {
-    if let Some(rule) = match_custom_rule(cursor.as_path(), node.delete_safety, rules) {
-        if rule.safety == DeleteSafety::Recheck {
-            node.restrict_cleanup();
-        }
-        if allow_safe || rule.safety == DeleteSafety::Recheck {
-            node.delete_safety = rule.safety;
+    let original = node.delete_safety;
+    let tier = if inherited {
+        Some(DeleteSafety::Recheck)
+    } else {
+        direct_rule(cursor.as_path(), rules).map(|rule| rule.safety)
+    };
+    if tier == Some(DeleteSafety::Recheck) {
+        node.restrict_cleanup();
+    }
+    if let Some(safety) = tier {
+        if node.delete_safety != DeleteSafety::System
+            && (allow_safe || safety == DeleteSafety::Recheck)
+        {
+            node.delete_safety = safety;
         }
     }
     if node.is_dir {
+        let restricted = node.rule_recheck();
         let mut child_safe_bytes = 0u64;
         let mut child_safe_items = 0usize;
         for child in &mut node.children {
             let saved = cursor.push_entry_name(&child.name);
-            apply_node_rules(child, cursor, rules, allow_safe);
+            apply_node_rules(child, cursor, rules, allow_safe, restricted);
             cursor.pop_to(saved);
             child_safe_bytes = child_safe_bytes.saturating_add(child.safe_reclaimable_bytes());
             child_safe_items = child_safe_items.saturating_add(child.safe_items_count());
         }
         node.refresh_rule_flags();
-        node.safe_reclaimable = child_safe_bytes;
-        node.safe_items = child_safe_items;
-    } else if node.delete_safety == DeleteSafety::Safe {
-        node.safe_reclaimable = node.reclaimable;
-        node.safe_items = 1;
-    } else {
-        node.safe_reclaimable = 0;
-        node.safe_items = 0;
+        node.update_safe_totals(child_safe_bytes, child_safe_items);
+    } else if node.delete_safety != original {
+        // Untouched leaves retain the scanner's hard-link deduplication.
+        (node.safe_reclaimable, node.safe_items) = if node.delete_safety == DeleteSafety::Safe {
+            (node.reclaimable, 1)
+        } else {
+            (0, 0)
+        };
     }
 }
 
@@ -574,6 +645,113 @@ safety = "recheck"
     }
 
     #[test]
+    fn parses_multiline_arrays_and_basic_string_escapes() {
+        let cfg = parse_config(
+            r#"
+            exclude = [ # project defaults
+                "*.l\u006fg", # keep order
+                "!keep.log",
+                "a#b],\"c",
+                "\U0001F600",
+            ] # end
+            [[rules]]
+            pattern = "cache"
+            safety = "recheck"
+            label = "keep\nthis\tfolder"
+        "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.exclude, ["*.log", "!keep.log", "a#b],\"c", "😀"]);
+        assert_eq!(
+            cfg.rules[0].display_reason(),
+            "config rule: keep␊this␉folder"
+        );
+        assert_eq!(
+            parse_quoted_string(r#""\b\t\n\f\r\e\x41""#).unwrap(),
+            "\x08\t\n\x0c\r\x1bA"
+        );
+        for invalid in [
+            r#""\u123""#,
+            r#""\uD800""#,
+            r#""\U00110000""#,
+            r#""\u00ZZ""#,
+        ] {
+            assert!(parse_quoted_string(invalid).is_err());
+        }
+        for invalid in [
+            "exclude = [\n\"a\"\n\"b\"]",
+            "exclude = [\n\"a\nb\"]",
+            "exclude = [\n\"a\",",
+        ] {
+            assert!(parse_config(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn inherited_restriction_wins_over_safe_children_and_preserves_siblings() {
+        let rules = parse_config(
+            r#"
+            [[rules]]
+            pattern = "**/protected"
+            safety = "recheck"
+            [[rules]]
+            pattern = "**/target"
+            safety = "safe"
+        "#,
+        )
+        .unwrap()
+        .rules;
+        let mut root = FileEntry::new_dir("ws", 1, 1, GhostKind::None, DeleteSafety::UserData);
+        let mut parent =
+            FileEntry::new_dir("protected", 1, 2, GhostKind::None, DeleteSafety::UserData);
+        let mut target =
+            FileEntry::new_dir("target", 1, 3, GhostKind::BuildCache, DeleteSafety::Safe);
+        target.reclaimable = 500;
+        parent.children.push(target.clone());
+        root.children.push(parent);
+        root.children.push(FileEntry::new_file(
+            "other",
+            42,
+            42,
+            false,
+            1,
+            4,
+            GhostKind::BuildCache,
+            DeleteSafety::Safe,
+        ));
+        let mut duplicate = root.children[1].clone();
+        duplicate.name = "duplicate".into();
+        duplicate.reclaimable = 0;
+        duplicate.safe_reclaimable = 0;
+        duplicate.safe_items = 0;
+        root.children.push(duplicate);
+        let path = Path::new("/ws/protected/target");
+        assert_eq!(
+            match_custom_rule(path, DeleteSafety::Safe, &rules)
+                .unwrap()
+                .safety,
+            DeleteSafety::Recheck
+        );
+        for apply in [apply_custom_rules_to_tree, restrict_cleanup] {
+            let mut tree = root.clone();
+            apply(Path::new("/ws"), &mut tree, &rules);
+            assert_eq!(
+                (tree.safe_reclaimable_bytes(), tree.safe_items_count()),
+                (42, 1)
+            );
+            assert_eq!(tree.children[0].safe_reclaimable_bytes(), 0);
+            assert!(tree.children[0].children[0].rule_recheck());
+            let mut nested = target.clone();
+            apply(path, &mut nested, &rules);
+            assert_eq!(nested.delete_safety, DeleteSafety::Recheck);
+            assert_eq!(
+                (nested.safe_reclaimable_bytes(), nested.safe_items_count()),
+                (0, 0)
+            );
+        }
+    }
+
+    #[test]
     fn rejects_invalid_config_inputs_and_handles_loading() {
         assert!(parse_config(r#"exclude = ["*.rs" "*.md"]"#).is_err());
         assert!(parse_config("stale_days = 01").is_err());
@@ -626,19 +804,47 @@ safety = "recheck"
 
         assert!(parse_quoted_string("\"a\\\"").is_err());
         assert!(parse_string_array("[\"unterminated]").is_err());
-        assert!(load_config_with_default(None, false, None)
-            .unwrap()
-            .rules
-            .is_empty());
+        assert!(
+            load_config_with_default(None, false, None, &mut std::io::empty())
+                .unwrap()
+                .rules
+                .is_empty()
+        );
 
         // Load semantics.
         assert!(load_config(None, true).unwrap().rules.is_empty());
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing.toml");
         assert!(load_config(Some(&missing), false).is_err());
+        let dangling = dir.path().join("dangling.toml");
+        std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+        assert!(
+            load_config_with_default(None, false, Some(dangling), &mut std::io::empty()).is_err()
+        );
+        let mut unreadable = std::fs::File::open(dir.path()).unwrap();
+        assert!(read_config(dir.path(), &mut unreadable)
+            .unwrap_err()
+            .contains("Cannot read config"));
 
-        assert!(load_config_with_default(None, false, Some(missing)).is_ok());
-        assert!(load_config_with_default(None, false, Some(dir.path().to_owned())).is_err());
+        assert!(
+            load_config_with_default(None, false, Some(missing), &mut std::io::empty()).is_ok()
+        );
+        assert!(load_config_with_default(
+            None,
+            false,
+            Some(dir.path().to_owned()),
+            &mut std::io::empty()
+        )
+        .is_err());
+        let from_stdin = |mut bytes: &[u8]| {
+            load_config_with_default(Some(Path::new("/dev/stdin")), false, None, &mut bytes)
+        };
+        assert_eq!(from_stdin(b"mouse=true").unwrap().mouse, Some(true));
+        assert!(from_stdin(&vec![b' '; MAX_CONFIG_BYTES as usize]).is_ok());
+        assert!(from_stdin(&vec![b' '; MAX_CONFIG_BYTES as usize + 1])
+            .unwrap_err()
+            .contains("exceeds 65536 byte limit"));
+        assert!(from_stdin(&[0xff]).is_err());
         let valid = dir.path().join("config.toml");
         std::fs::write(&valid, "stale_days = 14\n").unwrap();
         assert_eq!(
