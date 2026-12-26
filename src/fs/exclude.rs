@@ -12,6 +12,7 @@ pub fn validate_exclude_patterns(patterns: &[String]) -> Result<(), String> {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ExcludeMatcher {
     rules: Vec<ExcludeRule>,
+    pub(super) skip_dir: Option<std::path::PathBuf>,
 }
 
 impl ExcludeMatcher {
@@ -20,10 +21,22 @@ impl ExcludeMatcher {
             .iter()
             .map(|p| parse_exclude_rule(p))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { rules })
+        Ok(Self {
+            rules,
+            skip_dir: None,
+        })
     }
 
     pub(crate) fn is_excluded(&self, path: &Path) -> bool {
+        // A private snapshot store is an exact filesystem path. Never treat
+        // its bytes as a user glob or let a negated rule re-include it.
+        if self
+            .skip_dir
+            .as_ref()
+            .is_some_and(|dir| dir.as_os_str() == path.as_os_str())
+        {
+            return true;
+        }
         if self.rules.is_empty() {
             return false;
         }

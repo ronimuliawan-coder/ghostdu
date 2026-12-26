@@ -25,6 +25,15 @@ request as the change (and keep the local developer QA checklist in sync).
   bounded-timeout `notify-send`). Short-circuits with exit `0` and no scan below threshold, prints
   up to three complete candidates on the checked filesystem and exits `1` at/above threshold.
   Uses space available to ordinary users and exits `2` on invalid thresholds or scan errors.
+- The `b` / `B` modal and read-only `--btrfs-snapshots` report now show exclusive and
+  shared bytes for mounted Btrfs snapshots when qgroup accounting is available.
+  Snapshot stores are labeled separately because their sizes exclude nested snapshots.
+- Interactive diff TUI (`--diff-tui <BEFORE> <AFTER>`) with `+`/`-` bars, filter/sort cycling, and
+  partial-snapshot warnings, plus saved growth snapshots (`--snapshot-save` under
+  `$XDG_STATE_HOME/ghostdu/snapshots/` with atomic staging and up to ten recent and weekly saves).
+  `--since <DURATION>` (`m`/`h`/`d`/`w`) compares with the newest usable baseline at least that
+  old for the same directory and scan settings. Both commands omit the snapshot store
+  and return exit code `3` when a scan used in the save or comparison is incomplete.
 - Read-only Linux hidden-hogs tab (`3. System Hogs`) in Ghost & System Storage Inspector (`Tab`/`g`),
   lazily reporting Podman rootless socket/storage, Pacman/AUR (`yay`/`paru`) cache totals with
   estimates based on keeping the two newest package versions, bounded-timeout `journalctl --disk-usage`, and Flatpak

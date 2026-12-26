@@ -162,19 +162,35 @@ struct Cli {
     stale_artifacts: bool,
 
     /// Find duplicate regular files using size -> partial SHA-256 -> full SHA-256 (text only; read-only)
-    #[arg(long, conflicts_with_all = REPORT_CONFLICTS, conflicts_with = "check_usage")]
+    #[arg(long, conflicts_with_all = REPORT_CONFLICTS, conflicts_with_all = ["check_usage", "snapshot_report"])]
     dupes: bool,
 
     /// Minimum regular file size in bytes for --dupes (default: 1048576)
-    #[arg(long, requires = "dupes", conflicts_with_all = REPORT_CONFLICTS, conflicts_with = "check_usage", value_name = "BYTES", value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, requires = "dupes", conflicts_with_all = REPORT_CONFLICTS, conflicts_with_all = ["check_usage", "snapshot_report"], value_name = "BYTES", value_parser = clap::value_parser!(u64).range(1..))]
     min_size: Option<u64>,
 
+    /// Open an interactive TUI comparing two exported snapshots
+    #[arg(long, num_args = 2, value_names = ["BEFORE", "AFTER"], group = "snapshot_report", conflicts_with_all = REPORT_CONFLICTS)]
+    diff_tui: Option<Vec<PathBuf>>,
+
+    /// Save a v2 snapshot under $XDG_STATE_HOME/ghostdu/snapshots/ (10 recent and weekly saves total)
+    #[arg(long, group = "snapshot_report", conflicts_with_all = REPORT_CONFLICTS)]
+    snapshot_save: bool,
+
+    /// Compare with the newest retained snapshot at least DURATION old with the same scan settings (e.g. 24h, 7d, 4w)
+    #[arg(long, value_name = "DURATION", group = "snapshot_report", conflicts_with_all = REPORT_CONFLICTS)]
+    since: Option<String>,
+
+    /// List mounted Btrfs snapshot space-holders with qgroup accounting when available (text only; read-only)
+    #[arg(long, group = "snapshot_report", conflicts_with_all = REPORT_CONFLICTS)]
+    btrfs_snapshots: bool,
+
     /// Check usage on PATH's filesystem only. Exit 0 below threshold, 1 for an alert, 2 on error
-    #[arg(long, value_name = "PCT", conflicts_with_all = REPORT_CONFLICTS)]
+    #[arg(long, value_name = "PCT", conflicts_with_all = REPORT_CONFLICTS, conflicts_with = "snapshot_report")]
     check_usage: Option<String>,
 
     /// Send a desktop notification via notify-send when --check-usage triggers (best effort, sanitized)
-    #[arg(long, requires = "check_usage", conflicts_with_all = REPORT_CONFLICTS, conflicts_with_all = ["dupes", "min_size"])]
+    #[arg(long, requires = "check_usage", conflicts_with_all = REPORT_CONFLICTS, conflicts_with_all = ["dupes", "min_size", "snapshot_report"])]
     notify: bool,
 
     /// Project inactivity threshold in days for --stale-artifacts and Janitor (default: 90)
@@ -317,13 +333,17 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             || cli.types
             || cli.stale_artifacts
             || cli.dupes
+            || cli.diff_tui.is_some()
+            || cli.snapshot_save
+            || cli.since.is_some()
+            || cli.btrfs_snapshots
             || cli.check_usage.is_some())
     {
         return Ok(emit_cli_error(
             cli.json,
             "diff",
             2,
-            "Cannot combine diff with --export, --import, --plan, --json, --trash, --delete, --yes, --btrfs-qgroups, --btrfs-extents, --types, --stale-artifacts, --dupes, or --check-usage",
+            "Cannot combine diff with --export, --import, --plan, --json, --trash, --delete, --yes, --btrfs-qgroups, --btrfs-extents, --types, --stale-artifacts, --dupes, --diff-tui, --snapshot-save, --since, --btrfs-snapshots, or --check-usage",
         ));
     }
 
@@ -337,8 +357,7 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
     }
 
     if let Some(ref export_file) = cli.export {
-        export_scan(target_path, &scan_options, export_file)?;
-        return Ok(0);
+        return export_scan(target_path, &scan_options, export_file);
     }
 
     if cli.trash {
@@ -378,8 +397,9 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
     if cli.btrfs_extents {
         return run_btrfs_extents(&target_path, cli.json);
     }
-
-    let effective_stale_days = cli.stale_days.unwrap_or(ghostdu::ops::DEFAULT_STALE_DAYS);
+    if cli.btrfs_snapshots {
+        return run_btrfs_snapshots(&target_path);
+    }
     if let Some(ref threshold_spec) = cli.check_usage {
         return run_check_usage_with(
             &target_path,
@@ -395,6 +415,7 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
     if (cli.types || cli.stale_artifacts || cli.dupes) && !target_path.is_dir() {
         return Err("Report requires a readable directory".into());
     }
+    let effective_stale_days = cli.stale_days.unwrap_or(ghostdu::ops::DEFAULT_STALE_DAYS);
     if cli.types {
         return run_types(target_path, &scan_options, cli.apparent_size);
     }
@@ -404,6 +425,28 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             &scan_options,
             effective_stale_days,
             &cli.config_rules,
+        );
+    }
+    if let Some(ref paths) = cli.diff_tui {
+        return run_diff_tui(&paths[0], &paths[1]);
+    }
+    if cli.snapshot_save {
+        let dir = resolve_snapshots_dir();
+        return run_snapshot_save_in(
+            target_path,
+            &scan_options,
+            dir.as_deref(),
+            fs::unix_now_secs().max(0) as u64,
+        );
+    }
+    if let Some(ref since_spec) = cli.since {
+        let dir = ghostdu::snapshots::default_snapshots_dir();
+        return run_since_in(
+            target_path,
+            &scan_options,
+            since_spec,
+            dir.as_deref(),
+            fs::unix_now_secs().max(0) as u64,
         );
     }
     if cli.dupes {
@@ -976,7 +1019,26 @@ fn open_limited_snapshot_reader(
     path: &std::path::Path,
     max_bytes: u64,
 ) -> std::io::Result<std::io::BufReader<LimitedReader<std::fs::File>>> {
-    let file = std::fs::File::open(path)?;
+    open_snapshot_reader(path, max_bytes, 0)
+}
+
+fn open_snapshot_reader(
+    path: &std::path::Path,
+    max_bytes: u64,
+    extra_flags: i32,
+) -> std::io::Result<std::io::BufReader<LimitedReader<std::fs::File>>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(extra_flags | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other("Snapshot must be a regular file"));
+    }
+    if meta.len() > max_bytes {
+        return Err(snapshot_limit_error(max_bytes));
+    }
     Ok(std::io::BufReader::new(LimitedReader {
         inner: file,
         read_bytes: 0,
@@ -1172,8 +1234,14 @@ fn export_scan(
     target_path: PathBuf,
     scan_options: &ScannerOptions,
     export_file: &std::path::Path,
-) -> Result<(), Box<dyn std::error::Error>> {
-    export_scan_with_limit(target_path, scan_options, export_file, MAX_SNAPSHOT_BYTES)
+) -> Result<i32, Box<dyn std::error::Error>> {
+    export_scan_with_limit(
+        target_path,
+        scan_options,
+        export_file,
+        MAX_SNAPSHOT_BYTES,
+        None,
+    )
 }
 
 fn export_scan_with_limit(
@@ -1181,13 +1249,29 @@ fn export_scan_with_limit(
     scan_options: &ScannerOptions,
     export_file: &std::path::Path,
     max_bytes: u64,
-) -> Result<(), Box<dyn std::error::Error>> {
+    store_path: Option<&std::path::Path>,
+) -> Result<i32, Box<dyn std::error::Error>> {
     use std::io::{BufWriter, Write};
     use std::os::unix::fs::OpenOptionsExt;
 
-    let stop_signal = Arc::new(AtomicBool::new(false));
-    let scanned =
-        scan_directory_with_options(&target_path, None, stop_signal, scan_options.clone())?;
+    let store = store_path.and_then(std::path::Path::parent);
+    let scanned = if let Some(dir) = store {
+        fs::scanner::scan_growth(&target_path, scan_options.clone(), dir)?
+    } else {
+        scan_directory_with_options(
+            &target_path,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            scan_options.clone(),
+        )?
+    };
+    // Preserve --export's existing success status. Scheduled growth saves
+    // also signal partial coverage while still publishing the snapshot.
+    let status = if store.is_some() {
+        report_status(&scanned)?
+    } else {
+        0
+    };
     let items = scanned.root.items_count;
     let apparent = scanned.root.size;
     let envelope = fs::ExportEnvelope::wrap(scanned.root_path, scanned.root);
@@ -1214,10 +1298,19 @@ fn export_scan_with_limit(
         };
         // Stream compact JSON so large trees fit well within MAX_SNAPSHOT_BYTES
         // and never buffer an entire snapshot string in memory.
-        serde_json::to_writer(&mut writer, &envelope)?;
+        if let Some(dir) = store {
+            ghostdu::snapshots::write_saved_snapshot(&mut writer, &envelope, scan_options, dir)?;
+        } else {
+            serde_json::to_writer(&mut writer, &envelope)?;
+        }
         writer.flush()?;
         drop(writer);
-        std::fs::rename(&temp_path, export_file)?;
+        if store_path.is_some() {
+            use rustix::fs::{renameat_with, RenameFlags, CWD};
+            renameat_with(CWD, &temp_path, CWD, export_file, RenameFlags::NOREPLACE)?;
+        } else {
+            std::fs::rename(&temp_path, export_file)?;
+        }
         Ok(())
     })();
     // Remove only the staging file this invocation created; the final
@@ -1230,9 +1323,9 @@ fn export_scan_with_limit(
         "Exported {} ({} apparent) to {}",
         format_count(items),
         format_size(apparent),
-        export_file.display()
+        sanitize_control_chars(&store_path.unwrap_or(export_file).to_string_lossy())
     );
-    Ok(())
+    Ok(status)
 }
 
 /// Docker section of the headless summary, pure so tests can fabricate both
@@ -1779,6 +1872,224 @@ fn run_stale_artifacts(
     Ok(status)
 }
 
+fn load_diff_state(
+    before_path: &std::path::Path,
+    after_path: &std::path::Path,
+) -> Result<ghostdu::snapshots::DiffTuiState, Box<dyn std::error::Error>> {
+    let before = open_limited_snapshot_reader(before_path, MAX_SNAPSHOT_BYTES)?;
+    let after = open_limited_snapshot_reader(after_path, MAX_SNAPSHOT_BYTES)?;
+    let report = ghostdu::diff::diff_snapshot_readers(before, after)?;
+    let title = format!("{} -> {}", before_path.display(), after_path.display());
+    Ok(ghostdu::snapshots::DiffTuiState::from_report(
+        &report, title,
+    ))
+}
+
+#[cfg(not(tarpaulin_include))]
+fn run_diff_tui(
+    before_path: &std::path::Path,
+    after_path: &std::path::Path,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    run_diff_tui_with_tty(
+        before_path,
+        after_path,
+        io::stdout().is_terminal() && io::stdin().is_terminal(),
+    )
+}
+
+#[cfg(tarpaulin_include)]
+fn run_diff_tui(
+    before_path: &std::path::Path,
+    after_path: &std::path::Path,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    run_diff_tui_with_tty(before_path, after_path, false)
+}
+
+fn run_diff_tui_with_tty(
+    before_path: &std::path::Path,
+    after_path: &std::path::Path,
+    is_tty: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    if !is_tty {
+        return Err("interactive diff TUI requires a real terminal".into());
+    }
+    let mut state = load_diff_state(before_path, after_path)?;
+    #[cfg(not(tarpaulin_include))]
+    {
+        install_panic_hook();
+        let mut guard = TerminalSetupGuard::new(|raw, alt, mouse| {
+            if mouse {
+                let _ = execute!(io::stdout(), crossterm::event::DisableMouseCapture);
+            }
+            if raw {
+                let _ = disable_raw_mode();
+            }
+            if alt {
+                let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+            }
+        });
+        enable_raw_mode()?;
+        guard.raw_enabled = true;
+        let mut stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen)?;
+        guard.alt_entered = true;
+        let backend = CrosstermBackend::new(stdout);
+        let mut terminal = Terminal::new(backend)?;
+        loop {
+            terminal.draw(|f| ghostdu::snapshots::render_diff_tui(f, &state))?;
+            if let Event::Key(key) = crossterm::event::read()? {
+                if state.handle_key(key) {
+                    break;
+                }
+            }
+        }
+        Ok(0)
+    }
+    #[cfg(tarpaulin_include)]
+    {
+        let _ = &mut state;
+        Err("interactive diff TUI requires a real terminal".into())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SNAPSHOTS_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn resolve_snapshots_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = TEST_SNAPSHOTS_DIR.with(|c| c.borrow().clone()) {
+        return Some(dir);
+    }
+    ghostdu::snapshots::default_snapshots_dir()
+}
+
+fn run_snapshot_save_in(
+    target_path: PathBuf,
+    scan_options: &ScannerOptions,
+    dir: Option<&std::path::Path>,
+    epoch_secs: u64,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let Some(dir) = dir else {
+        return Ok(emit_cli_error(
+            false,
+            "snapshot_save",
+            2,
+            "Could not resolve $XDG_STATE_HOME or $HOME for saved snapshots",
+        ));
+    };
+    use std::os::fd::AsRawFd;
+    let store = ghostdu::snapshots::open_store(dir, true)?;
+    let pinned = PathBuf::from(format!("/proc/self/fd/{}", store.as_raw_fd()));
+    let name = ghostdu::snapshots::snapshot_filename(epoch_secs);
+    let status = export_scan_with_limit(
+        target_path,
+        scan_options,
+        &pinned.join(&name),
+        MAX_SNAPSHOT_BYTES,
+        Some(&pinned.canonicalize()?.join(&name)),
+    )?;
+    let pruned =
+        ghostdu::snapshots::prune_old_snapshots(&pinned, ghostdu::snapshots::MAX_SAVED_SNAPSHOTS)
+            .map_err(|e| format!("Snapshot saved but retention failed: {e}"))?;
+    if pruned > 0 {
+        println!("Pruned {pruned} old snapshot(s)");
+    }
+    Ok(status)
+}
+
+fn run_since_in(
+    target_path: PathBuf,
+    scan_options: &ScannerOptions,
+    spec: &str,
+    dir: Option<&std::path::Path>,
+    now_secs: u64,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let Some(dir) = dir else {
+        return Ok(emit_cli_error(
+            false,
+            "since",
+            2,
+            "Could not resolve $XDG_STATE_HOME or $HOME for saved snapshots",
+        ));
+    };
+    let min_age = match ghostdu::snapshots::parse_duration_secs(spec) {
+        Ok(secs) => secs,
+        Err(err) => return Ok(emit_cli_error(false, "since", 2, &err)),
+    };
+    use std::os::fd::AsRawFd;
+    let store = ghostdu::snapshots::open_store(dir, false)?;
+    let pinned = PathBuf::from(format!("/proc/self/fd/{}", store.as_raw_fd()));
+    let target = target_path.canonicalize()?;
+    let store_dir = pinned.canonicalize()?;
+    let mut baseline = None;
+    for (epoch, path) in ghostdu::snapshots::list_snapshots_sorted(&pinned)?
+        .into_iter()
+        .rev()
+    {
+        if now_secs.saturating_sub(epoch) < min_age {
+            continue;
+        }
+        let result =
+            open_snapshot_reader(&path, MAX_SNAPSHOT_BYTES, libc::O_NOFOLLOW).and_then(|reader| {
+                ghostdu::snapshots::read_baseline(reader, &target, scan_options, &store_dir)
+            });
+        match result {
+            Ok(Some(candidate)) => {
+                baseline = Some((epoch, candidate));
+                break;
+            }
+            Ok(None) => continue,
+            Err(err) => eprintln!(
+                "Skipping {}: {}",
+                ghostdu::snapshots::snapshot_filename(epoch),
+                sanitize_control_chars(&err.to_string())
+            ),
+        }
+    }
+    let Some((epoch, before)) = baseline else {
+        return Ok(emit_cli_error(
+            false,
+            "since",
+            1,
+            "No usable saved snapshot old enough for this directory and scan settings. Use --snapshot-save to start a new history.",
+        ));
+    };
+    let scanned = fs::scanner::scan_growth(&target, scan_options.clone(), &store_dir)?;
+    let report = growth_report(&before, &scanned)?;
+    let age = now_secs - epoch;
+    println!(
+        "Baseline: {} ({}d {}h {}m ago)",
+        ghostdu::snapshots::snapshot_filename(epoch),
+        age / 86_400,
+        age / 3600 % 24,
+        age / 60 % 60
+    );
+    println!("{report}");
+    Ok(if report.before_incomplete || report.after_incomplete {
+        3
+    } else {
+        0
+    })
+}
+
+fn growth_report(
+    before: &fs::ScannedTree,
+    scanned: &fs::ScannedTree,
+) -> io::Result<ghostdu::diff::DiffReport> {
+    if scanned.root_path != before.root_path {
+        return Err(io::Error::other("Growth target changed during comparison"));
+    }
+    Ok(ghostdu::diff::diff_trees(
+        &before.root_path,
+        &before.root,
+        &scanned.root_path,
+        &scanned.root,
+    ))
+}
+
 fn parse_usage_threshold(spec: &str) -> Result<u8, String> {
     let trimmed = spec.trim().strip_suffix('%').unwrap_or(spec.trim());
     let pct: u8 = trimmed.parse().map_err(|_| {
@@ -1931,6 +2242,17 @@ fn run_check_usage_with(
     Ok(1)
 }
 
+fn run_btrfs_snapshots(target_path: &std::path::Path) -> Result<i32, Box<dyn std::error::Error>> {
+    let qg_res = ghostdu::fs::btrfs::query_btrfs_qgroups(target_path).map_err(|e| e.to_string());
+    let holders = ghostdu::fs::btrfs::snapshot_holders(target_path, qg_res.as_ref().ok())?;
+    let note = qg_res.as_ref().err().map(String::as_str);
+    print!(
+        "{}",
+        ghostdu::fs::btrfs::format_btrfs_snapshots_report(target_path, &holders, note)
+    );
+    Ok(0)
+}
+
 fn run_dupes(
     target_path: PathBuf,
     scan_options: &ScannerOptions,
@@ -1976,6 +2298,14 @@ fn cli_mode(cli: &Cli) -> &'static str {
         "stale_artifacts"
     } else if cli.dupes {
         "dupes"
+    } else if cli.diff_tui.is_some() {
+        "diff_tui"
+    } else if cli.snapshot_save {
+        "snapshot_save"
+    } else if cli.since.is_some() {
+        "since"
+    } else if cli.btrfs_snapshots {
+        "btrfs_snapshots"
     } else if cli.check_usage.is_some() {
         "check_usage"
     } else {
@@ -3408,11 +3738,6 @@ mod cli_tests {
         run(parse(&["ghostdu", "--types", &path])).expect("types live");
         run(parse(&["ghostdu", "--import", &snap_str, "--types"])).expect("types import");
         assert_eq!(cli_mode(&parse(&["ghostdu", "--types", &path])), "types");
-        assert!(run(parse(&["ghostdu", "--types", &snap_str])).is_err());
-        assert_eq!(
-            run(parse(&["ghostdu", "--types", "--depth", "1", &path])).unwrap(),
-            3
-        );
         run(parse(&[
             "ghostdu",
             "--stale-artifacts",
@@ -3434,7 +3759,126 @@ mod cli_tests {
         );
         run(parse(&["ghostdu", "--dupes", "--min-size", "16", &path])).expect("dupes live");
         assert_eq!(cli_mode(&parse(&["ghostdu", "--dupes", &path])), "dupes");
+
+        // Snapshot save, retention pruning, --since lookup/errors, and --diff-tui error path.
+        let snap_store = dir.path().join("snaps");
         let opts = ScannerOptions::default();
+        assert_eq!(
+            run_snapshot_save_in(dir.path().to_path_buf(), &opts, None, 100).unwrap(),
+            2
+        );
+        assert_eq!(
+            run_since_in(dir.path().to_path_buf(), &opts, "1m", None, 500).unwrap(),
+            2
+        );
+        assert_eq!(
+            run_snapshot_save_in(dir.path().to_path_buf(), &opts, Some(&snap_store), 100).unwrap(),
+            0
+        );
+        assert_eq!(
+            run_snapshot_save_in(dir.path().to_path_buf(), &opts, Some(&snap_store), 200).unwrap(),
+            0
+        );
+        assert_eq!(
+            run_since_in(
+                dir.path().to_path_buf(),
+                &opts,
+                "bad",
+                Some(&snap_store),
+                500
+            )
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            run_since_in(
+                dir.path().to_path_buf(),
+                &opts,
+                "10d",
+                Some(&snap_store),
+                500
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            run_since_in(
+                dir.path().to_path_buf(),
+                &opts,
+                "1m",
+                Some(&snap_store),
+                500
+            )
+            .unwrap(),
+            0
+        );
+        assert!(
+            run_snapshot_save_in(dir.path().to_owned(), &opts, Some(&snap_store), 200).is_err()
+        );
+        assert_eq!(
+            run_since_in(snap_store.clone(), &opts, "1m", Some(&snap_store), 500).unwrap(),
+            1
+        );
+        for epoch in 201..=210u64 {
+            std::fs::write(
+                snap_store.join(ghostdu::snapshots::snapshot_filename(epoch)),
+                "{}",
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            run_snapshot_save_in(dir.path().to_path_buf(), &opts, Some(&snap_store), 300).unwrap(),
+            0
+        );
+        assert!(run_diff_tui_with_tty(&snap, &snap, false).is_err());
+        assert!(run_diff_tui_with_tty(&dir.path().join("missing"), &snap, true).is_err());
+        assert!(open_limited_snapshot_reader(dir.path(), 128).is_err());
+        assert!(load_diff_state(&snap, &snap).is_ok());
+        assert!(run(parse(&["ghostdu", "--types", &snap_str])).is_err());
+        assert_eq!(
+            run(parse(&["ghostdu", "--types", "--depth", "1", &path])).unwrap(),
+            3
+        );
+        assert!(run(parse(&[
+            "ghostdu",
+            "--diff-tui",
+            "/nonexistent-ghostdu-before.json",
+            &snap_str,
+        ]))
+        .is_err());
+        let saved_dir = dir.path().join("cli_snaps");
+        TEST_SNAPSHOTS_DIR.with(|c| *c.borrow_mut() = Some(saved_dir.clone()));
+        let save_res = run(parse(&["ghostdu", "--snapshot-save", &path]));
+        TEST_SNAPSHOTS_DIR.with(|c| *c.borrow_mut() = None);
+        let _ = resolve_snapshots_dir();
+        assert_eq!(save_res.unwrap(), 0);
+        assert_eq!(
+            ghostdu::snapshots::list_snapshots_sorted(&saved_dir)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            run(parse(&["ghostdu", "--since", "bad", &path])).unwrap(),
+            2
+        );
+        assert_eq!(
+            cli_mode(&parse(&["ghostdu", "--diff-tui", &snap_str, &snap_str])),
+            "diff_tui"
+        );
+        assert_eq!(
+            cli_mode(&parse(&["ghostdu", "--snapshot-save", &path])),
+            "snapshot_save"
+        );
+        assert_eq!(
+            cli_mode(&parse(&["ghostdu", "--since", "7d", &path])),
+            "since"
+        );
+        run(parse(&["ghostdu", "--btrfs-snapshots", &path])).expect("btrfs snapshots");
+        assert_eq!(
+            cli_mode(&parse(&["ghostdu", "--btrfs-snapshots", &path])),
+            "btrfs_snapshots"
+        );
         // Low-space watch: invalid threshold, missing fs_info, below threshold short-circuit,
         // and at/above threshold with top candidates + missing notify-send fallback.
         assert_eq!(parse_usage_threshold("85%").unwrap(), 85);
@@ -3668,6 +4112,186 @@ mod cli_tests {
         );
         std::fs::write(&absent, "file").unwrap();
         assert_eq!(check(&absent), 2);
+    }
+
+    #[test]
+    fn growth_returns_partial_status_for_either_scan_and_keeps_the_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let store = tmp.path().join("store");
+        std::fs::create_dir(&root).unwrap();
+        let opts = ScannerOptions {
+            max_depth: Some(1),
+            ..Default::default()
+        };
+        let save = |time| run_snapshot_save_in(root.clone(), &opts, Some(&store), time).unwrap();
+        let compare = || run_since_in(root.clone(), &opts, "1m", Some(&store), 500).unwrap();
+        assert_eq!(save(100), 0);
+        assert_eq!(compare(), 0);
+
+        let nested = root.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        assert_eq!(compare(), 3, "live scan is partial");
+        assert_eq!(save(200), 3);
+        let saved = store.join(ghostdu::snapshots::snapshot_filename(200));
+        assert!(!load_snapshot(&saved).unwrap().root.is_complete);
+        assert_eq!(compare(), 3, "both scans are partial");
+        std::fs::remove_dir(nested).unwrap();
+        assert_eq!(compare(), 3, "only the baseline is partial");
+    }
+
+    #[test]
+    fn growth_skips_unusable_history_and_requires_matching_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_owned();
+        let store = root.join("history");
+        let opts = ScannerOptions::default();
+        let path = |time| store.join(ghostdu::snapshots::snapshot_filename(time));
+        run_snapshot_save_in(root.clone(), &opts, Some(&store), 100).unwrap();
+        for changed in [
+            ScannerOptions {
+                cross_mounts: true,
+                ..Default::default()
+            },
+            ScannerOptions {
+                max_depth: Some(2),
+                ..Default::default()
+            },
+            ScannerOptions {
+                excludes: vec!["build".into()],
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                run_since_in(root.clone(), &changed, "1m", Some(&store), 500).unwrap(),
+                1
+            );
+        }
+        let other = root.join("other");
+        std::fs::create_dir(&other).unwrap();
+        run_snapshot_save_in(other, &opts, Some(&store), 110).unwrap();
+        run_snapshot_save_in(
+            root.clone(),
+            &ScannerOptions {
+                max_depth: Some(1),
+                ..Default::default()
+            },
+            Some(&store),
+            120,
+        )
+        .unwrap();
+        std::fs::write(path(130), "{").unwrap();
+        std::fs::File::create(path(140))
+            .unwrap()
+            .set_len(MAX_SNAPSHOT_BYTES + 1)
+            .unwrap();
+        let valid = std::fs::read_to_string(path(100)).unwrap();
+        std::fs::write(
+            path(150),
+            valid.replace(r#""format_version":2"#, r#""format_version":99"#),
+        )
+        .unwrap();
+        std::fs::write(path(160), "{}").unwrap();
+        std::fs::write(path(170), "[]").unwrap();
+        assert_eq!(
+            run_since_in(root.clone(), &opts, "1m", Some(&store), 500).unwrap(),
+            0
+        );
+        std::fs::remove_file(path(100)).unwrap();
+        assert_eq!(
+            run_since_in(root, &opts, "1m", Some(&store), 500).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn growth_omits_only_its_own_store_and_explicit_snapshot_links_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_owned();
+        let store = root.join("state[1]*");
+        std::fs::write(root.join("state[1]*-copy"), "keep").unwrap();
+        let opts = ScannerOptions::default();
+        for time in [100, 200] {
+            run_snapshot_save_in(root.clone(), &opts, Some(&store), time).unwrap();
+        }
+        let saved = store.join(ghostdu::snapshots::snapshot_filename(200));
+        let tree = load_snapshot(&saved).unwrap();
+        assert_eq!(tree.root.children.len(), 1);
+        assert_eq!(tree.root.children[0].name.to_string(), "state[1]*-copy");
+        let latest = root.join("latest.json");
+        std::os::unix::fs::symlink(&saved, &latest).unwrap();
+        assert!(open_snapshot_reader(&latest, MAX_SNAPSHOT_BYTES, libc::O_NOFOLLOW).is_err());
+        assert_eq!(load_snapshot(&latest).unwrap().root_path, root);
+        run_diff(&latest, &saved).unwrap();
+        assert!(load_diff_state(&saved, &latest).unwrap().rows.is_empty());
+        assert!(run_snapshot_save_in(store.clone(), &opts, Some(&store), 300).is_err());
+        let mut moved = tree.clone();
+        moved.root_path.push("different");
+        assert!(growth_report(&tree, &moved).is_err());
+    }
+
+    #[test]
+    fn growth_checks_header_before_reading_trees_and_validates_matching_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let store = root.join("history");
+        let opts = ScannerOptions::default();
+        run_snapshot_save_in(root.to_owned(), &opts, Some(&store), 100).unwrap();
+        let path = store.join(ghostdu::snapshots::snapshot_filename(100));
+        let json = std::fs::read_to_string(&path).unwrap();
+        let read_error = |bytes: &[u8], dir: &std::path::Path| {
+            ghostdu::snapshots::read_baseline(bytes, root, &opts, dir)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(read_error(b"{}", &store).contains("missing growth metadata"));
+        assert!(
+            read_error(json.as_bytes(), &store.join("moved")).contains("different scan settings")
+        );
+        let with_trailing_bytes = format!("{json}bad");
+        assert!(read_error(with_trailing_bytes.as_bytes(), &store).contains("trailing"));
+        let mut unread = json.as_bytes();
+        let other = root.join("other");
+        assert!(
+            ghostdu::snapshots::read_baseline(&mut unread, &other, &opts, &store)
+                .unwrap()
+                .is_none()
+        );
+        assert!(std::str::from_utf8(unread).unwrap().contains(r#""root":"#));
+        let forged = json.replacen(r#""path":""#, r#""path":"/changed"#, 1);
+        assert!(read_error(forged.as_bytes(), &store).contains("disagrees"));
+        let mut reader = open_limited_snapshot_reader(&path, json.len() as u64).unwrap();
+        std::fs::write(&path, format!("{json} ")).unwrap();
+        assert!(std::io::copy(&mut reader, &mut std::io::sink()).is_err());
+    }
+
+    #[test]
+    fn snapshot_modes_are_exclusive_and_reject_unrelated_options() {
+        let modes: &[&[&str]] = &[
+            &["--diff-tui", "a", "b"],
+            &["--snapshot-save"],
+            &["--since", "7d"],
+            &["--btrfs-snapshots"],
+        ];
+        let conflicts: &[&[&str]] = &[
+            &["--dupes"],
+            &["--min-size", "1"],
+            &["--check-usage", "85"],
+            &["--notify"],
+            &["--json"],
+            &["--trash", "--yes"],
+            &["--delete", "--yes"],
+        ];
+        for (idx, mode) in modes.iter().enumerate() {
+            let args = ["ghostdu"].into_iter().chain(mode.iter().copied());
+            assert!(Cli::try_parse_from(args.clone()).is_ok(), "{mode:?}");
+            for extra in modes[..idx].iter().chain(conflicts) {
+                assert!(
+                    Cli::try_parse_from(args.clone().chain(extra.iter().copied())).is_err(),
+                    "{mode:?} accepted {extra:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -4408,6 +5032,7 @@ mod cli_tests {
             &ScannerOptions::default(),
             &long_out,
             MAX_SNAPSHOT_BYTES,
+            None,
         )
         .unwrap();
         assert!(long_out.exists());
@@ -4444,6 +5069,7 @@ mod cli_tests {
             &ScannerOptions::default(),
             &existing,
             16,
+            None,
         )
         .unwrap_err();
         assert!(err.to_string().contains("byte limit"));
@@ -4919,6 +5545,10 @@ mod pty_session_tests {
                 stale_days: None,
                 dupes: false,
                 min_size: None,
+                diff_tui: None,
+                snapshot_save: false,
+                since: None,
+                btrfs_snapshots: false,
                 check_usage: None,
                 notify: false,
                 config: None,
@@ -5046,6 +5676,10 @@ mod interactive_driver_tests {
                 stale_days: None,
                 dupes: false,
                 min_size: None,
+                diff_tui: None,
+                snapshot_save: false,
+                since: None,
+                btrfs_snapshots: false,
                 check_usage: None,
                 notify: false,
                 config: None,

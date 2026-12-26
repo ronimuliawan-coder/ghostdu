@@ -24,7 +24,8 @@ pub struct ScanProgress {
     pub is_retrying: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScannerOptions {
     pub cross_mounts: bool,
     /// Skip paths matching these patterns (plain substring, glob `*`/`?`/`**`/`[...]`, or `!` negation; last match wins).
@@ -667,9 +668,46 @@ pub fn scan_subtree_with_options(
     stop_signal: Arc<AtomicBool>,
     options: ScannerOptions,
 ) -> Result<ScannedTree, String> {
+    scan_subtree(
+        root_path,
+        parent_root,
+        progress_tx,
+        stop_signal,
+        options,
+        None,
+    )
+}
+
+/// Apply the same literal store exclusion to saved and live growth scans.
+pub fn scan_growth(
+    root_path: &Path,
+    options: ScannerOptions,
+    store: &Path,
+) -> Result<ScannedTree, String> {
+    scan_subtree(
+        root_path,
+        None,
+        None,
+        Arc::new(AtomicBool::new(false)),
+        options,
+        Some(store),
+    )
+}
+
+fn scan_subtree(
+    root_path: &Path,
+    parent_root: Option<(&Path, u64)>,
+    progress_tx: Option<Sender<ScanProgress>>,
+    stop_signal: Arc<AtomicBool>,
+    options: ScannerOptions,
+    store: Option<&Path>,
+) -> Result<ScannedTree, String> {
     let canonical = root_path
         .canonicalize()
         .map_err(|e| format!("Cannot resolve path {:?}: {}", root_path, e))?;
+    if store.is_some_and(|dir| canonical.starts_with(dir)) {
+        return Err("Cannot scan the snapshot store as a growth target".into());
+    }
 
     let root_meta = fs::symlink_metadata(&canonical)
         .map_err(|e| format!("Cannot stat root path {:?}: {}", canonical, e))?;
@@ -704,7 +742,8 @@ pub fn scan_subtree_with_options(
         _ => (target_dev, false),
     };
 
-    let exclude_matcher = ExcludeMatcher::compile(&options.excludes)?;
+    let mut exclude_matcher = ExcludeMatcher::compile(&options.excludes)?;
+    exclude_matcher.skip_dir = store.map(Path::to_owned);
     let files_counter = AtomicU64::new(0);
     let bytes_counter = AtomicU64::new(0);
     let last_progress = Mutex::new(None);
@@ -1025,27 +1064,58 @@ pub(crate) fn decode_mount_path(field: &[u8]) -> PathBuf {
 /// Btrfs subvolume boundaries: mount path -> subvolume name, parsed from the
 /// `subvol=` super-option. Only `btrfs` filesystem lines are considered; all
 /// other lines (wrong fs type, missing option, malformed) are skipped.
-pub(crate) fn parse_btrfs_subvolumes(mountinfo: &[u8]) -> HashMap<PathBuf, String> {
-    let mut subvols = HashMap::new();
+pub fn parse_btrfs_subvolumes(mountinfo: &[u8]) -> HashMap<PathBuf, String> {
+    btrfs_mounts(mountinfo, None)
+        .into_iter()
+        .map(|(p, (name, _))| (p, name))
+        .collect()
+}
+
+/// Resolve the covering mount before restricting the inventory to its filesystem.
+/// Btrfs subvolumes can have distinct anonymous device numbers on the same source.
+pub(crate) fn btrfs_mounts(
+    mountinfo: &[u8],
+    target: Option<&Path>,
+) -> HashMap<PathBuf, (String, Option<u64>)> {
+    let mut rows = Vec::new();
+    let mut selected = None;
+    let mut depth = 0;
     for line in mountinfo.split(|&b| b == b'\n') {
         let fields: Vec<&[u8]> = line.split(|&b| b == b' ').collect();
         let Some(sep) = fields.iter().position(|f| *f == b"-") else {
             continue;
         };
-        // Layout: [..., mount point @4, ...] - fstype source super-options.
-        if fields.len() <= 4 || fields.len() < sep + 4 || fields[sep + 1] != b"btrfs" {
+        if sep <= 4 || fields.len() < sep + 4 {
             continue;
         }
-        let mount_point = decode_mount_path(fields[4]);
-        let name = fields[sep + 3]
-            .split(|&b| b == b',')
-            .find_map(|opt| opt.strip_prefix(b"subvol="))
-            .map(|name| String::from_utf8_lossy(name).into_owned());
-        if let Some(name) = name {
-            subvols.insert(mount_point, name);
+        let path = decode_mount_path(fields[4]);
+        let source = fields[sep + 2];
+        let btrfs = fields[sep + 1] == b"btrfs";
+        if target.is_some_and(|t| t.starts_with(&path)) && path.components().count() >= depth {
+            depth = path.components().count();
+            selected = btrfs.then_some(source);
+        }
+        if !btrfs {
+            continue;
+        }
+        let mut opts = fields[sep + 3].split(|&b| b == b',');
+        let id = opts
+            .clone()
+            .find_map(|opt| opt.strip_prefix(b"subvolid="))
+            .and_then(|id| std::str::from_utf8(id).ok()?.parse().ok());
+        if let Some(name) = opts.find_map(|opt| opt.strip_prefix(b"subvol=")) {
+            rows.push((
+                source,
+                path,
+                decode_mount_path(name).to_string_lossy().into_owned(),
+                id,
+            ));
         }
     }
-    subvols
+    rows.into_iter()
+        .filter(|(src, ..)| target.is_none() || selected == Some(*src))
+        .map(|(_, p, name, id)| (p, (name, id)))
+        .collect()
 }
 
 /// True when any mounted subvolume is itself a snapshot store (Snapper,
@@ -1053,20 +1123,19 @@ pub(crate) fn parse_btrfs_subvolumes(mountinfo: &[u8]) -> HashMap<PathBuf, Strin
 /// free 0 bytes while snapshots reference the extents. Matches exact path
 /// components of the subvolume name only, so unrelated paths merely
 /// containing those words (e.g. `snapper-notes`) never match.
+pub(crate) fn is_snapshot_subvol_name(name: &str) -> bool {
+    Path::new(name).iter().any(is_snapshot_store_component)
+}
+
+pub(crate) fn is_snapshot_store_component(part: &std::ffi::OsStr) -> bool {
+    matches!(
+        part.to_str(),
+        Some("@snapshots" | ".snapshots" | "snapshots" | "timeshift-btrfs")
+    )
+}
+
 pub(crate) fn has_snapshot_subvolumes(subvols: &HashMap<PathBuf, String>) -> bool {
-    use std::path::Component;
-    subvols.values().any(|name| {
-        Path::new(name).components().any(|component| {
-            matches!(
-                component,
-                Component::Normal(part)
-                    if matches!(
-                        part.to_str(),
-                        Some("@snapshots" | ".snapshots" | "snapshots" | "timeshift-btrfs")
-                    )
-            )
-        })
-    })
+    subvols.values().any(|name| is_snapshot_subvol_name(name))
 }
 
 #[cfg(test)]

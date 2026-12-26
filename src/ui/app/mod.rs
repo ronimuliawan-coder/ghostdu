@@ -47,6 +47,7 @@ pub enum ActiveView {
 /// on a background thread so startup and normal scans pay zero cost.
 #[derive(Debug, Clone)]
 pub struct BtrfsSummary {
+    pub holders: Result<Vec<crate::fs::btrfs::BtrfsSnapshotHolder>, String>,
     pub target: PathBuf,
     pub loading: bool,
     pub note: Option<String>,
@@ -57,6 +58,7 @@ pub struct BtrfsSummary {
 impl BtrfsSummary {
     pub fn loading(target: PathBuf) -> Self {
         Self {
+            holders: Ok(Vec::new()),
             target,
             loading: true,
             note: None,
@@ -71,6 +73,7 @@ impl BtrfsSummary {
         extents: Result<crate::fs::btrfs::ExtentReport, String>,
     ) -> Self {
         Self {
+            holders: Ok(Vec::new()),
             target,
             loading: false,
             note: None,
@@ -97,7 +100,11 @@ fn spawn_btrfs_query(
         let _guard = ResetInFlight(in_flight);
         let qgroups = crate::fs::btrfs::query_btrfs_qgroups(&target).map_err(|e| e.to_string());
         let extents = crate::fs::btrfs::query_btrfs_extents(&target).map_err(|e| e.to_string());
-        let _ = tx.send((seq, BtrfsSummary::from_results(target, qgroups, extents)));
+        let holders = crate::fs::btrfs::snapshot_holders(&target, qgroups.as_ref().ok())
+            .map_err(|e| e.to_string());
+        let mut summary = BtrfsSummary::from_results(target, qgroups, extents);
+        summary.holders = holders;
+        let _ = tx.send((seq, summary));
     });
 }
 
@@ -1155,6 +1162,7 @@ impl App {
         if self.imported {
             self.btrfs_seq = self.btrfs_seq.wrapping_add(1);
             self.btrfs_summary = Some(BtrfsSummary {
+                holders: Ok(Vec::new()),
                 target,
                 loading: false,
                 note: Some("Imported snapshot — live Btrfs queries are unavailable.".to_string()),
