@@ -997,7 +997,7 @@ pub(crate) fn parse_mount_roots(mountinfo: &[u8]) -> HashMap<PathBuf, MountRoot>
 
 /// Decodes mountinfo octal escapes (`\040` -> space, etc.); unknown or
 /// truncated sequences stay literal so parsing never fails on odd kernels.
-fn decode_mount_path(field: &[u8]) -> PathBuf {
+pub(crate) fn decode_mount_path(field: &[u8]) -> PathBuf {
     let mut decoded = Vec::with_capacity(field.len());
     let mut i = 0;
     while i < field.len() {

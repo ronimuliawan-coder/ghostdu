@@ -100,6 +100,7 @@ ghostdu /          # scan your whole system
 | `i` | Inspect full file details (includes `Reason:` and `Safe Reclaim:` breakdown) |
 | `v` | Toggle right-hand preview pane (wide terminals `≥ 110` cols; default off) |
 | `e` | Open file-type / extension breakdown modal (`Tab` scope, `A` disk/apparent) |
+| `U` | Open FreeDesktop Trash restore browser (`Enter`/`r` restore, `d` purge confirm) |
 | `?` | Show every keyboard shortcut |
 | `q` / `Ctrl+C` | Quit |
 
@@ -164,6 +165,18 @@ The file-type report counts regular files and skips symlinks, sockets, FIFOs, an
 New snapshots record an optional `is_regular` field on leaves. Older snapshots lack this
 distinction, so their counts are labeled **entries** and may include special files. A partial
 scan shows a warning in the modal and returns exit code `3` with `--types`.
+
+### Trash recovery
+
+Press **`U`** to browse Trash. Listings load in the background, so you can close the browser
+with **`Esc`** during a slow scan. **`R`** reloads the list. The browser checks home Trash
+and accessible local volumes, skipping virtual filesystems, automounts and common network
+mounts such as NFS and CIFS.
+
+Folder sizes include allocated blocks under the folder, counting hard links once per entry.
+An incomplete size appears as **Unknown**. Entries with missing or invalid dates sort last.
+Use **`Enter`** to restore without overwriting an existing destination. **`d`** followed by
+**`y`** permanently removes the selected entry. See [Trash recovery safeguards](SAFETY.md#trash-interruption-and-recovery).
 
 ### Configuration file (`~/.config/ghostdu/config.toml`)
 

@@ -283,7 +283,7 @@ fn fd_path(directory: &File) -> io::Result<PathBuf> {
     fs::read_link(format!("/proc/self/fd/{}", directory.as_raw_fd()))
 }
 
-fn open_directory(parent: &File, name: &Path, same_mount: bool) -> io::Result<File> {
+pub(crate) fn open_directory(parent: &File, name: &Path, same_mount: bool) -> io::Result<File> {
     let mut resolve = ResolveFlags::NO_SYMLINKS;
     if same_mount {
         resolve |= ResolveFlags::NO_XDEV;
@@ -308,7 +308,7 @@ fn effective_uid() -> u32 {
 /// kernel refuses to `fsync`. Durability therefore needs a separate readable
 /// handle on the same directory: `O_RDONLY|O_DIRECTORY` on the pinned descriptor
 /// via `openat2(".")` re-opens the same inode without re-resolving a path.
-fn sync_directory(directory: &File) -> io::Result<()> {
+pub(crate) fn sync_directory(directory: &File) -> io::Result<()> {
     let readable = File::from(openat2(
         directory,
         ".",
@@ -365,7 +365,7 @@ fn private_directory(parent: &File, name: &Path) -> io::Result<File> {
     Ok(directory)
 }
 
-fn validate_private(directory: &File) -> io::Result<()> {
+pub(crate) fn validate_private(directory: &File) -> io::Result<()> {
     let meta = directory.metadata()?;
     if meta.uid() != effective_uid() || meta.mode() & 0o077 != 0 {
         return Err(io::Error::other(
@@ -386,7 +386,12 @@ pub(crate) fn swap_test_data_home_override(next: Option<PathBuf>) -> Option<Path
     TEST_XDG_DATA_HOME.with(|cell| cell.replace(next))
 }
 
-fn data_home_path() -> io::Result<PathBuf> {
+#[cfg(test)]
+pub(crate) fn has_test_data_home_override() -> bool {
+    TEST_XDG_DATA_HOME.with(|cell| cell.borrow().is_some())
+}
+
+pub(crate) fn data_home_path() -> io::Result<PathBuf> {
     #[cfg(test)]
     let override_home = TEST_XDG_DATA_HOME.with(|cell| cell.borrow().clone());
     #[cfg(not(test))]
@@ -406,6 +411,10 @@ fn data_home_path() -> io::Result<PathBuf> {
 }
 
 fn home_trash(data_home: &Path) -> io::Result<File> {
+    private_directory(&open_data_directory(data_home, true)?, Path::new("Trash"))
+}
+
+pub(crate) fn open_data_directory(data_home: &Path, create: bool) -> io::Result<File> {
     let mut directory = File::from(openat2(
         CWD,
         "/",
@@ -417,11 +426,12 @@ fn home_trash(data_home: &Path) -> io::Result<File> {
         match component {
             Component::RootDir => {}
             Component::Normal(name) => {
-                let created = match mkdirat(&directory, name, Mode::RWXU) {
-                    Ok(()) => true,
-                    Err(rustix::io::Errno::EXIST) => false,
-                    Err(error) => return Err(error.into()),
-                };
+                let created = create
+                    && match mkdirat(&directory, name, Mode::RWXU) {
+                        Ok(()) => true,
+                        Err(rustix::io::Errno::EXIST) => false,
+                        Err(error) => return Err(error.into()),
+                    };
                 // Flush the containing directory so a freshly created component is
                 // durable before anything is placed inside it. Best-effort.
                 if created {
@@ -429,10 +439,10 @@ fn home_trash(data_home: &Path) -> io::Result<File> {
                 }
                 directory = open_directory(&directory, Path::new(name), false)?;
             }
-            _ => return Err(io::Error::other("Invalid trash data directory")),
+            _ => return Err(io::Error::other("Invalid data directory")),
         }
     }
-    private_directory(&directory, Path::new("Trash"))
+    Ok(directory)
 }
 
 fn same_mount(left: &File, right: &File) -> io::Result<bool> {

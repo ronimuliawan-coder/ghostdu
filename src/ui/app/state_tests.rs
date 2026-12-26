@@ -1007,3 +1007,34 @@ fn preview_rejects_stale_results_and_handles_a_disconnected_worker() {
         "Unavailable on disk"
     );
 }
+
+#[test]
+fn trash_reloads_coalesce_and_remain_closable_during_slow_io() {
+    use crate::ui::events::handle_key_event;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let dir = tempfile::tempdir().unwrap();
+    let root = FileEntry::new_dir(
+        "root",
+        0,
+        0,
+        crate::fs::entry::GhostKind::None,
+        DeleteSafety::UserData,
+    );
+    let mut app = App::new(dir.path(), root);
+    assert!(!app.poll_trash());
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    app.trash_rx = Some(rx);
+    app.open_trash_modal();
+    app.refresh_trash_entries();
+    assert!(!app.poll_trash());
+    handle_key_event(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.active_view, ActiveView::Filesystem);
+    app.open_trash_modal();
+    drop(tx);
+    assert!(app.poll_trash());
+    assert!(!app.trash_loading() && app.trash_incomplete);
+    assert!(app
+        .current_status()
+        .unwrap()
+        .contains("Trash listing failed"));
+}

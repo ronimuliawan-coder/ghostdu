@@ -2,6 +2,7 @@ pub mod delete;
 pub mod plan;
 pub mod stale;
 pub mod trash;
+pub mod trash_restore;
 
 pub use delete::{permanently_delete, permanently_delete_verified};
 pub use plan::{
@@ -14,6 +15,10 @@ pub use stale::{
     StaleDevArtifact, DEFAULT_STALE_DAYS,
 };
 pub use trash::{move_to_trash, move_verified_to_trash};
+pub use trash_restore::{
+    collect_trash_entries_in, decode_trash_path, delete_trash_entry_permanently,
+    list_trash_entries, parse_trashinfo, restore_trash_entry, TrashEntry, MAX_TRASHINFO_BYTES,
+};
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -21,6 +26,28 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// A bounded listing fingerprint. Reopen and pin before performing an action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    len: u64,
+    changed: (i64, i64),
+}
+
+impl FileStamp {
+    fn from_meta(m: &std::fs::Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            mode: m.mode(),
+            len: m.len(),
+            changed: (m.ctime(), m.ctime_nsec()),
+        }
+    }
+}
 
 /// Holding the inode open prevents reuse while a selection or confirmation is live.
 #[derive(Clone, Debug)]

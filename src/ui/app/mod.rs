@@ -39,6 +39,7 @@ pub enum ActiveView {
     ItemInfoModal,
     BtrfsModal,
     TypesModal,
+    TrashModal,
 }
 
 /// Snapshot shown inside the opt-in `b` / `B` Btrfs modal. Populated lazily
@@ -370,6 +371,13 @@ pub struct App {
     pub stale_days: u64,
     /// Custom `[[rules]]` loaded from `config.toml` (never downgrade `System`).
     pub config_rules: Vec<crate::config::CustomSafetyRule>,
+    /// Entries loaded lazily for the `U` Trash Browser modal.
+    trash_rx: Option<crossbeam_channel::Receiver<crate::ops::trash_restore::TrashListing>>,
+    pub trash_incomplete: bool,
+    pub trash_entries: Vec<crate::ops::TrashEntry>,
+    pub trash_cursor: usize,
+    pub trash_scroll: Cell<usize>,
+    pub trash_confirm_delete: bool,
     /// Opt-in mouse capture (`--mouse` or `config.toml` `mouse = true`). Default off
     /// so terminal drag-to-select stays unmodified.
     pub mouse_enabled: bool,
@@ -572,6 +580,12 @@ impl App {
             types_scope_global: false,
             stale_days: crate::ops::DEFAULT_STALE_DAYS,
             config_rules: Vec::new(),
+            trash_rx: None,
+            trash_incomplete: false,
+            trash_entries: Vec::new(),
+            trash_cursor: 0,
+            trash_scroll: Cell::new(0),
+            trash_confirm_delete: false,
             mouse_enabled: false,
             last_table_rect: Cell::new(ratatui::layout::Rect::default()),
             last_click: None,
@@ -735,6 +749,98 @@ impl App {
             .filter(|entry| entry.is_dir && !entry.is_symlink)
             .map(|entry| cur.join(entry.name.as_os_str()))
             .unwrap_or(cur)
+    }
+
+    /// Open the in-TUI FreeDesktop Trash restore browser (`U` key).
+    pub fn open_trash_modal(&mut self) {
+        if self.imported {
+            self.set_status("Trash browser is unavailable for imported snapshots");
+            return;
+        }
+        self.refresh_trash_entries();
+        self.previous_view = self.active_view;
+        self.active_view = ActiveView::TrashModal;
+    }
+
+    pub(crate) fn trash_loading(&self) -> bool {
+        self.trash_rx.is_some()
+    }
+
+    pub fn refresh_trash_entries(&mut self) {
+        // Keep at most one worker, even across repeated reloads or close/open.
+        // Old rows must not remain actionable while their replacements load.
+        if self.trash_loading() {
+            return;
+        }
+        self.trash_entries.clear();
+        self.trash_confirm_delete = false;
+        self.trash_incomplete = false;
+        let job = crate::ops::trash_restore::trash_listing_job();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _ = tx.send(job());
+        });
+        self.trash_rx = Some(rx);
+    }
+
+    pub fn poll_trash(&mut self) -> bool {
+        let Some(rx) = &self.trash_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(listing) => {
+                self.trash_entries = listing.entries;
+                self.trash_incomplete = listing.incomplete;
+                self.trash_cursor = self
+                    .trash_cursor
+                    .min(self.trash_entries.len().saturating_sub(1));
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => return false,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                self.trash_incomplete = true;
+                self.set_status("Trash listing failed. Press R to retry");
+            }
+        }
+        self.trash_rx = None;
+        true
+    }
+
+    pub fn restore_selected_trash(&mut self) {
+        let Some(entry) = self.trash_entries.get(self.trash_cursor).cloned() else {
+            return;
+        };
+        match crate::ops::restore_trash_entry(&entry) {
+            Ok(warning) => {
+                self.set_status(format!(
+                    "Restored {}{}",
+                    entry.original_path.display(),
+                    warning.map_or_else(String::new, |e| format!(" (cleanup warning: {e})"))
+                ));
+                self.refresh_trash_entries();
+            }
+            Err(err) => self.set_status(format!("Restore failed: {err}")),
+        }
+    }
+
+    pub fn purge_selected_trash(&mut self) {
+        let Some(entry) = self.trash_entries.get(self.trash_cursor).cloned() else {
+            self.trash_confirm_delete = false;
+            return;
+        };
+        match crate::ops::delete_trash_entry_permanently(&entry) {
+            Ok(warning) => {
+                self.set_status(format!(
+                    "Permanently deleted {}{}",
+                    entry.entry_name,
+                    warning.map_or_else(String::new, |e| format!(" (cleanup warning: {e})"))
+                ));
+                self.refresh_trash_entries();
+            }
+            Err(err) => {
+                self.trash_confirm_delete = false;
+                self.set_status(format!("Delete failed: {err}"));
+            }
+        }
     }
 
     /// Open the in-memory file-type / extension breakdown modal (`e` / `E` key).

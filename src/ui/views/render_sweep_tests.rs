@@ -1231,6 +1231,7 @@ fn wide_help_modal_fits_all_rows_without_clipping() {
         "Tab / g     Ghost / Docker",
         "v           Preview pane (wide)",
         "e           File types modal",
+        "U           Trash restore",
         "?           Toggle this help",
     ];
     for width in [72, 80, 100] {
@@ -1545,6 +1546,202 @@ fn custom_config_rule_overrides_reason_in_info_and_preview() {
         preview_out.contains("config rule: my temp"),
         "missing custom reason in preview pane:\n{preview_out}"
     );
+}
+
+#[test]
+fn trash_modal_navigates_restores_and_confirms_purge() {
+    use crate::ui::events::handle_key_event;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let trash = dir.path().join("Trash");
+    for sub in [trash.clone(), trash.join("files"), trash.join("info")] {
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let dest_dir = dir.path().join("dest");
+    std::fs::create_dir_all(&dest_dir).unwrap();
+    std::fs::write(trash.join("files/a.txt"), "hello").unwrap();
+    std::fs::write(
+        trash.join("info/a.txt.trashinfo"),
+        format!(
+            "[Trash Info]\nPath={}\nDeletionDate=2026-12-26T00:00:00\n",
+            dest_dir.join("a.txt").display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        trash.join("info/b.txt.trashinfo"),
+        format!(
+            "[Trash Info]\nPath={}\nDeletionDate=2026-12-25T00:00:00\n",
+            dest_dir.join("b.txt").display()
+        ),
+    )
+    .unwrap();
+    // Colliding destination triggers [EXISTS] badge and restore error branch.
+    std::fs::write(trash.join("files/c.txt"), "trashed").unwrap();
+    std::fs::write(dest_dir.join("c.txt"), "live").unwrap();
+    std::fs::write(
+        trash.join("info/c.txt.trashinfo"),
+        format!(
+            "[Trash Info]\nPath={}\nDeletionDate=2026-12-24T00:00:00\n",
+            dest_dir.join("c.txt").display()
+        ),
+    )
+    .unwrap();
+    let _xdg = crate::XdgGuard::set(dir.path());
+
+    let root = crate::fs::entry::FileEntry::new_dir(
+        "root",
+        0,
+        0,
+        crate::fs::entry::GhostKind::None,
+        DeleteSafety::UserData,
+    );
+    let mut app = App::new(dir.path().to_path_buf(), root);
+
+    let finish_listing = |app: &mut App| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !app.poll_trash() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    };
+
+    // Imported snapshot refuses.
+    app.imported = true;
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('U'), KeyModifiers::SHIFT),
+    );
+    assert_eq!(app.active_view, ActiveView::Filesystem);
+
+    // Open live browser and render TrashModal footer chips (no status message).
+    app.imported = false;
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('U'), KeyModifiers::SHIFT),
+    );
+    assert_eq!(app.active_view, ActiveView::TrashModal);
+    let loading = render(&app, 80, 24);
+    assert!(loading.contains("Loading Trash") && !loading.contains("Trash is empty"));
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+    );
+    assert!(!app.trash_confirm_delete);
+    finish_listing(&mut app);
+    app.trash_incomplete = true;
+    let size = app.trash_entries[0].size.take();
+    assert!(render(&app, 80, 24).contains("Unknown"));
+    app.trash_entries[0].size = size;
+    let count = app.trash_entries.len();
+    app.trash_entries.resize(16, app.trash_entries[0].clone());
+    app.trash_confirm_delete = true;
+    let partial = render(&app, 80, 24);
+    assert!(partial.contains("Partial listing") && partial.contains("[y] Yes"));
+    app.trash_entries.truncate(count);
+    app.trash_confirm_delete = false;
+    app.trash_incomplete = false;
+    app.status_message = None;
+    let out = render(&app, 80, 24);
+    assert!(out.contains("Trash Restore / Browser"));
+    assert!(out.contains("[ORPHAN]"));
+    assert!(out.contains("[EXISTS]"));
+    assert!(out.contains("[Enter/r] Restore"));
+
+    // Move down to orphan, confirm cancel, then confirm purge.
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+    );
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+    );
+    assert!(render(&app, 80, 24).contains("Permanently delete selected"));
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+    );
+    assert!(!app.trash_confirm_delete);
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+    );
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+    );
+    finish_listing(&mut app);
+    assert_eq!(app.trash_entries.len(), 2);
+
+    // Navigate to colliding entry (index 1) and verify restore error status.
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+    );
+    handle_key_event(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app
+        .status_message
+        .as_ref()
+        .map(|(s, _)| s.as_str())
+        .unwrap_or("")
+        .contains("Restore failed:"));
+
+    // Move back up, reload, purge colliding entry after breaking metadata to hit error arm.
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
+    );
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT),
+    );
+    finish_listing(&mut app);
+    // Restore first entry (a.txt).
+    handle_key_event(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    finish_listing(&mut app);
+    assert!(dest_dir.join("a.txt").exists());
+    // Trigger purge error arm on remaining entry by removing its payload before confirming.
+    std::fs::remove_file(trash.join("files/c.txt")).unwrap();
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+    );
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+    );
+    assert!(app
+        .status_message
+        .as_ref()
+        .map(|(s, _)| s.as_str())
+        .unwrap_or("")
+        .contains("Delete failed:"));
+    // Reload shows it as orphan now; purge it cleanly, then exercise empty restore/purge.
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT),
+    );
+    finish_listing(&mut app);
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+    );
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+    );
+    finish_listing(&mut app);
+    assert!(render(&app, 80, 24).contains("Trash is empty."));
+    app.restore_selected_trash();
+    app.purge_selected_trash();
+
+    // Close modal.
+    handle_key_event(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.active_view, ActiveView::Filesystem);
 }
 
 #[test]
