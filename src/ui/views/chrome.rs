@@ -918,6 +918,27 @@ pub(super) fn render_footer(f: &mut Frame, app: &App, area: Rect) {
                 Style::default().fg(Color::Black).bg(Color::Yellow),
             ),
         ],
+        ActiveView::TrashModal => vec![
+            Span::styled(
+                " [Enter/r] Restore ",
+                Style::default().fg(Color::Black).bg(Color::Green),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                " [d] Delete ",
+                Style::default().fg(Color::White).bg(Color::Red),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                " [R] Reload ",
+                Style::default().fg(Color::Black).bg(Color::Cyan),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                " [U/q/Esc] Close ",
+                Style::default().fg(Color::White).bg(Color::DarkGray),
+            ),
+        ],
     };
 
     f.render_widget(Paragraph::new(Line::from(footer_spans)), area);

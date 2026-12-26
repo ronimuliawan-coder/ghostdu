@@ -505,6 +505,7 @@ pub(super) fn render_help_modal(f: &mut Frame, screen: Rect) {
             Line::from(" Tab / g     Ghost / Docker"),
             Line::from(" v           Preview pane (wide)"),
             Line::from(" e           File types modal"),
+            Line::from(" U           Trash restore"),
             Line::from(" ?           Toggle this help"),
         ];
 
@@ -1278,5 +1279,107 @@ pub(super) fn render_types_modal(f: &mut Frame, app: &App, screen: Rect) {
         } else {
             " File Types / Extensions "
         });
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+pub(super) fn render_trash_modal(f: &mut Frame, app: &App, screen: Rect) {
+    let popup_width = 78.min(screen.width.saturating_sub(2));
+    let popup_height = 22.min(screen.height.saturating_sub(2));
+    let area = Rect {
+        x: (screen.width.saturating_sub(popup_width)) / 2,
+        y: (screen.height.saturating_sub(popup_height)) / 2,
+        width: popup_width,
+        height: popup_height,
+    };
+    f.render_widget(Clear, area);
+
+    let inner_rows = popup_height.saturating_sub(2) as usize;
+    let max_line = (popup_width as usize).saturating_sub(4);
+    let page = inner_rows.saturating_sub(4).max(1);
+    let total = app.trash_entries.len();
+    let start = super::compute_scroll_window(app.trash_cursor, app.trash_scroll.get(), page, total);
+    app.trash_scroll.set(start);
+
+    let mut lines = vec![Line::from(Span::styled(
+        format!("Trash entries ({total}) — Enter/r restores without overwrite"),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    ))];
+    lines.push(Line::from(if app.trash_incomplete {
+        "  Partial listing — some entries were inaccessible or invalid."
+    } else {
+        ""
+    }));
+    if app.trash_entries.is_empty() && !app.trash_incomplete {
+        lines.push(Line::from(Span::styled(
+            "  Trash is empty.",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        for (idx, entry) in app.trash_entries.iter().enumerate().skip(start).take(page) {
+            let marker = if idx == app.trash_cursor {
+                "▶ "
+            } else {
+                "  "
+            };
+            let tag = if entry.orphaned {
+                "[ORPHAN]"
+            } else if entry.exists_at_dest {
+                "[EXISTS]"
+            } else {
+                ""
+            };
+            let orig = sanitize_control_chars(&entry.original_path.to_string_lossy()).into_owned();
+            let row = format!(
+                "{marker}{:>8}  {}  {} {}",
+                format_size(entry.size),
+                sanitize_control_chars(&entry.deletion_date)
+                    .chars()
+                    .take(10)
+                    .collect::<String>(),
+                truncate_path(&orig, max_line.saturating_sub(34).max(10)),
+                tag,
+            );
+            let style = if idx == app.trash_cursor {
+                Style::default()
+                    .bg(Color::DarkGray)
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else if entry.orphaned || entry.exists_at_dest {
+                Style::default().fg(Color::Yellow)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            lines.push(Line::from(Span::styled(
+                crate::fs::entry::truncate_end_by_width(&row, max_line),
+                style,
+            )));
+        }
+    }
+
+    lines.push(Line::from(""));
+    let footer = if app.trash_confirm_delete {
+        Line::from(Span::styled(
+            "Permanently delete selected Trash entry? [y] Yes │ [n / Esc] Cancel",
+            Style::default()
+                .fg(Color::LightRed)
+                .add_modifier(Modifier::BOLD),
+        ))
+    } else {
+        Line::from(Span::styled(
+            "j/k: move │ Enter/r: restore │ d: delete │ R: reload │ U/q/Esc: close",
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::ITALIC),
+        ))
+    };
+    lines.push(footer);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" Trash Restore / Browser ");
     f.render_widget(Paragraph::new(lines).block(block), area);
 }

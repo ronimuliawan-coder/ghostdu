@@ -39,6 +39,7 @@ pub enum ActiveView {
     ItemInfoModal,
     BtrfsModal,
     TypesModal,
+    TrashModal,
 }
 
 /// Snapshot shown inside the opt-in `b` / `B` Btrfs modal. Populated lazily
@@ -370,6 +371,12 @@ pub struct App {
     pub stale_days: u64,
     /// Custom `[[rules]]` loaded from `config.toml` (never downgrade `System`).
     pub config_rules: Vec<crate::config::CustomSafetyRule>,
+    /// Entries loaded lazily for the `U` Trash Browser modal.
+    pub trash_incomplete: bool,
+    pub trash_entries: Vec<crate::ops::TrashEntry>,
+    pub trash_cursor: usize,
+    pub trash_scroll: Cell<usize>,
+    pub trash_confirm_delete: bool,
     /// Opt-in mouse capture (`--mouse` or `config.toml` `mouse = true`). Default off
     /// so terminal drag-to-select stays unmodified.
     pub mouse_enabled: bool,
@@ -572,6 +579,11 @@ impl App {
             types_scope_global: false,
             stale_days: crate::ops::DEFAULT_STALE_DAYS,
             config_rules: Vec::new(),
+            trash_incomplete: false,
+            trash_entries: Vec::new(),
+            trash_cursor: 0,
+            trash_scroll: Cell::new(0),
+            trash_confirm_delete: false,
             mouse_enabled: false,
             last_table_rect: Cell::new(ratatui::layout::Rect::default()),
             last_click: None,
@@ -735,6 +747,65 @@ impl App {
             .filter(|entry| entry.is_dir && !entry.is_symlink)
             .map(|entry| cur.join(entry.name.as_os_str()))
             .unwrap_or(cur)
+    }
+
+    /// Open the in-TUI FreeDesktop Trash restore browser (`U` key).
+    pub fn open_trash_modal(&mut self) {
+        if self.imported {
+            self.set_status("Trash browser is unavailable for imported snapshots");
+            return;
+        }
+        self.refresh_trash_entries();
+        self.previous_view = self.active_view;
+        self.active_view = ActiveView::TrashModal;
+    }
+
+    pub fn refresh_trash_entries(&mut self) {
+        let listing = crate::ops::list_trash_entries();
+        self.trash_entries = listing.entries;
+        self.trash_incomplete = listing.incomplete;
+        self.trash_confirm_delete = false;
+        self.trash_cursor = self
+            .trash_cursor
+            .min(self.trash_entries.len().saturating_sub(1));
+    }
+
+    pub fn restore_selected_trash(&mut self) {
+        let Some(entry) = self.trash_entries.get(self.trash_cursor).cloned() else {
+            return;
+        };
+        match crate::ops::restore_trash_entry(&entry) {
+            Ok(warning) => {
+                self.set_status(format!(
+                    "Restored {}{}",
+                    entry.original_path.display(),
+                    warning.map_or_else(String::new, |e| format!(" (cleanup warning: {e})"))
+                ));
+                self.refresh_trash_entries();
+            }
+            Err(err) => self.set_status(format!("Restore failed: {err}")),
+        }
+    }
+
+    pub fn purge_selected_trash(&mut self) {
+        let Some(entry) = self.trash_entries.get(self.trash_cursor).cloned() else {
+            self.trash_confirm_delete = false;
+            return;
+        };
+        match crate::ops::delete_trash_entry_permanently(&entry) {
+            Ok(warning) => {
+                self.set_status(format!(
+                    "Permanently deleted {}{}",
+                    entry.entry_name,
+                    warning.map_or_else(String::new, |e| format!(" (cleanup warning: {e})"))
+                ));
+                self.refresh_trash_entries();
+            }
+            Err(err) => {
+                self.trash_confirm_delete = false;
+                self.set_status(format!("Delete failed: {err}"));
+            }
+        }
     }
 
     /// Open the in-memory file-type / extension breakdown modal (`e` / `E` key).

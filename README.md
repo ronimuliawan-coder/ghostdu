@@ -100,6 +100,7 @@ ghostdu /          # scan your whole system
 | `i` | Inspect full file details (includes `Reason:` and `Safe Reclaim:` breakdown) |
 | `v` | Toggle right-hand preview pane (wide terminals `≥ 110` cols; default off) |
 | `e` | Open file-type / extension breakdown modal (`Tab` scope, `A` disk/apparent) |
+| `U` | Open FreeDesktop Trash restore browser (`Enter`/`r` restore, `d` purge confirm) |
 | `?` | Show every keyboard shortcut |
 | `q` / `Ctrl+C` | Quit |
 

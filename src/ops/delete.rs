@@ -498,7 +498,7 @@ pub(super) fn verify_identity(parent: &File, name: &CStr, target: &File) -> io::
     Ok(())
 }
 
-fn remove_at(parent: &File, name: &CStr, target: &File) -> io::Result<()> {
+pub(super) fn remove_at(parent: &File, name: &CStr, target: &File) -> io::Result<()> {
     remove_at_with_hook(parent, name, target, &|_, _| {})
 }
 

@@ -493,6 +493,7 @@ pub fn handle_key_event(app: &mut App, key: KeyEvent) -> EventResult {
         ActiveView::ItemInfoModal => handle_item_info_keys(app, key),
         ActiveView::BtrfsModal => handle_btrfs_keys(app, key),
         ActiveView::TypesModal => handle_types_keys(app, key),
+        ActiveView::TrashModal => handle_trash_keys(app, key),
         ActiveView::GhostInspector => handle_ghost_keys(app, key),
         ActiveView::TopFiles => handle_top_files_keys(app, key),
         ActiveView::Janitor => handle_janitor_keys(app, key),
@@ -649,6 +650,39 @@ fn handle_types_keys(app: &mut App, key: KeyEvent) -> EventResult {
         | KeyCode::Esc
         | KeyCode::Enter => {
             app.close_types_modal();
+        }
+        _ => {}
+    }
+    EventResult::Continue
+}
+
+fn handle_trash_keys(app: &mut App, key: KeyEvent) -> EventResult {
+    if app.trash_confirm_delete {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => app.purge_selected_trash(),
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                app.trash_confirm_delete = false;
+            }
+            _ => {}
+        }
+        return EventResult::Continue;
+    }
+    match key.code {
+        KeyCode::Down | KeyCode::Char('j') => {
+            if app.trash_cursor + 1 < app.trash_entries.len() {
+                app.trash_cursor += 1;
+            }
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.trash_cursor = app.trash_cursor.saturating_sub(1);
+        }
+        KeyCode::Enter | KeyCode::Char('r') => app.restore_selected_trash(),
+        KeyCode::Char('d') | KeyCode::Char('D') if !app.trash_entries.is_empty() => {
+            app.trash_confirm_delete = true;
+        }
+        KeyCode::Char('R') => app.refresh_trash_entries(),
+        KeyCode::Char('U') | KeyCode::Char('q') | KeyCode::Esc => {
+            app.active_view = app.previous_view;
         }
         _ => {}
     }
@@ -955,6 +989,10 @@ fn handle_filesystem_keys(app: &mut App, key: KeyEvent) -> EventResult {
         }
         KeyCode::Char('e') | KeyCode::Char('E') => {
             app.open_types_modal();
+            EventResult::Continue
+        }
+        KeyCode::Char('U') => {
+            app.open_trash_modal();
             EventResult::Continue
         }
         KeyCode::Char('T') => {
