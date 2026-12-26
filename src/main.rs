@@ -34,6 +34,24 @@ use std::io::IsTerminal;
 const SECTION_RULE: &str =
     "════════════════════════════════════════════════════════════════════════════════";
 
+// Clap waives a requirement when the required flag conflicts with another mode.
+// Apply the same conflicts to --min-size so those modes cannot silently ignore it.
+const DUPE_CONFLICTS: [&str; 13] = [
+    "export",
+    "import",
+    "plan",
+    "trash",
+    "delete",
+    "yes",
+    "btrfs_qgroups",
+    "btrfs_extents",
+    "json",
+    "types",
+    "stale_artifacts",
+    "print_completions",
+    "print_manpage",
+];
+
 /// ghostdu: Modern, native Linux disk usage & ghost file analyzer
 #[derive(Parser, Debug)]
 #[command(name = "ghostdu", author = "Ron", version)]
@@ -144,11 +162,11 @@ struct Cli {
     stale_artifacts: bool,
 
     /// Find duplicate regular files using size -> partial SHA-256 -> full SHA-256 (text only; read-only)
-    #[arg(long, conflicts_with_all = ["export", "import", "plan", "trash", "delete", "yes", "btrfs_qgroups", "btrfs_extents", "json", "types", "stale_artifacts"])]
+    #[arg(long, conflicts_with_all = DUPE_CONFLICTS)]
     dupes: bool,
 
     /// Minimum regular file size in bytes for --dupes (default: 1048576)
-    #[arg(long, value_name = "BYTES", value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, requires = "dupes", conflicts_with_all = DUPE_CONFLICTS, value_name = "BYTES", value_parser = clap::value_parser!(u64).range(1..))]
     min_size: Option<u64>,
 
     /// Project inactivity threshold in days for --stale-artifacts and Janitor (default: 90)
@@ -686,7 +704,6 @@ enum MainFlow {
 /// on steady-state 100 ms poll wakeups.
 #[derive(Default)]
 struct UiPollState {
-    dupes_hashed: usize,
     status_was_visible: bool,
     next_age_transition: Option<i64>,
 }
@@ -698,9 +715,6 @@ impl UiPollState {
             | app.poll_preview()
             | app.poll_trash()
             | app.poll_dupes();
-        let hashes = app.dupes_hashed.load(Ordering::Acquire);
-        dirty |= app.dupes_loading && self.dupes_hashed != hashes;
-        self.dupes_hashed = hashes;
         if self.status_was_visible && app.current_status().is_none() {
             app.status_message = None;
             self.status_was_visible = false;
@@ -3235,6 +3249,32 @@ mod cli_tests {
         );
         run(parse(&["ghostdu", "--dupes", "--min-size", "16", &path])).expect("dupes live");
         assert_eq!(cli_mode(&parse(&["ghostdu", "--dupes", &path])), "dupes");
+    }
+
+    #[test]
+    fn duplicate_min_size_requires_dupes() {
+        assert!(Cli::try_parse_from(["ghostdu", "--min-size", "1", "."]).is_err());
+        for mode in [
+            "--json",
+            "--summary",
+            "--plan",
+            "--types",
+            "--stale-artifacts",
+            "--print-manpage",
+        ] {
+            assert!(
+                Cli::try_parse_from(["ghostdu", mode, "--min-size", "1"]).is_err(),
+                "{mode}"
+            );
+        }
+        assert!(
+            Cli::try_parse_from(["ghostdu", "--min-size", "1", "--import", "snapshot"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["ghostdu", "--dupes", "--min-size", "0"]).is_err());
+        assert_eq!(
+            parse(&["ghostdu", "--dupes", "--min-size", "1"]).min_size,
+            Some(1)
+        );
     }
 
     #[test]

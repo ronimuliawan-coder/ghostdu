@@ -151,6 +151,8 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
 pub struct DuplicateFile {
     pub path: PathBuf,
     pub size: u64,
+    /// Allocated bytes attributable to this link at full-file verification.
+    pub reclaimable: u64,
     pub dev: u64,
     pub ino: u64,
     pub selected: bool,
@@ -165,9 +167,12 @@ pub struct DuplicateGroup {
 }
 
 impl DuplicateGroup {
+    /// Estimate for permanently removing the extras selected by the TUI's `a` shortcut.
     pub fn reclaimable_bytes(&self) -> u64 {
-        self.size
-            .saturating_mul(self.files.len().saturating_sub(1) as u64)
+        self.files
+            .iter()
+            .skip(1)
+            .fold(0u64, |total, file| total.saturating_add(file.reclaimable))
     }
 
     pub fn short_hex(&self) -> String {
@@ -198,10 +203,14 @@ impl DuplicateReport {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DuplicateProgress {
     pub candidates: usize,
+    /// Files successfully sampled during the partial-hash pass.
     pub hashed: usize,
+    /// Bytes streamed so far during full verification of sample matches.
+    pub full_bytes: u64,
+    pub full_total: u64,
 }
 
 /// Returns how many duplicate groups currently have every copy selected.
@@ -307,12 +316,19 @@ fn partial_hash(file: &mut File, size: u64, buf: &mut [u8]) -> io::Result<[u8; 3
     Ok(hasher.finalize())
 }
 
+struct VerifiedHash {
+    digest: [u8; 32],
+    stamp: super::FileStamp,
+    reclaimable: u64,
+}
+
 fn full_hash(
     file: &mut File,
     expected: u64,
     cancel: &AtomicBool,
     buf: &mut [u8],
-) -> io::Result<Option<([u8; 32], super::FileStamp)>> {
+    on_chunk: &mut dyn FnMut(u64),
+) -> io::Result<Option<VerifiedHash>> {
     let before = super::FileStamp::from_meta(&file.metadata()?);
     let mut remaining = expected;
     file.seek(SeekFrom::Start(0))?;
@@ -322,16 +338,27 @@ fn full_hash(
             return Ok(None);
         }
         if remaining == 0 {
-            if before.len != expected || before != super::FileStamp::from_meta(&file.metadata()?) {
+            let meta = file.metadata()?;
+            if before.len != expected || before != super::FileStamp::from_meta(&meta) {
                 return Err(io::Error::other("File changed during hashing"));
             }
-            return Ok(Some((hasher.finalize(), before)));
+            // Any other link, even outside the scan, retains the allocated blocks.
+            let reclaimable = if meta.nlink() == 1 {
+                meta.blocks().saturating_mul(512)
+            } else {
+                0
+            };
+            return Ok(Some(VerifiedHash {
+                digest: hasher.finalize(),
+                stamp: before,
+                reclaimable,
+            }));
         }
         let want = remaining.min(buf.len() as u64) as usize;
         file.read_exact(&mut buf[..want])?;
-        let n = want;
-        remaining -= n as u64;
-        hasher.update(&buf[..n]);
+        remaining -= want as u64;
+        hasher.update(&buf[..want]);
+        on_chunk(want as u64);
     }
 }
 
@@ -386,6 +413,7 @@ pub fn find_duplicates(
             by_size.entry(child.size).or_default().push(DuplicateFile {
                 path: child_path,
                 size: child.size,
+                reclaimable: 0,
                 dev: child.dev,
                 ino: child.ino,
                 selected: false,
@@ -398,7 +426,10 @@ pub fn find_duplicates(
         .into_iter()
         .filter(|(_, files)| files.len() >= 2)
         .collect();
-    let candidates: usize = size_buckets.iter().map(|(_, f)| f.len()).sum();
+    let mut current = DuplicateProgress {
+        candidates: size_buckets.iter().map(|(_, f)| f.len()).sum(),
+        ..Default::default()
+    };
     let mut buf = vec![0u8; PARTIAL_CHUNK_BYTES];
 
     // Stage 2: partial hash.
@@ -420,10 +451,8 @@ pub fn find_duplicates(
             if let Ok(digest) = digest {
                 report.files_hashed += 1;
                 if let Some(cb) = progress {
-                    cb(DuplicateProgress {
-                        candidates,
-                        hashed: report.files_hashed,
-                    });
+                    current.hashed = report.files_hashed;
+                    cb(current);
                 }
                 by_partial.entry((size, digest)).or_default().push(file_rec);
             }
@@ -431,25 +460,39 @@ pub fn find_duplicates(
     }
 
     // Stage 3: full streaming hash for partial-hash collisions.
+    by_partial.retain(|_, files| files.len() >= 2);
+    if let Some(cb) = progress {
+        current.full_total = by_partial.iter().fold(0u64, |total, ((size, _), files)| {
+            total.saturating_add(size.saturating_mul(files.len() as u64))
+        });
+        if current.full_total > 0 {
+            cb(current);
+        }
+    }
     let mut by_full: HashMap<(u64, [u8; 32]), Vec<DuplicateFile>> = HashMap::new();
     for ((size, _), files) in by_partial {
-        if files.len() < 2 {
-            continue;
-        }
-        for file_rec in files {
+        for mut file_rec in files {
             let Ok(mut file) =
                 open_regular_nofollow_nonblock(&file_rec.path, size, file_rec.dev, file_rec.ino)
             else {
                 report.skipped += 1;
                 continue;
             };
-            let hash = full_hash(&mut file, size, cancel, &mut buf);
+            let hash = full_hash(&mut file, size, cancel, &mut buf, &mut |bytes| {
+                if let Some(cb) = progress {
+                    current.full_bytes = current.full_bytes.saturating_add(bytes);
+                    cb(current);
+                }
+            });
             report.skipped += usize::from(hash.is_err());
             if let Ok(hash) = hash {
-                if let Some((digest, stamp)) = hash {
-                    let mut file_rec = file_rec;
-                    file_rec.stamp = Some(stamp);
-                    by_full.entry((size, digest)).or_default().push(file_rec);
+                if let Some(verified) = hash {
+                    file_rec.stamp = Some(verified.stamp);
+                    file_rec.reclaimable = verified.reclaimable;
+                    by_full
+                        .entry((size, verified.digest))
+                        .or_default()
+                        .push(file_rec);
                 } else {
                     report.cancelled = true;
                     return report;
@@ -470,11 +513,7 @@ pub fn find_duplicates(
             }
         })
         .collect();
-    groups.sort_by(|a, b| {
-        b.reclaimable_bytes()
-            .cmp(&a.reclaimable_bytes())
-            .then_with(|| a.digest.cmp(&b.digest))
-    });
+    groups.sort_by_cached_key(|g| (std::cmp::Reverse(g.reclaimable_bytes()), g.digest));
     report.groups = groups;
     report
 }
@@ -511,13 +550,13 @@ pub fn format_duplicates_report(
         return out;
     }
     out.push_str(&format!(
-        "{} duplicate group(s), {} reclaimable:\n",
+        "{} duplicate group(s), estimated {} reclaimable if the first path in each group is kept and the rest permanently deleted.\n",
         report.groups.len(),
         format_size(report.total_reclaimable_bytes())
     ));
     for group in &report.groups {
         out.push_str(&format!(
-            "\n{} each × {} ({} reclaimable, sha256:{}…)\n",
+            "\n{} each × {} (estimated {} reclaimable, sha256:{}…)\n",
             format_size(group.size),
             group.files.len(),
             format_size(group.reclaimable_bytes()),
@@ -536,7 +575,6 @@ mod tests {
     use super::*;
     use crate::fs::entry::{DeleteSafety, GhostKind};
     use crate::fs::scanner::scan_directory;
-    use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
 
     fn hex(bytes: &[u8; 32]) -> String {
@@ -583,6 +621,46 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_estimate_uses_allocated_blocks_and_live_link_count_of_extras() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("scan");
+        std::fs::create_dir(&root).unwrap();
+        for name in ["a", "b"] {
+            File::create(root.join(name))
+                .unwrap()
+                .set_len(1 << 20)
+                .unwrap();
+        }
+        for name in ["c", "d"] {
+            std::fs::write(root.join(name), vec![1; 8192]).unwrap();
+        }
+        let scanned = scan_directory(&root, None, Arc::new(AtomicBool::new(false))).unwrap();
+        let find = || {
+            find_duplicates(
+                &root,
+                &scanned.root,
+                1,
+                false,
+                &AtomicBool::new(false),
+                None,
+            )
+        };
+        let allocated = |name| std::fs::metadata(root.join(name)).unwrap().blocks() * 512;
+        let report = find();
+        assert_eq!(report.groups.len(), 2);
+        assert_eq!(
+            report.total_reclaimable_bytes(),
+            allocated("b") + allocated("d")
+        );
+
+        // A link added outside the tree after enumeration still retains d's blocks.
+        std::fs::hard_link(root.join("d"), dir.path().join("alias")).unwrap();
+        let linked = find();
+        assert_eq!(linked.groups.len(), 2);
+        assert_eq!(linked.total_reclaimable_bytes(), allocated("b"));
+    }
+
+    #[test]
     fn three_stage_pipeline_skips_hardlinks_symlinks_fifos_and_mismatches() {
         let dir = tempfile::tempdir().unwrap();
         let size = (PARTIAL_CHUNK_BYTES * 2) + 4096;
@@ -610,7 +688,7 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
 
         let scanned = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
-        let ticks = AtomicUsize::new(0);
+        let ticks = std::cell::RefCell::new(Vec::new());
         let cancel = AtomicBool::new(false);
         let report = find_duplicates(
             &scanned.root_path,
@@ -618,15 +696,27 @@ mod tests {
             1024,
             true,
             &cancel,
-            Some(&|_p| {
-                ticks.fetch_add(1, Ordering::Relaxed);
-            }),
+            Some(&|p| ticks.borrow_mut().push(p)),
         );
         assert!(!report.cancelled);
-        assert!(ticks.load(Ordering::Relaxed) >= 4);
+        // Only three of the four candidates need full verification.
+        let ticks = ticks.into_inner();
+        let (sampling, full) = ticks.split_at(4);
+        assert_eq!(sampling.last().unwrap().hashed, 4);
+        assert!(sampling.iter().all(|p| p.full_total == 0));
+        let total = 3 * size as u64;
+        assert!(full.iter().all(|p| p.full_total == total));
+        assert_eq!(full.first().unwrap().full_bytes, 0);
+        assert!(full
+            .iter()
+            .any(|p| p.full_bytes > 0 && p.full_bytes < size as u64));
+        assert!(full.windows(2).all(|w| w[0].full_bytes < w[1].full_bytes));
+        assert_eq!(full.last().unwrap().full_bytes, total);
         assert_eq!(report.groups.len(), 1);
         assert_eq!(report.groups[0].files.len(), 2);
-        assert_eq!(report.total_reclaimable_bytes(), size as u64);
+        let extra = std::fs::metadata(&report.groups[0].files[1].path).unwrap();
+        let expected = extra.blocks() * 512 * u64::from(extra.nlink() == 1);
+        assert_eq!(report.total_reclaimable_bytes(), expected);
 
         // Guard detects when all copies are selected.
         let mut groups = report.groups.clone();
@@ -754,9 +844,11 @@ mod tests {
         let mut buf = [0u8; 1024];
         assert!(open_regular_nofollow_nonblock(&a, 10, 0, 0).is_err());
         assert!(hash_range(&mut f, 4096, 16, &mut Sha256::new(), &mut buf).is_err());
-        assert!(full_hash(&mut f, 4096, &AtomicBool::new(true), &mut buf)
-            .unwrap()
-            .is_none());
+        assert!(
+            full_hash(&mut f, 4096, &AtomicBool::new(true), &mut buf, &mut |_| {})
+                .unwrap()
+                .is_none()
+        );
 
         // Trigger stage-3 cancel immediately after stage 2 via callback.
         let stage3_cancel = AtomicBool::new(false);
@@ -859,6 +951,6 @@ mod tests {
             .files_considered
                 == 0
         );
-        assert!(full_hash(&mut f, 2048, &AtomicBool::new(false), &mut buf).is_err());
+        assert!(full_hash(&mut f, 2048, &AtomicBool::new(false), &mut buf, &mut |_| {}).is_err());
     }
 }

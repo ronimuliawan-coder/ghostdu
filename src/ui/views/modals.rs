@@ -1405,15 +1405,21 @@ pub(super) fn render_dupes_modal(f: &mut Frame, app: &App, screen: Rect) {
     let mut lines = Vec::new();
 
     if app.dupes_loading {
-        let hashed = app.dupes_hashed.load(std::sync::atomic::Ordering::Acquire);
-        let candidates = app
-            .dupes_candidates
-            .load(std::sync::atomic::Ordering::Acquire);
-        lines.push(Line::from(Span::styled(
+        let progress = app.dupes_progress;
+        let phase = if progress.full_total > 0 {
             format!(
-                "Scanning duplicates (min {}) — hashed {hashed}/{candidates}",
-                format_size(app.dupes_min_bytes)
-            ),
+                "Verifying full files — {} / {}",
+                format_size(progress.full_bytes),
+                format_size(progress.full_total)
+            )
+        } else {
+            format!(
+                "Sampling files — {} / {}",
+                progress.hashed, progress.candidates
+            )
+        };
+        lines.push(Line::from(Span::styled(
+            format!("{phase} (min {})", format_size(app.dupes_min_bytes)),
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
@@ -1421,7 +1427,7 @@ pub(super) fn render_dupes_modal(f: &mut Frame, app: &App, screen: Rect) {
     } else if let Some(ref report) = app.dupes_report {
         lines.push(Line::from(Span::styled(
             format!(
-                "{} duplicate group(s) — {} reclaimable (min {})",
+                "{} duplicate group(s) — est. {} reclaimable (min {})",
                 report.groups.len(),
                 format_size(report.total_reclaimable_bytes()),
                 format_size(app.dupes_min_bytes)
@@ -1430,9 +1436,17 @@ pub(super) fn render_dupes_modal(f: &mut Frame, app: &App, screen: Rect) {
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         )));
-        if report.skipped > 0 || !app.root_entry.is_complete {
+        if !report.groups.is_empty() {
+            lines.push(Line::from(
+                "Estimate assumes keeping the first copy and purging the extras.",
+            ));
+        }
+        if !app.root_entry.is_complete {
+            lines.push(Line::from("Partial scan — directory scan was incomplete"));
+        }
+        if report.skipped > 0 {
             lines.push(Line::from(format!(
-                "Partial scan — {} files skipped during hashing",
+                "Partial scan — {} skipped during hashing",
                 report.skipped
             )));
         }

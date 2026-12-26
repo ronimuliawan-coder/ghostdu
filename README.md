@@ -169,6 +169,10 @@ distinction, so their counts are labeled **entries** and may include special fil
 scan shows a warning in the modal and returns exit code `3` with `--types`.
 
 Duplicate scans skip Trash, and changed copies require a rescan before moving files.
+The estimate assumes you keep the first path in each group, as the **`a`** shortcut does,
+and permanently remove the extras. It counts allocated blocks and excludes copies
+with other hard links. Shared extents can reduce the actual savings. Moving files
+to Trash keeps their blocks in use until you empty it.
 
 ### Trash recovery
 

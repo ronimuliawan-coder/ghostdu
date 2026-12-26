@@ -1746,6 +1746,58 @@ fn trash_modal_navigates_restores_and_confirms_purge() {
 }
 
 #[test]
+fn duplicate_finder_restarts_if_reopened_before_cancel_is_polled() {
+    use crate::ui::events::handle_key_event;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let mut fx = fixture();
+    let app = &mut fx.app;
+    for key in [KeyCode::Char('f'), KeyCode::Esc, KeyCode::Char('f')] {
+        handle_key_event(app, KeyEvent::new(key, KeyModifiers::NONE));
+    }
+    assert_eq!(app.active_view, ActiveView::DupesModal);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.dupes_loading {
+        app.poll_dupes();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(app.dupes_report.is_some());
+}
+
+#[test]
+fn duplicate_finder_displays_sampling_and_streamed_bytes() {
+    let mut fx = fixture();
+    let app = &mut fx.app;
+    app.active_view = ActiveView::DupesModal;
+    app.dupes_loading = true;
+    app.dupes_progress.candidates = 3;
+    app.dupes_progress.hashed = 2;
+    assert!(render(app, 80, 24).contains("Sampling files — 2 / 3"));
+    app.dupes_progress.full_total = 1 << 20;
+    app.dupes_progress.full_bytes = 1 << 16;
+    assert!(render(app, 80, 24).contains("Verifying full files — 64.0 KiB / 1.0 MiB"));
+}
+
+#[test]
+fn duplicate_finder_explains_incomplete_tree_and_hash_skips_separately() {
+    let mut fx = fixture();
+    let app = &mut fx.app;
+    app.active_view = ActiveView::DupesModal;
+    app.dupes_report = Some(crate::ops::DuplicateReport::default());
+    for complete in [false, true] {
+        app.root_entry_mut().is_complete = complete;
+        for skipped in [0, 2] {
+            app.dupes_report.as_mut().unwrap().skipped = skipped;
+            let out = render(app, 80, 24);
+            assert_eq!(out.contains("directory scan was incomplete"), !complete);
+            assert_eq!(out.contains("skipped during hashing"), skipped > 0);
+            assert!(!out.contains("0 files skipped"));
+        }
+    }
+}
+
+#[test]
 fn dupes_modal_navigates_guards_all_copies_and_trashes() {
     use crate::ui::events::handle_key_event;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -1792,7 +1844,8 @@ fn dupes_modal_navigates_guards_all_copies_and_trashes() {
     assert!(app.dupes_report.is_none());
     let _ = render(&app, 80, 24);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !app.poll_dupes() {
+    while app.dupes_loading {
+        app.poll_dupes();
         assert!(std::time::Instant::now() < deadline, "dupes scan timed out");
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -1870,6 +1923,7 @@ fn dupes_modal_navigates_guards_all_copies_and_trashes() {
                 path: dir.path().join("missing.bin"),
                 stamp: None,
                 size: 16,
+                reclaimable: 0,
                 dev: 0,
                 ino: 0,
                 selected: true,
@@ -1906,7 +1960,8 @@ fn dupes_modal_navigates_guards_all_copies_and_trashes() {
     handle_key_event(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert_eq!(app.active_view, ActiveView::Filesystem);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !app.poll_dupes() {
+    while app.dupes_loading {
+        app.poll_dupes();
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(std::time::Duration::from_millis(5));
     }

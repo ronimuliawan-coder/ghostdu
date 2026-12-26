@@ -399,8 +399,8 @@ pub struct App {
     dupes_epoch: u64,
     dupes_in_flight: Arc<AtomicBool>,
     dupes_cancel: Arc<AtomicBool>,
-    pub dupes_candidates: Arc<std::sync::atomic::AtomicUsize>,
-    pub dupes_hashed: Arc<std::sync::atomic::AtomicUsize>,
+    pub dupes_progress: crate::ops::DuplicateProgress,
+    dupes_latest: Arc<std::sync::Mutex<crate::ops::DuplicateProgress>>,
     /// Snapshot imported from `--import`: browse-only. Every destructive or
     /// rescanning path refuses with a status message instead of touching the
     /// live filesystem (remote dev/ino can never verify locally, and a
@@ -618,8 +618,8 @@ impl App {
             dupes_epoch: 0,
             dupes_in_flight: Arc::new(AtomicBool::new(false)),
             dupes_cancel: Arc::new(AtomicBool::new(false)),
-            dupes_candidates: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            dupes_hashed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            dupes_progress: Default::default(),
+            dupes_latest: Default::default(),
             imported: false,
             item_info: None,
             btrfs_summary: None,
@@ -818,8 +818,8 @@ impl App {
         self.dupes_confirm_all = false;
         self.dupes_cursor = 0;
         self.dupes_scroll.set(0);
-        self.dupes_candidates.store(0, Ordering::Release);
-        self.dupes_hashed.store(0, Ordering::Release);
+        self.dupes_progress = Default::default();
+        self.dupes_latest = Default::default();
         let cancel = Arc::new(AtomicBool::new(false));
         self.dupes_cancel = Arc::clone(&cancel);
         let root_path = self.root_path.clone();
@@ -828,8 +828,7 @@ impl App {
         let has_btrfs = self.dupes_has_btrfs_warning();
         let tx = self.dupes_tx.clone();
         let in_flight = Arc::clone(&self.dupes_in_flight);
-        let candidates = Arc::clone(&self.dupes_candidates);
-        let hashed = Arc::clone(&self.dupes_hashed);
+        let latest = Arc::clone(&self.dupes_latest);
         std::thread::spawn(move || {
             struct ResetInFlight(Arc<AtomicBool>);
             impl Drop for ResetInFlight {
@@ -837,7 +836,7 @@ impl App {
                     self.0.store(false, Ordering::Release);
                 }
             }
-            let _guard = ResetInFlight(in_flight);
+            let guard = ResetInFlight(in_flight);
             let report = crate::ops::find_duplicates(
                 &root_path,
                 &root_entry,
@@ -845,10 +844,12 @@ impl App {
                 has_btrfs,
                 &cancel,
                 Some(&|p| {
-                    candidates.store(p.candidates, Ordering::Release);
-                    hashed.store(p.hashed, Ordering::Release);
+                    // Coalesce chunk updates into a single consistent snapshot per UI tick.
+                    *latest.lock().expect("duplicate progress poisoned") = p;
                 }),
             );
+            // A reopened modal can launch its replacement as soon as it receives this result.
+            drop(guard);
             let _ = tx.send((seq, report));
         });
     }
@@ -868,12 +869,14 @@ impl App {
         while let Ok((seq, report)) = self.dupes_rx.try_recv() {
             if seq == self.dupes_seq {
                 self.dupes_loading = false;
-                if report.cancelled
-                    || self.dupes_cancel.load(Ordering::Acquire)
-                    || self.dupes_epoch != self.tree_epoch
-                {
+                let cancelled = report.cancelled || self.dupes_cancel.load(Ordering::Acquire);
+                if cancelled || self.dupes_epoch != self.tree_epoch {
                     self.dupes_report = None;
-                    self.set_status("Duplicate scan cancelled or outdated. Press r to rescan");
+                    if cancelled && self.active_view == ActiveView::DupesModal {
+                        self.start_dupes_scan();
+                    } else {
+                        self.set_status("Duplicate scan cancelled or outdated. Press r to rescan");
+                    }
                     updated = true;
                     continue;
                 }
@@ -884,6 +887,14 @@ impl App {
                 self.set_status(format!("Found {count} duplicate group(s)"));
                 updated = true;
             }
+        }
+        if self.dupes_loading {
+            let latest = *self
+                .dupes_latest
+                .lock()
+                .expect("duplicate progress poisoned");
+            updated |= self.dupes_progress != latest;
+            self.dupes_progress = latest;
         }
         updated
     }
