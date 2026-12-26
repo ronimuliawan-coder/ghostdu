@@ -213,6 +213,10 @@ pub fn render_ui(f: &mut Frame, app: &App) {
             filesystem::render_filesystem_view(f, app, chunks[1]);
             modals::render_trash_modal(f, app, size);
         }
+        ActiveView::DupesModal => {
+            filesystem::render_filesystem_view(f, app, chunks[1]);
+            modals::render_dupes_modal(f, app, size);
+        }
     }
 
     if footer_len > 0 {

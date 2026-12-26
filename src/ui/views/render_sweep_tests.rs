@@ -1232,6 +1232,7 @@ fn wide_help_modal_fits_all_rows_without_clipping() {
         "v           Preview pane (wide)",
         "e           File types modal",
         "U           Trash restore",
+        "f           Duplicate finder",
         "?           Toggle this help",
     ];
     for width in [72, 80, 100] {
@@ -1742,6 +1743,174 @@ fn trash_modal_navigates_restores_and_confirms_purge() {
     // Close modal.
     handle_key_event(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert_eq!(app.active_view, ActiveView::Filesystem);
+}
+
+#[test]
+fn dupes_modal_navigates_guards_all_copies_and_trashes() {
+    use crate::ui::events::handle_key_event;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = tempfile::tempdir().unwrap();
+    let _xdg = crate::XdgGuard::set(xdg.path());
+    std::fs::write(dir.path().join("d1.bin"), vec![0xab; 4096]).unwrap();
+    std::fs::write(dir.path().join("d2.bin"), vec![0xab; 4096]).unwrap();
+    let scanned = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+    let mut app = App::new(scanned.root_path, scanned.root);
+    app.dupes_min_bytes = 128;
+
+    // Imported snapshot refuses.
+    app.imported = true;
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+    );
+    assert_eq!(app.active_view, ActiveView::Filesystem);
+
+    // Live scan opens modal, renders loading state, and delivers report.
+    app.imported = false;
+    // Single-flight guard rejects stacked rescan deterministically.
+    app.set_dupes_in_flight_for_test(true);
+    app.start_dupes_scan();
+    assert!(app
+        .status_message
+        .as_ref()
+        .map(|(s, _)| s.as_str())
+        .unwrap_or("")
+        .contains("already running"));
+    app.set_dupes_in_flight_for_test(false);
+    // Now run the live background scan and deliver its report.
+    app.dupes_report = None;
+    assert!(app.dupes_flat_rows().is_empty());
+    app.dupes_loading = false;
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+    );
+    assert_eq!(app.active_view, ActiveView::DupesModal);
+    handle_key_event(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.dupes_report.is_none());
+    let _ = render(&app, 80, 24);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !app.poll_dupes() {
+        assert!(std::time::Instant::now() < deadline, "dupes scan timed out");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!app.dupes_loading);
+    if let Some(ref mut rep) = app.dupes_report {
+        rep.has_btrfs_warning = true;
+        rep.skipped = 1;
+    }
+    app.status_message = None;
+    let list_out = render(&app, 80, 24);
+    assert!(list_out.contains("Duplicate File Finder"));
+    assert!(list_out.contains("Btrfs reflinks/snapshots"));
+    assert!(list_out.contains("d1.bin"));
+    assert!(list_out.contains("Partial scan"));
+
+    // Trash with nothing selected prompts user.
+    handle_key_event(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app
+        .status_message
+        .as_ref()
+        .map(|(s, _)| s.as_str())
+        .unwrap_or("")
+        .contains("Select duplicate copies"));
+
+    // Select both copies to hit all-copies confirmation guard, cancel with 'n'.
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+    );
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+    );
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+    );
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
+    );
+    assert!(app.dupes_confirm_all);
+    assert!(render(&app, 80, 24).contains("Delete ALL copies"));
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+    );
+    assert!(!app.dupes_confirm_all);
+
+    // Move up, press 'a' to select extra copies only, trash cleanly.
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
+    );
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+    );
+    let old_report = app.dupes_report.clone().unwrap();
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE),
+    );
+    assert!(dir.path().join("d1.bin").exists());
+    assert!(!dir.path().join("d2.bin").exists());
+    assert_eq!(app.root_entry.children.len(), 1);
+    assert!(render(&app, 80, 24).contains("No duplicate files found."));
+
+    // Exercise confirm-all 'y' path directly with a fresh synthetic single-copy group.
+    app.dupes_report = Some(crate::ops::DuplicateReport {
+        groups: vec![crate::ops::DuplicateGroup {
+            size: 16,
+            digest: [0u8; 32],
+            files: vec![crate::ops::DuplicateFile {
+                path: dir.path().join("missing.bin"),
+                stamp: None,
+                size: 16,
+                dev: 0,
+                ino: 0,
+                selected: true,
+            }],
+        }],
+        ..Default::default()
+    });
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
+    );
+    assert!(app.dupes_confirm_all);
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+    );
+    assert!(!app.dupes_confirm_all);
+
+    assert!(app.dupes_report.is_none());
+    // Reject the old report before the missing file can trigger an ordinary move failure.
+    app.dupes_report = Some(old_report);
+    app.root_entry_mut().is_complete = false;
+    app.dupes_trash_selected(false);
+    assert!(app.dupes_report.is_none());
+    assert_eq!(
+        app.current_status(),
+        Some("Duplicate files changed. Press r to rescan before moving copies")
+    );
+    // Restart scan via 'r' then close via Esc.
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+    );
+    handle_key_event(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.active_view, ActiveView::Filesystem);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !app.poll_dupes() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!app.dupes_loading && app.dupes_report.is_none());
 }
 
 #[test]

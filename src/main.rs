@@ -143,6 +143,14 @@ struct Cli {
     #[arg(long, conflicts_with_all = ["export", "plan", "trash", "delete", "yes", "btrfs_qgroups", "btrfs_extents", "json", "types"])]
     stale_artifacts: bool,
 
+    /// Find duplicate regular files using size -> partial SHA-256 -> full SHA-256 (text only; read-only)
+    #[arg(long, conflicts_with_all = ["export", "import", "plan", "trash", "delete", "yes", "btrfs_qgroups", "btrfs_extents", "json", "types", "stale_artifacts"])]
+    dupes: bool,
+
+    /// Minimum regular file size in bytes for --dupes (default: 1048576)
+    #[arg(long, value_name = "BYTES", value_parser = clap::value_parser!(u64).range(1..))]
+    min_size: Option<u64>,
+
     /// Project inactivity threshold in days for --stale-artifacts and Janitor (default: 90)
     #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u64).range(1..))]
     stale_days: Option<u64>,
@@ -273,13 +281,14 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             || cli.btrfs_qgroups
             || cli.btrfs_extents
             || cli.types
-            || cli.stale_artifacts)
+            || cli.stale_artifacts
+            || cli.dupes)
     {
         return Ok(emit_cli_error(
             cli.json,
             "diff",
             2,
-            "Cannot combine diff with --export, --import, --plan, --json, --trash, --delete, --yes, --btrfs-qgroups, --btrfs-extents, --types, or --stale-artifacts",
+            "Cannot combine diff with --export, --import, --plan, --json, --trash, --delete, --yes, --btrfs-qgroups, --btrfs-extents, --types, --stale-artifacts, or --dupes",
         ));
     }
 
@@ -336,7 +345,7 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
     }
 
     let effective_stale_days = cli.stale_days.unwrap_or(ghostdu::ops::DEFAULT_STALE_DAYS);
-    if (cli.types || cli.stale_artifacts) && !target_path.is_dir() {
+    if (cli.types || cli.stale_artifacts || cli.dupes) && !target_path.is_dir() {
         return Err("Report requires a readable directory".into());
     }
     if cli.types {
@@ -348,6 +357,13 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             &scan_options,
             effective_stale_days,
             &cli.config_rules,
+        );
+    }
+    if cli.dupes {
+        return run_dupes(
+            target_path,
+            &scan_options,
+            cli.min_size.unwrap_or(ghostdu::ops::DEFAULT_MIN_DUPE_BYTES),
         );
     }
     if cli.json {
@@ -670,14 +686,21 @@ enum MainFlow {
 /// on steady-state 100 ms poll wakeups.
 #[derive(Default)]
 struct UiPollState {
+    dupes_hashed: usize,
     status_was_visible: bool,
     next_age_transition: Option<i64>,
 }
 
 impl UiPollState {
     fn poll(&mut self, app: &mut App, now_secs: i64) -> bool {
-        let mut dirty =
-            app.poll_clipboard() | app.poll_btrfs() | app.poll_preview() | app.poll_trash();
+        let mut dirty = app.poll_clipboard()
+            | app.poll_btrfs()
+            | app.poll_preview()
+            | app.poll_trash()
+            | app.poll_dupes();
+        let hashes = app.dupes_hashed.load(Ordering::Acquire);
+        dirty |= app.dupes_loading && self.dupes_hashed != hashes;
+        self.dupes_hashed = hashes;
         if self.status_was_visible && app.current_status().is_none() {
             app.status_message = None;
             self.status_was_visible = false;
@@ -1711,6 +1734,32 @@ fn run_stale_artifacts(
     );
     Ok(status)
 }
+fn run_dupes(
+    target_path: PathBuf,
+    scan_options: &ScannerOptions,
+    min_bytes: u64,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let scanned =
+        scan_directory_with_options(&target_path, None, Arc::clone(&stop), scan_options.clone())?;
+    let status = report_status(&scanned)?;
+    let is_btrfs =
+        fs::query_fs_info(&scanned.root_path).is_some_and(|info| info.fs_type == "btrfs");
+    let report = ghostdu::ops::find_duplicates(
+        &scanned.root_path,
+        &scanned.root,
+        min_bytes,
+        is_btrfs,
+        &stop,
+        None,
+    );
+    print!(
+        "{}",
+        ghostdu::ops::format_duplicates_report(&scanned.root_path, &report, min_bytes)
+    );
+    Ok(if report.skipped > 0 { 3 } else { status })
+}
+
 fn cli_mode(cli: &Cli) -> &'static str {
     if cli.command.is_some() {
         "diff"
@@ -1728,6 +1777,8 @@ fn cli_mode(cli: &Cli) -> &'static str {
         "types"
     } else if cli.stale_artifacts {
         "stale_artifacts"
+    } else if cli.dupes {
+        "dupes"
     } else {
         "summary"
     }
@@ -3182,6 +3233,8 @@ mod cli_tests {
             cli_mode(&parse(&["ghostdu", "--stale-artifacts", &path])),
             "stale_artifacts"
         );
+        run(parse(&["ghostdu", "--dupes", "--min-size", "16", &path])).expect("dupes live");
+        assert_eq!(cli_mode(&parse(&["ghostdu", "--dupes", &path])), "dupes");
     }
 
     #[test]
@@ -4392,6 +4445,8 @@ mod pty_session_tests {
                 types: false,
                 stale_artifacts: false,
                 stale_days: None,
+                dupes: false,
+                min_size: None,
                 config: None,
                 no_config: true,
                 config_rules: Vec::new(),
@@ -4515,6 +4570,8 @@ mod interactive_driver_tests {
                 types: false,
                 stale_artifacts: false,
                 stale_days: None,
+                dupes: false,
+                min_size: None,
                 config: None,
                 no_config: true,
                 config_rules: Vec::new(),

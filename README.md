@@ -101,6 +101,7 @@ ghostdu /          # scan your whole system
 | `v` | Toggle right-hand preview pane (wide terminals `≥ 110` cols; default off) |
 | `e` | Open file-type / extension breakdown modal (`Tab` scope, `A` disk/apparent) |
 | `U` | Open FreeDesktop Trash restore browser (`Enter`/`r` restore, `d` purge confirm) |
+| `f` | Open duplicate file finder modal (`Space` select, `a` extras, `t`/`Enter` Trash) |
 | `?` | Show every keyboard shortcut |
 | `q` / `Ctrl+C` | Quit |
 
@@ -148,6 +149,7 @@ ghostdu --import before.json        # browse a snapshot read-only (works with --
 ghostdu diff before.json after.json # see what grew between two scans
 ghostdu --types ~                   # text extension breakdown (keeps schema_version: 1 untouched)
 ghostdu --stale-artifacts --stale-days 90 ~/Projects # dev build dirs in dormant projects (read-only)
+ghostdu --dupes --min-size 1048576 ~ # 3-stage SHA-256 duplicate finder (skips hardlinks/symlinks/FIFOs)
 
 sudo ghostdu --btrfs-qgroups /home  # Btrfs subvolume/qgroup space (needs quotas enabled)
 sudo ghostdu --btrfs-extents /home  # Btrfs extent-tree CoW accounting (no quotas needed)
@@ -165,6 +167,8 @@ The file-type report counts regular files and skips symlinks, sockets, FIFOs, an
 New snapshots record an optional `is_regular` field on leaves. Older snapshots lack this
 distinction, so their counts are labeled **entries** and may include special files. A partial
 scan shows a warning in the modal and returns exit code `3` with `--types`.
+
+Duplicate scans skip Trash, and changed copies require a rescan before moving files.
 
 ### Trash recovery
 
