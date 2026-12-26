@@ -966,7 +966,7 @@ pub(super) fn render_btrfs_modal(f: &mut Frame, app: &App, screen: Rect) {
     let is_compact = inner_rows < 19;
     let max_line = (popup_width as usize).saturating_sub(4);
     let max_p = (popup_width as usize).saturating_sub(12);
-    let max_qgroup_rows = inner_rows.saturating_sub(9).clamp(1, 6);
+    let max_qgroup_rows = inner_rows.saturating_sub(11).clamp(1, 4);
     let target_display = truncate_path(
         &sanitize_control_chars(&summary.target.to_string_lossy()),
         max_p,
@@ -1142,6 +1142,48 @@ pub(super) fn render_btrfs_modal(f: &mut Frame, app: &App, screen: Rect) {
                         Style::default().fg(Color::Yellow),
                     )));
                 }
+            }
+        }
+
+        if let Err(e) = &summary.holders {
+            lines.push(Line::from(format!(
+                "Snapshot mounts unavailable: {}",
+                sanitize_control_chars(e)
+            )));
+        }
+        let snap_holders: Vec<_> = summary
+            .holders
+            .iter()
+            .flatten()
+            .filter(|h| h.is_snapshot_like)
+            .collect();
+        if !snap_holders.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "Snapshots (read-only):",
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for h in snap_holders.iter().take(2) {
+                let excl = h
+                    .exclusive_bytes
+                    .map(format_size)
+                    .unwrap_or_else(|| "n/a".to_string());
+                let sline = format!(
+                    "  {} ({}) excl {excl}",
+                    sanitize_control_chars(&h.mount_path.to_string_lossy()),
+                    sanitize_control_chars(&h.subvol_name),
+                );
+                lines.push(Line::from(Span::styled(
+                    crate::fs::entry::truncate_end_by_width(&sline, max_line),
+                    Style::default().fg(Color::White),
+                )));
+            }
+            if snap_holders.len() > 2 {
+                lines.push(Line::from(Span::styled(
+                    format!("  … (+{} more snapshots)", snap_holders.len() - 2),
+                    Style::default().fg(Color::DarkGray),
+                )));
             }
         }
     }

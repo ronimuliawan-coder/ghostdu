@@ -1081,6 +1081,168 @@ pub fn query_btrfs_extents(path: &Path) -> Result<ExtentReport, BtrfsExtentError
     collect_extent_report(nodesize, |key| tree_search_v2_extent_fd(&dir, key))
 }
 
+/// Read-only summary of a mounted Btrfs subvolume / snapshot space-holder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BtrfsSnapshotHolder {
+    pub mount_path: std::path::PathBuf,
+    pub subvol_name: String,
+    pub is_snapshot_like: bool,
+    pub exclusive_bytes: Option<u64>,
+    pub shared_bytes: Option<u64>,
+}
+
+/// Read fresh mount information for the target and attach only level-zero qgroup IDs.
+pub fn snapshot_holders(
+    target: &Path,
+    qgroups: Option<&QgroupReport>,
+) -> io::Result<Vec<BtrfsSnapshotHolder>> {
+    let mounts = std::fs::read("/proc/self/mountinfo")?;
+    Ok(collect_btrfs_snapshot_holders(
+        &mounts,
+        &target.canonicalize()?,
+        qgroups,
+    ))
+}
+
+pub fn collect_btrfs_snapshot_holders(
+    mounts: &[u8],
+    target: &Path,
+    qgroups: Option<&QgroupReport>,
+) -> Vec<BtrfsSnapshotHolder> {
+    let by_id: std::collections::HashMap<_, _> = qgroups
+        .into_iter()
+        .filter(|report| report.status.is_enabled && !report.status.is_inconsistent)
+        .flat_map(|report| &report.entries)
+        .filter(|e| e.level == 0)
+        .filter_map(|e| e.subvol_id.map(|id| (id, e)))
+        .collect();
+    let mut holders: Vec<BtrfsSnapshotHolder> =
+        crate::fs::scanner::btrfs_mounts(mounts, Some(target))
+            .into_iter()
+            .map(|(mount_path, (subvol_name, id))| {
+                let is_snapshot_like = crate::fs::scanner::is_snapshot_subvol_name(&subvol_name);
+                let row = id.and_then(|id| by_id.get(&id));
+                let exclusive_bytes = row.map(|e| e.exclusive_bytes);
+                let shared_bytes = row.and_then(|e| e.shared_bytes);
+                BtrfsSnapshotHolder {
+                    mount_path,
+                    subvol_name,
+                    is_snapshot_like,
+                    exclusive_bytes,
+                    shared_bytes,
+                }
+            })
+            .collect();
+    holders.sort_by_key(|h| {
+        (
+            std::cmp::Reverse(h.is_snapshot_like),
+            std::cmp::Reverse(h.exclusive_bytes.unwrap_or(0)),
+            h.mount_path.clone(),
+        )
+    });
+    holders
+}
+
+/// Formats a sanitized read-only report for `--btrfs-snapshots`.
+pub fn format_btrfs_snapshots_report(
+    target: &Path,
+    holders: &[BtrfsSnapshotHolder],
+    qgroup_note: Option<&str>,
+) -> String {
+    use crate::fs::entry::{format_size, sanitize_control_chars};
+    let target_lossy = target.to_string_lossy();
+    let mut out = format!(
+        "Btrfs snapshot space-holders for {} (read-only)\n",
+        sanitize_control_chars(&target_lossy)
+    );
+    let incomplete = holders.iter().any(|h| h.exclusive_bytes.is_none());
+    if let Some(note) = qgroup_note.or(incomplete
+        .then_some("Missing or inconsistent qgroup accounting. Unavailable sizes shown as n/a."))
+    {
+        out.push_str(&format!("Note: {}\n", sanitize_control_chars(note)));
+    }
+    if holders.is_empty() {
+        out.push_str("No mounted Btrfs subvolumes detected.\n");
+        return out;
+    }
+    for h in holders {
+        let tag = if h.is_snapshot_like {
+            "[SNAPSHOT] "
+        } else {
+            ""
+        };
+        let mount_lossy = h.mount_path.to_string_lossy();
+        let excl = h
+            .exclusive_bytes
+            .map(format_size)
+            .unwrap_or_else(|| "n/a".to_string());
+        let shared = h
+            .shared_bytes
+            .map(format_size)
+            .unwrap_or_else(|| "n/a".to_string());
+        out.push_str(&format!(
+            "  {tag}{} ({}) — excl {excl}, shared {shared}\n",
+            sanitize_control_chars(&mount_lossy),
+            sanitize_control_chars(&h.subvol_name),
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod snapshot_holder_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_holders_sort_attach_qgroups_and_sanitize() {
+        let mounts = b"1 0 0:1 / / rw - btrfs /dev/a rw,subvolid=5,subvol=/@\n\
+        2 0 0:2 / /.snapshots rw - btrfs /dev/a rw,subvolid=256,subvol=/@snapshots\n\
+        3 0 0:3 / /timeshift rw - btrfs /dev/a rw,subvolid=257,subvol=/timeshift-btrfs/evil\x1b[31m\n\
+        4 0 0:4 / /other rw - btrfs /dev/b rw,subvolid=256,subvol=/@snapshots\n\
+        5 0 0:5 / /proc rw - proc proc rw\n";
+        assert!(collect_btrfs_snapshot_holders(mounts, Path::new("/proc"), None).is_empty());
+        let qg = QgroupReport {
+            subvol: SubvolInfo {
+                treeid: 256,
+                name: "@snapshots".to_string(),
+                parent_id: 5,
+                generation: 9,
+            },
+            status: QgroupStatus {
+                is_enabled: true,
+                is_inconsistent: false,
+                is_simple_mode: false,
+            },
+            entries: vec![QgroupEntry {
+                qgroupid: 256,
+                level: 0,
+                subvol_id: Some(256),
+                referenced_bytes: 8192,
+                exclusive_bytes: 4096,
+                shared_bytes: Some(4096),
+            }],
+        };
+        let holders = collect_btrfs_snapshot_holders(mounts, Path::new("/home"), Some(&qg));
+        assert_eq!(holders.len(), 3);
+        assert!(holders[0].is_snapshot_like);
+        assert_eq!(holders[0].exclusive_bytes, Some(4096));
+        assert_eq!(holders[2].subvol_name, "/@");
+        assert!(
+            format_btrfs_snapshots_report(Path::new("/home"), &holders, None)
+                .contains("Missing or inconsistent")
+        );
+
+        let text =
+            format_btrfs_snapshots_report(Path::new("/home"), &holders, Some("Quotas unavailable"));
+        assert!(text.contains("[SNAPSHOT]"));
+        assert!(text.contains("Quotas unavailable"));
+        assert!(!text.contains('\u{1b}'));
+
+        let empty = format_btrfs_snapshots_report(Path::new("/tmp"), &[], None);
+        assert!(empty.contains("No mounted Btrfs subvolumes detected."));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3,6 +3,7 @@ pub mod diff;
 pub mod fs;
 pub mod ghost;
 pub mod ops;
+pub mod snapshots;
 pub mod ui;
 
 /// Scopes a per-thread `XDG_DATA_HOME` override in `ops::trash` and restores

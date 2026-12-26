@@ -3,11 +3,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.99.1-brightgreen.svg)](rust-toolchain.toml)
 [![Platform](https://img.shields.io/badge/platform-Linux-orange.svg)]()
-[![Binary Size](https://img.shields.io/badge/binary-2.5_MiB-purple.svg)]()
+[![Binary Size](https://img.shields.io/badge/binary-3.0_MiB-purple.svg)]()
 
 **Find out what's eating your Linux disk space — and clean it up without guessing what's safe to delete.**
 
-Most disk analyzers hand you a giant tree of folders and wish you luck. `ghostdu` runs in your terminal, points out the junk in plain view, flags the stuff you should double-check, and refuses to delete critical system files. It starts in one command, takes up about 2.5 MiB, and defaults to your normal Trash so you can undo mistakes (permanent delete is always opt-in via `d` or `--delete --yes`).
+Most disk analyzers hand you a giant tree of folders and wish you luck. `ghostdu` runs in your terminal, points out the junk in plain view, flags the stuff you should double-check, and refuses to delete critical system files. It starts in one command, takes up about 3.0 MiB, and defaults to your normal Trash so you can undo mistakes (permanent delete is always opt-in via `d` or `--delete --yes`).
 
 ![ghostdu Explorer showing color-coded safety tiers, category badges, and proportional usage bars](assets/explorer.png)
 
@@ -120,7 +120,7 @@ ghostdu /          # scan your whole system
 | `o` | Open highlighted path with desktop handler (`xdg-open`) |
 | `y` | Copy highlighted path to clipboard |
 | `!` | Open `$SHELL` in current directory, rescan on exit |
-| `b` / `B` | Open on-demand Btrfs qgroups & extent-tree summary modal (`r` refreshes; requires `CAP_SYS_ADMIN`, degrades explicitly otherwise) |
+| `b` / `B` | Open on-demand Btrfs qgroups, extent-tree, & snapshot space-holders modal (`r` refreshes; requires `CAP_SYS_ADMIN` for qgroups/extents) |
 | `1` / `2` / `3` | Switch Ghost Inspector tab (Docker, Deleted-open files, or read-only System Hogs) |
 | `p` | Prune Docker dangling resources (Ghost Inspector Tab 1) |
 | `K` | Terminate process holding deleted-open file (Ghost Inspector Tab 2) |
@@ -147,9 +147,15 @@ Snapshots, analysis, and extra tools:
 ghostdu --export before.json /var   # save a scan snapshot
 ghostdu --import before.json        # browse a snapshot read-only (works with --json, --types, --stale-artifacts)
 ghostdu diff before.json after.json # see what grew between two scans
+ghostdu --diff-tui before.json after.json # top 10 changes per category (j/k move, Tab/f filter, s sort)
+
+ghostdu --snapshot-save ~           # save under $XDG_STATE_HOME/ghostdu/snapshots/ (last 10 across all roots)
+ghostdu --since 7d ~                # compare this directory with its newest snapshot >= 7d old (m/h/d/w)
+
 ghostdu --types ~                   # text extension breakdown (keeps schema_version: 1 untouched)
 ghostdu --stale-artifacts --stale-days 90 ~/Projects # dev build dirs in dormant projects (read-only)
 ghostdu --dupes --min-size 1048576 ~ # 3-stage SHA-256 duplicate finder (skips hardlinks/symlinks/FIFOs)
+ghostdu --btrfs-snapshots /home     # read-only mounted Btrfs snapshot space-holders
 ghostdu --check-usage 85 --notify ~ # exit 0 below 85% (no scan), 1 for an alert, 2 on error
 
 sudo ghostdu --btrfs-qgroups /home  # Btrfs subvolume/qgroup space (needs quotas enabled)
@@ -226,6 +232,31 @@ label = "local temp cache"
 A `recheck` rule keeps the matching path and its contents out of Janitor, unattended cleanup and JSON safe totals, even when a scan starts inside the protected directory. Manual selection still shows a warning. A `safe` rule cannot expand unattended cleanup or JSON safe totals.
 
 For stale artifacts, ghostdu checks activity across the enclosing Git checkout or project marked by a manifest such as `Cargo.toml`, `package.json`, `pyproject.toml` or `settings.gradle`. Only markers and sources within the scanned tree are available. Without a marker, the artifact's parent is the project. Select stale artifacts individually in Janitor.
+
+### Optional systemd user timer (growth snapshots)
+
+```ini
+# ~/.config/systemd/user/ghostdu-snapshot.service
+[Unit]
+Description=Save ghostdu home snapshot
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/ghostdu --snapshot-save %h
+```
+
+```ini
+# ~/.config/systemd/user/ghostdu-snapshot.timer
+[Unit]
+Description=Daily ghostdu home snapshot
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
 
 Run `ghostdu --help` for every flag (`--cross-mounts`/`--cm`, `--exclude`, `--depth`, `--safe-only`, `--ghost-only`, `--hide-ghost`, `--apparent-size`, `--cow`, `--sort`, `--config`, `--no-config`, `--mouse`, `--print-completions`, `--print-manpage`). See [JSON_SCHEMA.md](JSON_SCHEMA.md) for the frozen JSON format and exit codes (`0` ok, `1` error/refused, `2` bad flags, `3` partial).
 
