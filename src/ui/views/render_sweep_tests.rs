@@ -1021,7 +1021,7 @@ fn btrfs_modal_renders_all_states() {
             subvol_name: format!("@snapshots/{name}"),
             is_snapshot_like: true,
             exclusive_bytes: Some(1024),
-            shared_bytes: None,
+            shared_bytes: Some(8192),
         })
         .to_vec());
     let single_out = render(&fx.app, 90, 26);
@@ -1030,6 +1030,7 @@ fn btrfs_modal_renders_all_states() {
         "expected full selected qgroup row with marker:\n{single_out}"
     );
     assert!(single_out.contains("Snapshots (read-only):"));
+    assert!(render(&fx.app, 80, 24).contains("excl 1.0 KiB, shared 8.0 KiB"));
     assert!(single_out.contains("more snapshots"));
     assert!(!single_out.contains("more qgroups"));
 

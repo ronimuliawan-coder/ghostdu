@@ -7,7 +7,7 @@
 
 **Find out what's eating your Linux disk space — and clean it up without guessing what's safe to delete.**
 
-Most disk analyzers hand you a giant tree of folders and wish you luck. `ghostdu` runs in your terminal, points out the junk in plain view, flags the stuff you should double-check, and refuses to delete critical system files. It starts in one command, takes up about 3.0 MiB, and defaults to your normal Trash so you can undo mistakes (permanent delete is always opt-in via `d` or `--delete --yes`).
+Most disk analyzers hand you a giant tree of folders and wish you luck. `ghostdu` runs in your terminal, points out the junk in plain view, flags the stuff you should double-check, and refuses to delete critical system files. It starts in one command, takes up about 3.1 MiB, and defaults to your normal Trash so you can undo mistakes (permanent delete is always opt-in via `d` or `--delete --yes`).
 
 ![ghostdu Explorer showing color-coded safety tiers, category badges, and proportional usage bars](assets/explorer.png)
 
@@ -149,8 +149,8 @@ ghostdu --import before.json        # browse a snapshot read-only (works with --
 ghostdu diff before.json after.json # see what grew between two scans
 ghostdu --diff-tui before.json after.json # top 10 changes per category (j/k move, Tab/f filter, s sort)
 
-ghostdu --snapshot-save ~           # save under $XDG_STATE_HOME/ghostdu/snapshots/ (last 10 across all roots)
-ghostdu --since 7d ~                # compare this directory with its newest snapshot >= 7d old (m/h/d/w)
+ghostdu --snapshot-save ~           # save under $XDG_STATE_HOME/ghostdu/snapshots/ (10 recent and weekly saves total)
+ghostdu --since 7d ~                # compare with the newest matching baseline at least 7d old (m/h/d/w)
 
 ghostdu --types ~                   # text extension breakdown (keeps schema_version: 1 untouched)
 ghostdu --stale-artifacts --stale-days 90 ~/Projects # dev build dirs in dormant projects (read-only)
@@ -180,6 +180,11 @@ The estimate assumes you keep the first path in each group, as the **`a`** short
 and permanently remove the extras. It counts allocated blocks and excludes copies
 with other hard links. Shared extents can reduce the actual savings. Moving files
 to Trash keeps their blocks in use until you empty it.
+
+The **`b`** modal and `--btrfs-snapshots` show exclusive and shared space for mounted
+snapshots when qgroup data is available. A **`[STORE]`** row identifies a container
+such as `/.snapshots`. Its own qgroup excludes nested snapshots. Only separately
+mounted snapshots appear with their own sizes.
 
 ### Usage alerts and System Hogs
 
@@ -234,6 +239,18 @@ A `recheck` rule keeps the matching path and its contents out of Janitor, unatte
 For stale artifacts, ghostdu checks activity across the enclosing Git checkout or project marked by a manifest such as `Cargo.toml`, `package.json`, `pyproject.toml` or `settings.gradle`. Only markers and sources within the scanned tree are available. Without a marker, the artifact's parent is the project. Select stale artifacts individually in Janitor.
 
 ### Optional systemd user timer (growth snapshots)
+
+`--snapshot-save` and `--since` both omit the snapshot store from the scan.
+`--since` matches the canonical directory, ordered exclusions, depth and mount
+policy. It skips unusable files with a warning and prints the chosen baseline's age.
+For files without growth metadata, use `--import`, `diff` or `--diff-tui` directly.
+These commands accept symlinks to regular files.
+
+All directories share a limit of ten saved files. Ghostdu keeps the first save of
+the current UTC week and each of the previous five weeks, then fills the remaining
+slots with the most recent saves. With the daily timer below, one directory builds
+enough history for `--since 4w` after four weeks. Saving several directories or
+changing scan settings can leave fewer matching baselines for each one.
 
 ```ini
 # ~/.config/systemd/user/ghostdu-snapshot.service

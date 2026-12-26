@@ -1091,6 +1091,31 @@ pub struct BtrfsSnapshotHolder {
     pub shared_bytes: Option<u64>,
 }
 
+impl BtrfsSnapshotHolder {
+    pub fn is_store(&self) -> bool {
+        is_snapshot_store(&self.subvol_name)
+    }
+
+    pub fn space_summary(&self) -> String {
+        use crate::fs::entry::format_size;
+        if self.is_store() {
+            return "store, nested sizes unknown".into();
+        }
+        let size = |bytes: Option<u64>| bytes.map(format_size).unwrap_or_else(|| "n/a".into());
+        format!(
+            "excl {}, shared {}",
+            size(self.exclusive_bytes),
+            size(self.shared_bytes)
+        )
+    }
+}
+
+fn is_snapshot_store(name: &str) -> bool {
+    Path::new(name)
+        .file_name()
+        .is_some_and(crate::fs::scanner::is_snapshot_store_component)
+}
+
 /// Read fresh mount information for the target and attach only level-zero qgroup IDs.
 pub fn snapshot_holders(
     target: &Path,
@@ -1120,8 +1145,12 @@ pub fn collect_btrfs_snapshot_holders(
         crate::fs::scanner::btrfs_mounts(mounts, Some(target))
             .into_iter()
             .map(|(mount_path, (subvol_name, id))| {
-                let is_snapshot_like = crate::fs::scanner::is_snapshot_subvol_name(&subvol_name);
-                let row = id.and_then(|id| by_id.get(&id));
+                // A store's level-zero qgroup describes only the container.
+                // Its nested snapshots have independent subvolume IDs.
+                let store = is_snapshot_store(&subvol_name);
+                let is_snapshot_like =
+                    !store && crate::fs::scanner::is_snapshot_subvol_name(&subvol_name);
+                let row = id.filter(|_| !store).and_then(|id| by_id.get(&id));
                 let exclusive_bytes = row.map(|e| e.exclusive_bytes);
                 let shared_bytes = row.and_then(|e| e.shared_bytes);
                 BtrfsSnapshotHolder {
@@ -1136,6 +1165,7 @@ pub fn collect_btrfs_snapshot_holders(
     holders.sort_by_key(|h| {
         (
             std::cmp::Reverse(h.is_snapshot_like),
+            std::cmp::Reverse(h.is_store()),
             std::cmp::Reverse(h.exclusive_bytes.unwrap_or(0)),
             h.mount_path.clone(),
         )
@@ -1149,13 +1179,15 @@ pub fn format_btrfs_snapshots_report(
     holders: &[BtrfsSnapshotHolder],
     qgroup_note: Option<&str>,
 ) -> String {
-    use crate::fs::entry::{format_size, sanitize_control_chars};
+    use crate::fs::entry::sanitize_control_chars;
     let target_lossy = target.to_string_lossy();
     let mut out = format!(
         "Btrfs snapshot space-holders for {} (read-only)\n",
         sanitize_control_chars(&target_lossy)
     );
-    let incomplete = holders.iter().any(|h| h.exclusive_bytes.is_none());
+    let incomplete = holders
+        .iter()
+        .any(|h| !h.is_store() && h.exclusive_bytes.is_none());
     if let Some(note) = qgroup_note.or(incomplete
         .then_some("Missing or inconsistent qgroup accounting. Unavailable sizes shown as n/a."))
     {
@@ -1166,24 +1198,19 @@ pub fn format_btrfs_snapshots_report(
         return out;
     }
     for h in holders {
-        let tag = if h.is_snapshot_like {
+        let tag = if h.is_store() {
+            "[STORE] "
+        } else if h.is_snapshot_like {
             "[SNAPSHOT] "
         } else {
             ""
         };
         let mount_lossy = h.mount_path.to_string_lossy();
-        let excl = h
-            .exclusive_bytes
-            .map(format_size)
-            .unwrap_or_else(|| "n/a".to_string());
-        let shared = h
-            .shared_bytes
-            .map(format_size)
-            .unwrap_or_else(|| "n/a".to_string());
         out.push_str(&format!(
-            "  {tag}{} ({}) — excl {excl}, shared {shared}\n",
+            "  {tag}{} ({}) — {}\n",
             sanitize_control_chars(&mount_lossy),
             sanitize_control_chars(&h.subvol_name),
+            h.space_summary(),
         ));
     }
     out
@@ -1225,7 +1252,10 @@ mod snapshot_holder_tests {
         let holders = collect_btrfs_snapshot_holders(mounts, Path::new("/home"), Some(&qg));
         assert_eq!(holders.len(), 3);
         assert!(holders[0].is_snapshot_like);
-        assert_eq!(holders[0].exclusive_bytes, Some(4096));
+        assert!(holders[1].is_store());
+        assert!(!holders[1].is_snapshot_like);
+        assert_eq!(holders[1].exclusive_bytes, None);
+        assert_eq!(holders[1].shared_bytes, None);
         assert_eq!(holders[2].subvol_name, "/@");
         assert!(
             format_btrfs_snapshots_report(Path::new("/home"), &holders, None)
@@ -1235,6 +1265,13 @@ mod snapshot_holder_tests {
         let text =
             format_btrfs_snapshots_report(Path::new("/home"), &holders, Some("Quotas unavailable"));
         assert!(text.contains("[SNAPSHOT]"));
+        assert!(text.contains("[STORE] /.snapshots"));
+        assert!(!text.contains("4.0 KiB"));
+        assert!(text.contains("nested sizes unknown"));
+        let nested =
+            b"1 0 0:1 / / rw - btrfs /dev/a rw,subvolid=256,subvol=/@snapshots/3/snapshot\n";
+        let rows = collect_btrfs_snapshot_holders(nested, Path::new("/"), Some(&qg));
+        assert_eq!(rows[0].space_summary(), "excl 4.0 KiB, shared 4.0 KiB");
         assert!(text.contains("Quotas unavailable"));
         assert!(!text.contains('\u{1b}'));
 

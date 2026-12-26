@@ -1,5 +1,6 @@
 use crate::diff::{Delta, DiffReport};
 use crate::fs::entry::{format_size, sanitize_control_chars, truncate_start_by_width};
+use crate::fs::{ExportEnvelope, ScannedTree, ScannerOptions};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     layout::{Constraint, Direction, Layout},
@@ -8,10 +9,110 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Paragraph, Row, Table},
     Frame,
 };
+use serde::{de, Deserialize, Deserializer, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Maximum number of saved snapshots retained under `$XDG_STATE_HOME/ghostdu/snapshots/`.
 pub const MAX_SAVED_SNAPSHOTS: usize = 10;
+
+/// Saved files are still v2 exports. Put the lookup key first so that a
+/// different root or scan policy never requires reading the recursive tree.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrowthHeader {
+    root_path: PathBuf,
+    options: ScannerOptions,
+    excluded_store: Option<PathBuf>,
+}
+
+#[derive(Serialize)]
+struct SavedSnapshot<'a> {
+    growth: GrowthHeader,
+    #[serde(flatten)]
+    export: &'a ExportEnvelope,
+}
+
+fn excluded_store<'a>(root: &Path, store: &'a Path) -> Option<&'a Path> {
+    store.starts_with(root).then_some(store)
+}
+
+pub fn write_saved_snapshot(
+    writer: impl std::io::Write,
+    export: &ExportEnvelope,
+    options: &ScannerOptions,
+    store: &Path,
+) -> serde_json::Result<()> {
+    let growth = GrowthHeader {
+        root_path: export.root_path.clone(),
+        options: options.clone(),
+        excluded_store: excluded_store(&export.root_path, store).map(Path::to_owned),
+    };
+    serde_json::to_writer(writer, &SavedSnapshot { growth, export })
+}
+
+struct Lookup<'a> {
+    target: &'a Path,
+    options: &'a ScannerOptions,
+    store: &'a Path,
+    other_root: bool,
+}
+
+impl<'de> de::Visitor<'de> for &mut Lookup<'_> {
+    type Value = ExportEnvelope;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a saved snapshot with growth metadata")
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        if map.next_key::<String>()?.as_deref() != Some("growth") {
+            return Err(de::Error::custom("missing growth metadata"));
+        }
+        let header: GrowthHeader = map.next_value()?;
+        if header.root_path != self.target {
+            self.other_root = true;
+            return Err(de::Error::custom("different scan root"));
+        }
+        let excluded = excluded_store(self.target, self.store);
+        if header.options != *self.options || header.excluded_store.as_deref() != excluded {
+            return Err(de::Error::custom("different scan settings or store"));
+        }
+        // Reuse the normal v2 tree and ancestry validation on the same open file.
+        let export = ExportEnvelope::deserialize(de::value::MapAccessDeserializer::new(map))?;
+        if export.root_path != self.target {
+            return Err(de::Error::custom("header disagrees with tree root"));
+        }
+        Ok(export)
+    }
+}
+
+pub fn read_baseline(
+    reader: impl std::io::Read,
+    target: &Path,
+    options: &ScannerOptions,
+    store: &Path,
+) -> std::io::Result<Option<ScannedTree>> {
+    let mut lookup = Lookup {
+        target,
+        options,
+        store,
+        other_root: false,
+    };
+    let mut de = serde_json::Deserializer::from_reader(reader);
+    let result = de.deserialize_map(&mut lookup);
+    // A successful map visit must consume the entire object. Only a known
+    // unrelated root may short-circuit silently before reading the tree.
+    if lookup.other_root {
+        return Ok(None);
+    }
+    let export = result?;
+    de.end()?;
+    export.check_format_version()?;
+    Ok(Some(ScannedTree {
+        root_path: export.root_path,
+        root: export.root,
+    }))
+}
 
 /// Resolves the saved-snapshot directory from explicit `XDG_STATE_HOME` / `HOME` values.
 pub fn snapshots_dir(state_home: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
@@ -110,8 +211,34 @@ pub fn list_snapshots_sorted(dir: &Path) -> std::io::Result<Vec<(u64, PathBuf)>>
 pub fn prune_old_snapshots(dir: &Path, keep: usize) -> std::io::Result<usize> {
     let items = list_snapshots_sorted(dir)?;
     let excess = items.len().saturating_sub(keep);
-    for (_, path) in items.into_iter().take(excess) {
-        std::fs::remove_file(path)?;
+    if excess == 0 {
+        return Ok(0);
+    }
+    // Keep the first save of this UTC week and the five preceding weeks.
+    // Stable week boundaries prevent a daily timer from aging out its 4w
+    // baseline. Fill the rest with the newest saves, reserving four slots.
+    let week = |epoch: u64| (epoch / 86_400 + 3) / 7;
+    let newest = week(items.last().unwrap().0);
+    let weeks = keep.saturating_sub(4).min(6) as u64;
+    let mut retained = std::collections::HashSet::new();
+    let mut previous = None;
+    for &(epoch, _) in &items {
+        let bucket = week(epoch);
+        if newest - bucket < weeks && previous != Some(bucket) {
+            retained.insert(epoch);
+            previous = Some(bucket);
+        }
+    }
+    for &(epoch, _) in items.iter().rev() {
+        if retained.len() == keep {
+            break;
+        }
+        retained.insert(epoch);
+    }
+    for (epoch, path) in items {
+        if !retained.contains(&epoch) {
+            std::fs::remove_file(path)?;
+        }
     }
     Ok(excess)
 }
@@ -508,6 +635,30 @@ mod tests {
         assert_eq!(remaining.len(), 2);
         assert_eq!(remaining[0].0, 300);
         assert_eq!(remaining[1].0, 400);
+    }
+
+    #[test]
+    fn growth_retention_preserves_recent_and_weekly_history_under_one_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = 86_400;
+        for n in 0..70 {
+            let now = n * day;
+            std::fs::write(dir.path().join(snapshot_filename(now)), "{}").unwrap();
+            prune_old_snapshots(dir.path(), MAX_SAVED_SNAPSHOTS).unwrap();
+            let rows = list_snapshots_sorted(dir.path()).unwrap();
+            assert_eq!(rows.len(), (n as usize + 1).min(MAX_SAVED_SNAPSHOTS));
+            assert_eq!(rows.last().unwrap().0, now);
+            for days in [1, 7, 14, 28] {
+                if n >= days {
+                    assert!(
+                        rows.iter()
+                            .any(|(epoch, _)| (days * day..(days + 7) * day)
+                                .contains(&(now - epoch))),
+                        "day {n}, duration {days}d"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

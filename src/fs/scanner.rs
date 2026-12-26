@@ -24,7 +24,8 @@ pub struct ScanProgress {
     pub is_retrying: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScannerOptions {
     pub cross_mounts: bool,
     /// Skip paths matching these patterns (plain substring, glob `*`/`?`/`**`/`[...]`, or `!` negation; last match wins).
@@ -667,9 +668,46 @@ pub fn scan_subtree_with_options(
     stop_signal: Arc<AtomicBool>,
     options: ScannerOptions,
 ) -> Result<ScannedTree, String> {
+    scan_subtree(
+        root_path,
+        parent_root,
+        progress_tx,
+        stop_signal,
+        options,
+        None,
+    )
+}
+
+/// Apply the same literal store exclusion to saved and live growth scans.
+pub fn scan_growth(
+    root_path: &Path,
+    options: ScannerOptions,
+    store: &Path,
+) -> Result<ScannedTree, String> {
+    scan_subtree(
+        root_path,
+        None,
+        None,
+        Arc::new(AtomicBool::new(false)),
+        options,
+        Some(store),
+    )
+}
+
+fn scan_subtree(
+    root_path: &Path,
+    parent_root: Option<(&Path, u64)>,
+    progress_tx: Option<Sender<ScanProgress>>,
+    stop_signal: Arc<AtomicBool>,
+    options: ScannerOptions,
+    store: Option<&Path>,
+) -> Result<ScannedTree, String> {
     let canonical = root_path
         .canonicalize()
         .map_err(|e| format!("Cannot resolve path {:?}: {}", root_path, e))?;
+    if store.is_some_and(|dir| canonical.starts_with(dir)) {
+        return Err("Cannot scan the snapshot store as a growth target".into());
+    }
 
     let root_meta = fs::symlink_metadata(&canonical)
         .map_err(|e| format!("Cannot stat root path {:?}: {}", canonical, e))?;
@@ -704,7 +742,8 @@ pub fn scan_subtree_with_options(
         _ => (target_dev, false),
     };
 
-    let exclude_matcher = ExcludeMatcher::compile(&options.excludes)?;
+    let mut exclude_matcher = ExcludeMatcher::compile(&options.excludes)?;
+    exclude_matcher.skip_dir = store.map(Path::to_owned);
     let files_counter = AtomicU64::new(0);
     let bytes_counter = AtomicU64::new(0);
     let last_progress = Mutex::new(None);
@@ -1085,17 +1124,14 @@ pub(crate) fn btrfs_mounts(
 /// components of the subvolume name only, so unrelated paths merely
 /// containing those words (e.g. `snapper-notes`) never match.
 pub(crate) fn is_snapshot_subvol_name(name: &str) -> bool {
-    use std::path::Component;
-    Path::new(name).components().any(|component| {
-        matches!(
-            component,
-            Component::Normal(part)
-                if matches!(
-                    part.to_str(),
-                    Some("@snapshots" | ".snapshots" | "snapshots" | "timeshift-btrfs")
-                )
-        )
-    })
+    Path::new(name).iter().any(is_snapshot_store_component)
+}
+
+pub(crate) fn is_snapshot_store_component(part: &std::ffi::OsStr) -> bool {
+    matches!(
+        part.to_str(),
+        Some("@snapshots" | ".snapshots" | "snapshots" | "timeshift-btrfs")
+    )
 }
 
 pub(crate) fn has_snapshot_subvolumes(subvols: &HashMap<PathBuf, String>) -> bool {

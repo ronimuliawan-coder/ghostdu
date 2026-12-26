@@ -1155,7 +1155,7 @@ pub(super) fn render_btrfs_modal(f: &mut Frame, app: &App, screen: Rect) {
             .holders
             .iter()
             .flatten()
-            .filter(|h| h.is_snapshot_like)
+            .filter(|h| h.is_snapshot_like || h.is_store())
             .collect();
         if !snap_holders.is_empty() {
             lines.push(Line::from(Span::styled(
@@ -1165,12 +1165,9 @@ pub(super) fn render_btrfs_modal(f: &mut Frame, app: &App, screen: Rect) {
                     .add_modifier(Modifier::BOLD),
             )));
             for h in snap_holders.iter().take(2) {
-                let excl = h
-                    .exclusive_bytes
-                    .map(format_size)
-                    .unwrap_or_else(|| "n/a".to_string());
                 let sline = format!(
-                    "  {} ({}) excl {excl}",
+                    "  {} │ {} ({})",
+                    h.space_summary(),
                     sanitize_control_chars(&h.mount_path.to_string_lossy()),
                     sanitize_control_chars(&h.subvol_name),
                 );
