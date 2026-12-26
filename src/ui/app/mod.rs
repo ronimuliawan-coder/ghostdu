@@ -366,7 +366,11 @@ pub struct App {
     pub show_preview: bool,
     /// Scope for the `e` file-type breakdown modal (`false` = current dir, `true` = whole scan).
     pub types_scope_global: bool,
-    /// Opt-in mouse capture (`--mouse`). Default off
+    /// Project inactivity threshold (days) for stale dev-artifact detection in Janitor.
+    pub stale_days: u64,
+    /// Custom `[[rules]]` loaded from `config.toml` (never downgrade `System`).
+    pub config_rules: Vec<crate::config::CustomSafetyRule>,
+    /// Opt-in mouse capture (`--mouse` or `config.toml` `mouse = true`). Default off
     /// so terminal drag-to-select stays unmodified.
     pub mouse_enabled: bool,
     /// Tracked data-row region from the last filesystem render for accurate hit-testing.
@@ -566,6 +570,8 @@ impl App {
             cow: false,
             show_preview: false,
             types_scope_global: false,
+            stale_days: crate::ops::DEFAULT_STALE_DAYS,
+            config_rules: Vec::new(),
             mouse_enabled: false,
             last_table_rect: Cell::new(ratatui::layout::Rect::default()),
             last_click: None,

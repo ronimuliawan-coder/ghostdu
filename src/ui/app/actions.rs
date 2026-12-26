@@ -1,4 +1,4 @@
-use crate::fs::entry::{DeleteSafety, FileEntry, PathCursor};
+use crate::fs::entry::{FileEntry, PathCursor};
 use crate::fs::scanner::ScannerOptions;
 /// Live-daemon prune; gated with its definition (excluded from coverage).
 #[cfg(not(tarpaulin_include))]
@@ -493,6 +493,7 @@ impl App {
             // directory whose own listing failed stays partial regardless.
             entry.is_complete =
                 !entry.own_incomplete() && entry.children.iter().all(|child| child.is_complete);
+            entry.refresh_rule_flags();
             entry.set_has_excluded_descendant(
                 entry.own_has_excluded()
                     || entry
@@ -510,13 +511,7 @@ impl App {
                 .map(|c| c.mtime_secs)
                 .fold(0, Ord::max);
             entry.mtime_secs = entry.own_mtime_secs.max(newest_child);
-            if entry.delete_safety == DeleteSafety::Safe {
-                entry.safe_reclaimable = total_reclaimable;
-                entry.safe_items = 1;
-            } else {
-                entry.safe_reclaimable = total_safe_reclaimable;
-                entry.safe_items = total_safe_items;
-            }
+            entry.update_safe_totals(total_safe_reclaimable, total_safe_items);
         }
 
         fn apply(
@@ -566,6 +561,11 @@ impl App {
         }
         let mut visited = 0;
         let root_mut = self.root_entry.as_mut(&mut self.tree_epoch);
+        for (path, entry) in &mut updates {
+            if let Some(entry) = entry {
+                crate::config::apply_custom_rules_to_tree(path, entry, &self.config_rules);
+            }
+        }
         if let Some(root_update) = updates.remove(&self.root_path) {
             visited += 1;
             match root_update {

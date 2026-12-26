@@ -143,9 +143,10 @@ Snapshots, analysis, and extra tools:
 
 ```bash
 ghostdu --export before.json /var   # save a scan snapshot
-ghostdu --import before.json        # browse a snapshot read-only (works with --json, --types)
+ghostdu --import before.json        # browse a snapshot read-only (works with --json, --types, --stale-artifacts)
 ghostdu diff before.json after.json # see what grew between two scans
 ghostdu --types ~                   # text extension breakdown (keeps schema_version: 1 untouched)
+ghostdu --stale-artifacts --stale-days 90 ~/Projects # dev build dirs in dormant projects (read-only)
 
 sudo ghostdu --btrfs-qgroups /home  # Btrfs subvolume/qgroup space (needs quotas enabled)
 sudo ghostdu --btrfs-extents /home  # Btrfs extent-tree CoW accounting (no quotas needed)
@@ -164,7 +165,33 @@ New snapshots record an optional `is_regular` field on leaves. Older snapshots l
 distinction, so their counts are labeled **entries** and may include special files. A partial
 scan shows a warning in the modal and returns exit code `3` with `--types`.
 
-Run `ghostdu --help` for every flag (`--cross-mounts`/`--cm`, `--exclude`, `--depth`, `--safe-only`, `--ghost-only`, `--hide-ghost`, `--apparent-size`, `--cow`, `--sort`, `--mouse`, `--print-completions`, `--print-manpage`). See [JSON_SCHEMA.md](JSON_SCHEMA.md) for the frozen JSON format and exit codes (`0` ok, `1` error/refused, `2` bad flags, `3` partial).
+### Configuration file (`~/.config/ghostdu/config.toml`)
+
+`ghostdu` loads `$XDG_CONFIG_HOME/ghostdu/config.toml` (or `~/.config/ghostdu/config.toml`) if present. Use `--config <FILE>` to select another file, `--config /dev/stdin` for piped settings or `--no-config` to skip loading settings. The input limit is 64 KiB.
+
+CLI flags override config defaults. Use `--no-cross-mounts`, `--no-apparent-size` or `--no-mouse` to turn off an individual setting while keeping exclusions and safety rules. When both forms are present, the last one wins.
+
+The supported TOML subset uses the keys below, double-quoted strings with escapes, and `[[rules]]` tables. The `exclude` array can span lines and include comments and a trailing comma. Invalid settings, unknown keys (including `yes`), invalid globs and `safety = "system"` cause exit code `2`.
+
+```toml
+apparent_size = false
+cross_mounts = false
+sort = "size"            # size | size-asc | name | items | age | age-asc
+stale_days = 90
+mouse = false
+exclude = ["*.log", "!keep.log"]
+
+[[rules]]
+pattern = "*.tmpcache"
+safety = "safe"          # only "safe" or "recheck"; never downgrades protected System paths
+label = "local temp cache"
+```
+
+A `recheck` rule keeps the matching path and its contents out of Janitor, unattended cleanup and JSON safe totals, even when a scan starts inside the protected directory. Manual selection still shows a warning. A `safe` rule cannot expand unattended cleanup or JSON safe totals.
+
+For stale artifacts, ghostdu checks activity across the enclosing Git checkout or project marked by a manifest such as `Cargo.toml`, `package.json`, `pyproject.toml` or `settings.gradle`. Only markers and sources within the scanned tree are available. Without a marker, the artifact's parent is the project. Select stale artifacts individually in Janitor.
+
+Run `ghostdu --help` for every flag (`--cross-mounts`/`--cm`, `--exclude`, `--depth`, `--safe-only`, `--ghost-only`, `--hide-ghost`, `--apparent-size`, `--cow`, `--sort`, `--config`, `--no-config`, `--mouse`, `--print-completions`, `--print-manpage`). See [JSON_SCHEMA.md](JSON_SCHEMA.md) for the frozen JSON format and exit codes (`0` ok, `1` error/refused, `2` bad flags, `3` partial).
 
 ---
 

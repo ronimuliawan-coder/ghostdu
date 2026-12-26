@@ -732,7 +732,14 @@ fn render_preview_pane(
                 Style::default().fg(Color::DarkGray),
             ))),
         }
-        let reason = file_safety_reason(&entry_path, entry.ghost_kind);
+        let reason_text =
+            crate::config::match_custom_rule(&entry_path, entry.delete_safety, &app.config_rules)
+                .map(|rule| rule.display_reason())
+                .unwrap_or_else(|| {
+                    file_safety_reason(&entry_path, entry.ghost_kind)
+                        .summary()
+                        .to_owned()
+                });
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
             Span::styled(
@@ -741,7 +748,7 @@ fn render_preview_pane(
                     .fg(safety_color)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(reason.summary(), Style::default().fg(Color::White)),
+            Span::styled(reason_text, Style::default().fg(Color::White)),
         ]));
     }
 

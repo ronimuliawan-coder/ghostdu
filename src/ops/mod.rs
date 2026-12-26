@@ -1,5 +1,6 @@
 pub mod delete;
 pub mod plan;
+pub mod stale;
 pub mod trash;
 
 pub use delete::{permanently_delete, permanently_delete_verified};
@@ -7,6 +8,10 @@ pub use plan::{
     collect_cleanable_groups, collect_cleanable_groups_with_options, collect_delete_targets,
     collect_trash_targets, unattended_skip_reason, CleanableGroup, CleanableItem, PlanCategory,
     SkippedPlanItem, TrashPlanItem,
+};
+pub use stale::{
+    collect_stale_dev_artifacts, format_stale_artifacts_report, is_dev_artifact_dir,
+    StaleDevArtifact, DEFAULT_STALE_DAYS,
 };
 pub use trash::{move_to_trash, move_verified_to_trash};
 

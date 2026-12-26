@@ -382,6 +382,12 @@ impl App {
         .map(|mut info| {
             info.is_complete = is_complete;
             info.safe_reclaimable_bytes = Some(safe_reclaimable_bytes);
+            if let Some(rule) =
+                crate::config::match_custom_rule(&path, info.delete_safety, &self.config_rules)
+            {
+                info.delete_safety = rule.safety;
+                info.custom_safety_reason = Some(rule.display_reason());
+            }
             info
         });
         true

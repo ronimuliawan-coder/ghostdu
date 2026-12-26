@@ -163,6 +163,8 @@ pub struct DetailedItemInfo {
     pub ghost_kind: GhostKind,
     pub delete_safety: DeleteSafety,
     pub safety_reason: SafetyReason,
+    /// Optional reason string overriding `safety_reason` when a `config.toml` rule matched.
+    pub custom_safety_reason: Option<String>,
     /// Conservative reclaimable `SAFE` bytes populated from the scanned tree
     /// entry when available (excludes directory inode blocks and hardlinks).
     pub safe_reclaimable_bytes: Option<u64>,
@@ -312,6 +314,7 @@ pub fn get_detailed_item_info(
         ghost_kind,
         delete_safety,
         safety_reason,
+        custom_safety_reason: None,
         safe_reclaimable_bytes: None,
         cow_sharing,
     })

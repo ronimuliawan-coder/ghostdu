@@ -129,13 +129,13 @@ pub(super) fn render_confirm_modal(f: &mut Frame, app: &App, screen: Rect) {
 
                 if app.action_has_recheck {
                     infos.push(Line::from(Span::styled(
-                        "🟡 CAUTION: Targets include dependencies, models, or VM images.",
+                        "🟡 CAUTION: Selection includes user data or items requiring review.",
                         Style::default()
                             .fg(Color::LightYellow)
                             .add_modifier(Modifier::BOLD),
                     )));
                     infos.push(Line::from(Span::styled(
-                        "   These can be regenerated, but will take bandwidth or time to restore.",
+                        "   Check each target before moving it to Trash.",
                         Style::default().fg(Color::DarkGray),
                     )));
                 } else {
@@ -199,13 +199,13 @@ pub(super) fn render_confirm_modal(f: &mut Frame, app: &App, screen: Rect) {
 
                 if app.action_has_recheck {
                     infos.push(Line::from(Span::styled(
-                        "🟡 CAUTION: Targets include dependencies, models, or VM images.",
+                        "🟡 CAUTION: Selection includes user data or items requiring review.",
                         Style::default()
                             .fg(Color::LightYellow)
                             .add_modifier(Modifier::BOLD),
                     )));
                     infos.push(Line::from(Span::styled(
-                        "   These will require redownload or rebuilding if deleted.",
+                        "   Check each target. Some data may be irreplaceable.",
                         Style::default().fg(Color::DarkGray),
                     )));
                 } else {
@@ -686,7 +686,9 @@ pub(super) fn render_item_info_modal(f: &mut Frame, app: &App, screen: Rect) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            info.safety_reason.summary(),
+            info.custom_safety_reason
+                .as_deref()
+                .unwrap_or_else(|| info.safety_reason.summary()),
             Style::default().fg(Color::White),
         ),
     ]));
