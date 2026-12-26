@@ -2,7 +2,7 @@ use crate::fs::entry::{
     age_glyph, age_tier, format_count_short, format_size, sanitize_control_chars,
     truncate_end_by_width, DeleteSafety, FileEntry, GhostKind, PathCursor,
 };
-use crate::ghost::classify_safety_with_reason;
+use crate::ghost::detector::file_safety_reason;
 use crate::ui::app::App;
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
@@ -67,16 +67,6 @@ pub(super) fn render_filesystem_view(f: &mut Frame, app: &App, area: Rect) {
         total_items,
     );
     app.scroll_offset.set(scroll_offset);
-    let top_skip = if has_border { 2 } else { 1 };
-    let data_rect = Rect {
-        x: table_area.x,
-        y: table_area.y.saturating_add(top_skip),
-        width: table_area.width,
-        height: table_area
-            .height
-            .saturating_sub(top_skip + u16::from(has_border)),
-    };
-    app.last_table_rect.set(data_rect);
 
     // Dynamic column layout based on available width
     let col_mode = if table_area.width >= 100 {
@@ -488,6 +478,12 @@ pub(super) fn render_filesystem_view(f: &mut Frame, app: &App, area: Rect) {
         Block::default()
     };
 
+    // The scrollbar overlays the right border. Exclude it, the other
+    // borders and the single header row from the mouse target.
+    let mut data = table_block.inner(table_area);
+    data.y = data.y.saturating_add(1);
+    data.height = data.height.saturating_sub(1);
+    app.last_table_rect.set(data);
     let table = Table::new(rows, widths)
         .header(header_row)
         .block(table_block);
@@ -701,47 +697,42 @@ fn render_preview_pane(
                 Style::default().fg(Color::White),
             ),
         ]));
-        let reason = if let Some(ref info) = file_info {
-            lines.push(Line::from(vec![
-                Span::styled("Mode:     ", Style::default().fg(Color::Green)),
-                Span::styled(
-                    format!("{} ({:04o})", info.mode_str, info.mode_octal),
-                    Style::default().fg(Color::White),
-                ),
-            ]));
-            lines.push(Line::from(vec![
-                Span::styled("Owner:    ", Style::default().fg(Color::Green)),
-                Span::styled(
-                    format!("UID {}/GID {}", info.uid, info.gid),
-                    Style::default().fg(Color::White),
-                ),
-            ]));
-            if let Some((shared, exclusive)) = info.cow_sharing {
+        match file_info {
+            Ok(info) => {
                 lines.push(Line::from(vec![
-                    Span::styled("CoW:      ", Style::default().fg(Color::Green)),
+                    Span::styled("Mode:     ", Style::default().fg(Color::Green)),
                     Span::styled(
-                        format!(
-                            "{} shared / {} excl.",
-                            format_size(shared),
-                            format_size(exclusive)
-                        ),
+                        format!("{} ({:04o})", info.mode_str, info.mode_octal),
                         Style::default().fg(Color::White),
                     ),
                 ]));
+                lines.push(Line::from(vec![
+                    Span::styled("Owner:    ", Style::default().fg(Color::Green)),
+                    Span::styled(
+                        format!("UID {}/GID {}", info.uid, info.gid),
+                        Style::default().fg(Color::White),
+                    ),
+                ]));
+                if let Some((shared, exclusive)) = info.cow_sharing {
+                    lines.push(Line::from(vec![
+                        Span::styled("CoW:      ", Style::default().fg(Color::Green)),
+                        Span::styled(
+                            format!(
+                                "{} shared / {} excl.",
+                                format_size(shared),
+                                format_size(exclusive)
+                            ),
+                            Style::default().fg(Color::White),
+                        ),
+                    ]));
+                }
             }
-            info.safety_reason
-        } else {
-            let status_note = if app.imported {
-                "Snapshot (read-only)"
-            } else {
-                "Unavailable on disk"
-            };
-            lines.push(Line::from(Span::styled(
+            Err(status_note) => lines.push(Line::from(Span::styled(
                 status_note,
                 Style::default().fg(Color::DarkGray),
-            )));
-            classify_safety_with_reason(&entry_path, entry.ghost_kind).1
-        };
+            ))),
+        }
+        let reason = file_safety_reason(&entry_path, entry.ghost_kind);
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
             Span::styled(

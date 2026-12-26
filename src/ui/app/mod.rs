@@ -1,5 +1,7 @@
 use crate::fs::entry::{DeleteSafety, FileEntry};
-use crate::fs::mount_info::{get_detailed_item_info, query_fs_info, DetailedItemInfo, FsMountInfo};
+use crate::fs::mount_info::{
+    preview_metadata, query_fs_info, DetailedItemInfo, FsMountInfo, PreviewMetadata,
+};
 use crate::fs::scanner::ScannerOptions;
 use crate::ghost::{
     fetch_docker_disk_info, scan_deleted_open_files, DeletedOpenFile, DockerDiskInfo,
@@ -390,15 +392,34 @@ pub struct App {
     tree_epoch: u64,
     visible_cache: RefCell<Option<VisibleChildrenCache>>,
     selection_cache: RefCell<Option<SelectionSummaryCache>>,
-    preview_cache: RefCell<Option<PreviewFileCache>>,
+    preview: RefCell<PreviewState>,
+    types_cache: RefCell<Option<(TypesKey, Arc<crate::fs::ExtensionBreakdown>)>>,
 }
 
-#[derive(Debug, Clone)]
-struct PreviewFileCache {
+#[derive(PartialEq, Eq)]
+struct TypesKey {
+    tree_epoch: u64,
+    scope: Option<Vec<usize>>,
+    apparent_size: bool,
+    max_rows: usize,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PreviewKey {
     path: PathBuf,
     cow: bool,
     tree_epoch: u64,
-    info: Option<DetailedItemInfo>,
+}
+
+#[derive(Default)]
+enum PreviewState {
+    #[default]
+    Idle,
+    Loading(
+        PreviewKey,
+        crossbeam_channel::Receiver<Option<PreviewMetadata>>,
+    ),
+    Ready(PreviewKey, Option<PreviewMetadata>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -564,7 +585,8 @@ impl App {
             tree_epoch: 0,
             visible_cache: RefCell::new(None),
             selection_cache: RefCell::new(None),
-            preview_cache: RefCell::new(None),
+            preview: RefCell::default(),
+            types_cache: RefCell::new(None),
         }
     }
 
@@ -574,47 +596,78 @@ impl App {
         if self.show_preview {
             self.set_status("Preview pane: ON (auto-hidden below 110 cols)");
         } else {
-            self.preview_cache.borrow_mut().take();
+            // Retain an in-flight job so repeated toggles cannot launch more.
+            if matches!(self.preview.get_mut(), PreviewState::Ready(..)) {
+                *self.preview.get_mut() = PreviewState::Idle;
+            }
             self.set_status("Preview pane: OFF");
         }
     }
 
-    /// Lazily load and cache metadata for the single highlighted file while the
-    /// preview pane is visible. Never called during startup, default scans, or
-    /// directory previews, and skipped for imported snapshots.
-    pub(crate) fn preview_file_info(&self, path: &Path) -> Option<DetailedItemInfo> {
+    /// At most one lookup per App is in flight. A busy worker never queues
+    /// intermediate cursor positions. Completion triggers a fresh draw, which
+    /// only consumes a result for the exact path, tree revision and CoW mode.
+    pub(crate) fn preview_file_info(&self, path: &Path) -> Result<PreviewMetadata, &'static str> {
         if self.imported {
-            return None;
+            return Err("Snapshot (read-only)");
         }
-        {
-            let cache = self.preview_cache.borrow();
-            if let Some(entry) = cache.as_ref() {
-                if entry.path == path
-                    && entry.cow == self.cow
-                    && entry.tree_epoch == self.tree_epoch
-                {
-                    return entry.info.clone();
-                }
-            }
-        }
-        let info = get_detailed_item_info(path, 0, None, self.cow);
-        *self.preview_cache.borrow_mut() = Some(PreviewFileCache {
+        let mut state = self.preview.borrow_mut();
+        let key = PreviewKey {
             path: path.to_path_buf(),
             cow: self.cow,
             tree_epoch: self.tree_epoch,
-            info: info.clone(),
+        };
+        match &*state {
+            PreviewState::Ready(saved, result) if *saved == key => {
+                return result.clone().ok_or("Unavailable on disk");
+            }
+            PreviewState::Loading(..) => return Err("Loading metadata…"),
+            _ => {}
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let target = key.path.clone();
+        let cow = key.cow;
+        // If thread creation fails, dropping the sender produces the same
+        // unavailable result as a vanished file, without blocking the UI.
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _ = tx.send(preview_metadata(&target, cow));
         });
-        info
+        *state = PreviewState::Loading(key, rx);
+        Err("Loading metadata…")
+    }
+
+    pub fn poll_preview(&mut self) -> bool {
+        let state = self.preview.get_mut();
+        let PreviewState::Loading(key, rx) = state else {
+            return false;
+        };
+        let result = match rx.try_recv() {
+            Ok(info) => info,
+            Err(crossbeam_channel::TryRecvError::Empty) => return false,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => None,
+        };
+        *state = if self.show_preview
+            && !self.imported
+            && self.tree_epoch == key.tree_epoch
+            && self.cow == key.cow
+        {
+            PreviewState::Ready(key.clone(), result)
+        } else {
+            PreviewState::Idle
+        };
+        true
     }
 
     #[cfg(test)]
-    pub(crate) fn seed_preview_file_info(&self, path: PathBuf, info: DetailedItemInfo) {
-        *self.preview_cache.borrow_mut() = Some(PreviewFileCache {
-            path,
-            cow: self.cow,
-            tree_epoch: self.tree_epoch,
-            info: Some(info),
-        });
+    pub(crate) fn seed_preview_file_info(&self, path: PathBuf, info: PreviewMetadata) {
+        *self.preview.borrow_mut() = PreviewState::Ready(
+            PreviewKey {
+                path,
+                cow: self.cow,
+                tree_epoch: self.tree_epoch,
+            },
+            Some(info),
+        );
     }
 
     /// Cancels any active background clipboard worker, terminates any in-flight
@@ -683,6 +736,39 @@ impl App {
         self.previous_view = self.active_view;
         self.types_scope_global = false;
         self.active_view = ActiveView::TypesModal;
+    }
+
+    pub(crate) fn close_types_modal(&mut self) {
+        self.types_cache.get_mut().take();
+        self.active_view = self.previous_view;
+    }
+
+    /// Cache only the displayed rows and totals, never the full extension map.
+    pub(crate) fn types_breakdown(&self, max_rows: usize) -> Arc<crate::fs::ExtensionBreakdown> {
+        let key = TypesKey {
+            tree_epoch: self.tree_epoch,
+            scope: (!self.types_scope_global).then(|| self.path_stack.clone()),
+            apparent_size: self.apparent_size,
+            max_rows,
+        };
+        let mut cache = self.types_cache.borrow_mut();
+        if let Some((saved, report)) = cache.as_ref() {
+            if *saved == key {
+                return Arc::clone(report);
+            }
+        }
+        let entry = if self.types_scope_global {
+            &*self.root_entry
+        } else {
+            self.current_dir_entry()
+        };
+        let report = Arc::new(crate::fs::collect_extension_breakdown(
+            entry,
+            self.apparent_size,
+            max_rows,
+        ));
+        *cache = Some((key, Arc::clone(&report)));
+        report
     }
 
     /// Open the opt-in Btrfs qgroup / extent summary modal (`b` / `B` key).

@@ -954,3 +954,56 @@ mod imported_snapshot_tests {
         assert!(app.btrfs_summary.as_ref().unwrap().loading);
     }
 }
+
+#[test]
+fn preview_rejects_stale_results_and_handles_a_disconnected_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    std::fs::write(&first, "a").unwrap();
+    std::fs::write(&second, "b").unwrap();
+    let tree =
+        crate::fs::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+    let mut app = App::new(tree.root_path, tree.root);
+    app.show_preview = true;
+    let key = PreviewKey {
+        path: first.clone(),
+        cow: false,
+        tree_epoch: app.tree_epoch,
+    };
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    *app.preview.get_mut() = PreviewState::Loading(key.clone(), rx);
+    assert!(!app.poll_preview());
+    assert_eq!(
+        app.preview_file_info(&second).unwrap_err(),
+        "Loading metadata…"
+    );
+    tx.send(preview_metadata(&first, false)).unwrap();
+    assert!(app.poll_preview());
+    // A delayed result for the old path must not appear on the new row.
+    assert_eq!(
+        app.preview_file_info(&second).unwrap_err(),
+        "Loading metadata…"
+    );
+    app.root_entry_mut().is_complete = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !app.poll_preview() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(matches!(app.preview.get_mut(), PreviewState::Idle));
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    *app.preview.get_mut() = PreviewState::Loading(
+        PreviewKey {
+            tree_epoch: app.tree_epoch,
+            ..key
+        },
+        rx,
+    );
+    drop(tx);
+    assert!(app.poll_preview());
+    assert_eq!(
+        app.preview_file_info(&first).unwrap_err(),
+        "Unavailable on disk"
+    );
+}

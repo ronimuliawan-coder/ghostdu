@@ -436,7 +436,9 @@ pub fn handle_mouse_event(app: &mut App, mouse: crossterm::event::MouseEvent) ->
     }
     if !matches!(
         mouse.kind,
-        MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
+        MouseEventKind::Down(MouseButton::Left)
+            | MouseEventKind::Up(MouseButton::Left)
+            | MouseEventKind::Moved
     ) {
         app.last_click = None;
     }
@@ -449,7 +451,7 @@ pub fn handle_mouse_event(app: &mut App, mouse: crossterm::event::MouseEvent) ->
             app.cursor_up();
             true
         }
-        MouseEventKind::Down(MouseButton::Left) if app.active_view == ActiveView::Filesystem => {
+        MouseEventKind::Down(MouseButton::Left) => {
             let total = app.visible_children().len();
             let Some(idx) = hit_test_table_row(
                 app.last_table_rect.get(),
@@ -458,6 +460,7 @@ pub fn handle_mouse_event(app: &mut App, mouse: crossterm::event::MouseEvent) ->
                 mouse.column,
                 mouse.row,
             ) else {
+                app.last_click = None;
                 return false;
             };
             let is_double = app
@@ -645,7 +648,7 @@ fn handle_types_keys(app: &mut App, key: KeyEvent) -> EventResult {
         | KeyCode::Char('q')
         | KeyCode::Esc
         | KeyCode::Enter => {
-            app.active_view = app.previous_view;
+            app.close_types_modal();
         }
         _ => {}
     }

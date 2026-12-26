@@ -98,6 +98,7 @@ fn build_file_entry(name: EntryName, path: &Path, meta: &fs::Metadata) -> FileEn
         ghost_kind,
         delete_safety,
     );
+    file_node.is_regular = Some(meta.is_file());
     let file_mtime = mtime_secs(meta);
     file_node.mtime_secs = file_mtime;
     file_node.own_mtime_secs = file_mtime;

@@ -628,7 +628,7 @@ struct UiPollState {
 
 impl UiPollState {
     fn poll(&mut self, app: &mut App, now_secs: i64) -> bool {
-        let mut dirty = app.poll_clipboard() | app.poll_btrfs();
+        let mut dirty = app.poll_clipboard() | app.poll_btrfs() | app.poll_preview();
         if self.status_was_visible && app.current_status().is_none() {
             app.status_message = None;
             self.status_was_visible = false;

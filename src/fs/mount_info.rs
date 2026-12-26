@@ -191,6 +191,39 @@ fn is_zero_block_file(is_dir: bool, blocks: u64, apparent_size: u64) -> bool {
     !is_dir && blocks == 0 && apparent_size > 0
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct PreviewMetadata {
+    pub mode_octal: u32,
+    pub mode_str: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub cow_sharing: Option<(u64, u64)>,
+}
+
+/// Only the live fields shown next to a scanned leaf. No mount table,
+/// filesystem statistics, timestamp formatting or path classification.
+pub(crate) fn preview_metadata(path: &Path, cow: bool) -> Option<PreviewMetadata> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    Some(PreviewMetadata {
+        mode_octal: meta.mode() & 0o7777,
+        mode_str: format_mode(meta.mode(), meta.is_dir(), meta.is_symlink()),
+        uid: meta.uid(),
+        gid: meta.gid(),
+        cow_sharing: file_sharing(path, &meta, cow),
+    })
+}
+
+fn file_sharing(path: &Path, meta: &fs::Metadata, cow: bool) -> Option<(u64, u64)> {
+    // symlink_metadata excludes symlinks, sockets and FIFOs from regular files.
+    if cow && meta.is_file() {
+        super::btrfs::extent_sharing(path)
+            .ok()
+            .filter(|_| super::btrfs::is_btrfs(path))
+    } else {
+        None
+    }
+}
+
 /// `subtree_disk_usage` is the scanned total for a directory, or `None` when
 /// the caller has no tree entry (the entry was rescanned away). Passing it
 /// keeps the panel honest for directories without changing file semantics.
@@ -251,13 +284,7 @@ pub fn get_detailed_item_info(
     // hang the UI thread (a writer-less FIFO blocks `File::open` forever).
     // Symlinks resolve to their target's extents, which would mislabel a
     // SYMLINK entry with another file's sharing.
-    let cow_sharing = if cow && meta.is_file() && !is_symlink {
-        super::btrfs::extent_sharing(path)
-            .ok()
-            .filter(|_| super::btrfs::is_btrfs(path))
-    } else {
-        None
-    };
+    let cow_sharing = file_sharing(path, &meta, cow);
 
     Some(DetailedItemInfo {
         name: path

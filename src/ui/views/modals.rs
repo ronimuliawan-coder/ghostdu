@@ -1195,11 +1195,11 @@ pub(super) fn render_types_modal(f: &mut Frame, app: &App, screen: Rect) {
     } else {
         "disk"
     };
-    let breakdown =
-        crate::fs::types::collect_extension_breakdown(scope_entry, app.apparent_size, max_rows);
+    let breakdown = app.types_breakdown(max_rows);
+    let unit = breakdown.count_label();
 
     let header = format!(
-        "Scope: {scope_label} ({}) │ {mode_label} │ {} files, {}",
+        "Scope: {scope_label} ({}) │ {mode_label} │ {} {unit}, {}",
         truncate_path(&sanitize_control_chars(&scope_path.to_string_lossy()), 26),
         format_count_short(breakdown.total_files),
         format_size(breakdown.total_bytes),
@@ -1226,7 +1226,7 @@ pub(super) fn render_types_modal(f: &mut Frame, app: &App, screen: Rect) {
             let filled = ((pct / 100.0) * 10.0).round() as usize;
             let label = crate::fs::entry::truncate_end_by_width(&row.label, 14);
             let text = format!(
-                "  {label:<14} [{}{}] {:>5.1}%  {:>9}  ({} files)",
+                "  {label:<14} [{}{}] {:>5.1}%  {:>9}  ({} {unit})",
                 "█".repeat(filled.min(10)),
                 "░".repeat(10usize.saturating_sub(filled)),
                 pct,
@@ -1241,7 +1241,7 @@ pub(super) fn render_types_modal(f: &mut Frame, app: &App, screen: Rect) {
         if breakdown.other_types > 0 {
             let pct = ((breakdown.other_bytes as f64 / denom) * 100.0).clamp(0.0, 100.0);
             let text = format!(
-                "  Other ({} types) {:>5.1}%  {:>9}  ({} files)",
+                "  Other ({} types) {:>5.1}%  {:>9}  ({} {unit})",
                 breakdown.other_types,
                 pct,
                 format_size(breakdown.other_bytes),
@@ -1271,6 +1271,10 @@ pub(super) fn render_types_modal(f: &mut Frame, app: &App, screen: Rect) {
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Cyan))
-        .title(" File Types / Extensions ");
+        .title(if !scope_entry.is_complete || scope_entry.has_err {
+            " Partial scan │ File Types / Extensions "
+        } else {
+            " File Types / Extensions "
+        });
     f.render_widget(Paragraph::new(lines).block(block), area);
 }

@@ -464,6 +464,20 @@ impl SafetyReason {
 /// with the exact `SafetyReason` that fired, so callers and UI explanations
 /// share one source of truth.
 pub fn classify_safety_with_reason(path: &Path, ghost: GhostKind) -> (DeleteSafety, SafetyReason) {
+    classify_with_directory_check(path, ghost, true)
+}
+
+/// A scanned leaf cannot be a marked target directory. In particular, explaining
+/// an imported file must never probe a similarly named directory on this host.
+pub(crate) fn file_safety_reason(path: &Path, ghost: GhostKind) -> SafetyReason {
+    classify_with_directory_check(path, ghost, false).1
+}
+
+fn classify_with_directory_check(
+    path: &Path,
+    ghost: GhostKind,
+    check_directory: bool,
+) -> (DeleteSafety, SafetyReason) {
     let p = path.as_os_str().as_encoded_bytes();
 
     // 1. Critical System Directories & contents under critical system roots (audit H1, M5).
@@ -485,7 +499,7 @@ pub fn classify_safety_with_reason(path: &Path, ghost: GhostKind) -> (DeleteSafe
     // visible as BuildCache but require Recheck so user folders named `target`
     // never enter Safe filters, Janitor, or unattended cleanup plans.
     if ghost == GhostKind::BuildCache && path.file_name() == Some(std::ffi::OsStr::new("target")) {
-        return if has_target_build_marker(path) {
+        return if check_directory && has_target_build_marker(path) {
             (DeleteSafety::Safe, SafetyReason::MarkedTargetDir)
         } else {
             (DeleteSafety::Recheck, SafetyReason::UnmarkedTargetDir)

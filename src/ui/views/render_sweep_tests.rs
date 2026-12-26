@@ -1326,6 +1326,15 @@ fn preview_pane_renders_directory_file_and_breakpoints() {
         .position(|e| e.name == "notes.log")
         .unwrap();
     app.cursor_index = file_idx;
+    let wait_for_preview = |app: &mut App| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !app.poll_preview() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    };
+    assert!(render(&app, 130, 24).contains("Loading metadata"));
+    wait_for_preview(&mut app);
     let file_out = render(&app, 130, 24);
     assert!(file_out.contains("Disk:"));
     assert!(file_out.contains("Apparent:"));
@@ -1334,11 +1343,10 @@ fn preview_pane_renders_directory_file_and_breakpoints() {
     assert!(file_out.contains("Owner:"));
     assert!(file_out.contains("Reason:"));
     // Second render hits preview cache.
-    assert!(render(&app, 130, 24).contains("Reason:"));
+    assert!(render(&app, 130, 24).contains("Owner:"));
 
     // Seed CoW sharing + ghost badge & verify CoW line renders.
-    let mut cow_info =
-        crate::fs::mount_info::get_detailed_item_info(&file_path, 0, None, false).unwrap();
+    let mut cow_info = crate::fs::mount_info::preview_metadata(&file_path, false).unwrap();
     cow_info.cow_sharing = Some((2048, 2048));
     app.seed_preview_file_info(file_path.clone(), cow_info);
     let cow_out = render(&app, 130, 24);
@@ -1355,6 +1363,8 @@ fn preview_pane_renders_directory_file_and_breakpoints() {
     app.imported = false;
     std::fs::remove_file(&file_path).unwrap();
     app.cow = true;
+    assert!(render(&app, 130, 24).contains("Loading metadata"));
+    wait_for_preview(&mut app);
     let vanished_out = render(&app, 130, 24);
     assert!(vanished_out.contains("Unavailable on disk"));
 
@@ -1373,6 +1383,8 @@ fn preview_pane_renders_directory_file_and_breakpoints() {
         .unwrap();
     app.cursor_index = link_idx;
     assert!(render(&app, 120, 24).contains("notes.link"));
+    wait_for_preview(&mut app);
+    assert!(render(&app, 120, 24).contains("Owner:"));
 
     // Empty parent directory renders empty preview message.
     let empty_root = FileEntry::new_dir("empty", 0, 0, GhostKind::None, DeleteSafety::UserData);
@@ -1454,11 +1466,20 @@ fn types_modal_toggles_scope_size_mode_and_renders_empty_and_other() {
         KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
     );
     assert_eq!(app.active_view, ActiveView::TypesModal);
-    // Current dir has only `sub`, so no direct regular files — wait: `collect_extension_breakdown` walks recursively.
+    // Walk nested files, preserving the chosen scope's completeness.
     let wide = render(&app, 80, 24);
     assert!(wide.contains("File Types / Extensions"));
     assert!(wide.contains("Current folder"));
     assert!(wide.contains("Other ("));
+    assert!(!wide.contains("Partial scan"));
+    let cached = app.types_breakdown(14);
+    let _ = render(&app, 80, 24);
+    assert!(Arc::ptr_eq(&cached, &app.types_breakdown(14)));
+    app.root_entry_mut().is_complete = false;
+    assert!(render(&app, 80, 24).contains("Partial scan"));
+    assert!(!Arc::ptr_eq(&cached, &app.types_breakdown(14)));
+    app.path_stack.push(0);
+    assert!(!render(&app, 80, 24).contains("Partial scan"));
 
     // Toggle scope and size mode.
     handle_key_event(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
@@ -1470,12 +1491,17 @@ fn types_modal_toggles_scope_size_mode_and_renders_empty_and_other() {
     assert!(app.apparent_size);
     let global = render(&app, 80, 24);
     assert!(global.contains("Whole scan"));
+    assert!(global.contains("Partial scan"));
     assert!(global.contains("apparent"));
-    let _ = render(&app, 60, 12);
+    let resized = app.types_breakdown(5);
+    assert_eq!(resized.rows.len(), 5);
+    assert!(render(&app, 60, 12).contains("Partial scan"));
+    assert!(Arc::ptr_eq(&resized, &app.types_breakdown(5)));
 
     // Close via Esc.
     handle_key_event(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert_eq!(app.active_view, ActiveView::Filesystem);
+    assert_eq!(Arc::strong_count(&resized), 1);
 
     // Empty dir message.
     let empty_root = crate::fs::entry::FileEntry::new_dir(
@@ -1507,6 +1533,7 @@ fn mouse_hit_testing_scroll_single_and_double_click() {
     let _ = render(&app, 80, 24);
     let rect = app.last_table_rect.get();
     assert!(rect.height > 0);
+    assert_eq!((rect.x, rect.width), (1, 78));
     assert_eq!(hit_test_table_row(rect, 0, 2, rect.x, rect.y), Some(0));
     assert_eq!(hit_test_table_row(rect, 0, 2, rect.x, rect.y + 1), Some(1));
     assert_eq!(hit_test_table_row(rect, 0, 2, rect.x, rect.y + 5), None);
@@ -1542,7 +1569,24 @@ fn mouse_hit_testing_scroll_single_and_double_click() {
     ));
     assert_eq!(app.cursor_index, 0);
 
+    // Short borderless tables use the full width. A too-small terminal
+    // clears old targets, even though no filesystem view is drawn.
+    let _ = render(&app, 80, 6);
+    assert_eq!(app.last_table_rect.get().width, 80);
+    let _ = render(&app, 8, 2);
+    assert_eq!(app.last_table_rect.get(), Rect::default());
+    let _ = render(&app, 80, 24);
+
     // Outside click and right-click are ignored (never destructive).
+    for col in [0, 79] {
+        for _ in 0..2 {
+            assert!(!handle_mouse_event(
+                &mut app,
+                ev(MouseEventKind::Down(MouseButton::Left), col, rect.y)
+            ));
+        }
+    }
+    assert!(app.path_stack.is_empty());
     assert!(!handle_mouse_event(
         &mut app,
         ev(MouseEventKind::Down(MouseButton::Left), rect.x, rect.y + 9)
@@ -1564,9 +1608,13 @@ fn mouse_hit_testing_scroll_single_and_double_click() {
         ev(MouseEventKind::Down(MouseButton::Left), rect.x, rect.y)
     ));
     assert_eq!(app.cursor_index, 0);
+    assert!(!handle_mouse_event(
+        &mut app,
+        ev(MouseEventKind::Moved, rect.x + 1, rect.y)
+    ));
     assert!(handle_mouse_event(
         &mut app,
-        ev(MouseEventKind::Down(MouseButton::Left), rect.x, rect.y)
+        ev(MouseEventKind::Down(MouseButton::Left), rect.x + 1, rect.y)
     ));
     assert_eq!(app.path_stack.len(), 1);
 }

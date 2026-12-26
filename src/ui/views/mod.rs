@@ -139,6 +139,8 @@ pub fn render_scan_progress(
 }
 
 pub fn render_ui(f: &mut Frame, app: &App) {
+    // Never reuse hit targets from a previous frame after a resize or view change.
+    app.last_table_rect.set(Rect::default());
     let size = f.area();
     if size.width < 10 || size.height < 3 {
         f.render_widget(Paragraph::new("Terminal too small"), size);

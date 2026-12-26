@@ -159,6 +159,11 @@ ghostdu --exclude 'build/*' --exclude '!build/release' .
 ghostdu --mouse ~
 ```
 
+The file-type report counts regular files and skips symlinks, sockets, FIFOs, and devices.
+New snapshots record an optional `is_regular` field on leaves. Older snapshots lack this
+distinction, so their counts are labeled **entries** and may include special files. A partial
+scan shows a warning in the modal and returns exit code `3` with `--types`.
+
 Run `ghostdu --help` for every flag (`--cross-mounts`/`--cm`, `--exclude`, `--depth`, `--safe-only`, `--ghost-only`, `--hide-ghost`, `--apparent-size`, `--cow`, `--sort`, `--mouse`, `--print-completions`, `--print-manpage`). See [JSON_SCHEMA.md](JSON_SCHEMA.md) for the frozen JSON format and exit codes (`0` ok, `1` error/refused, `2` bad flags, `3` partial).
 
 ---
