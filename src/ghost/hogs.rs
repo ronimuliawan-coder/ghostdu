@@ -1,9 +1,13 @@
+use rustix::fs::{openat, Mode, OFlags, CWD};
+use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const MAX_WALK_ENTRIES: usize = 20_000;
@@ -102,6 +106,12 @@ struct Walk {
     seen: std::collections::HashSet<(u64, u64)>,
 }
 
+struct WalkEntry {
+    parent: Rc<OwnedFd>,
+    name: OsString,
+    meta: std::fs::Metadata,
+}
+
 impl Walk {
     fn new(left: usize) -> Self {
         Self {
@@ -120,21 +130,26 @@ impl Walk {
         true
     }
 
-    fn entries(&mut self, dir: &Path) -> Option<Vec<(PathBuf, std::fs::Metadata)>> {
-        use rustix::fs::{openat2, Mode, OFlags, ResolveFlags, CWD};
-        let handle = match openat2(
-            CWD,
+    // A configured ancestor (e.g. ~/.cache) may be a link. Open the final
+    // directory without following links, then resolve only single names
+    // beneath pinned parents. This read-only walk does not require openat2.
+    fn open_dir(&mut self, parent: BorrowedFd<'_>, dir: &Path) -> Option<OwnedFd> {
+        match openat(
+            parent,
             dir,
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
             Mode::empty(),
-            ResolveFlags::NO_SYMLINKS,
         ) {
-            Ok(handle) => handle,
+            Ok(handle) => Some(handle),
             Err(e) => {
                 self.partial |= e != rustix::io::Errno::NOENT;
-                return None;
+                None
             }
-        };
+        }
+    }
+
+    fn entries(&mut self, parent: BorrowedFd<'_>, dir: &Path) -> Option<Vec<WalkEntry>> {
+        let handle = Rc::new(self.open_dir(parent, dir)?);
         let mut items = Vec::new();
         let result = (|| -> io::Result<()> {
             for item in std::fs::read_dir(format!("/proc/self/fd/{}", handle.as_raw_fd()))? {
@@ -142,9 +157,14 @@ impl Walk {
                     break;
                 }
                 let item = item?;
+                // DirEntry::metadata inspects the link itself, including dangling links.
                 let m = item.metadata()?;
                 if (m.is_file() || m.is_dir()) && self.seen.insert((m.dev(), m.ino())) {
-                    items.push((dir.join(item.file_name()), m));
+                    items.push(WalkEntry {
+                        parent: Rc::clone(&handle),
+                        name: item.file_name(),
+                        meta: m,
+                    });
                 }
             }
             Ok(())
@@ -154,17 +174,29 @@ impl Walk {
     }
 
     fn size(&mut self, root: &Path) -> Option<u64> {
-        let mut stack = self.entries(root)?;
+        self.visit(CWD, root, &mut |_, _| {})
+    }
+
+    /// Count allocated blocks once. Report only singly linked bytes to the estimator.
+    fn visit(
+        &mut self,
+        parent: BorrowedFd<'_>,
+        root: &Path,
+        on_file: &mut dyn FnMut(&OsStr, u64),
+    ) -> Option<u64> {
+        let mut stack = self.entries(parent, root)?;
         let mut total = 0u64;
-        while let Some((path, meta)) = stack.pop() {
+        while let Some(WalkEntry { parent, name, meta }) = stack.pop() {
             if meta.is_dir() {
                 if self.left == 0 {
                     self.partial = true;
-                } else if let Some(children) = self.entries(&path) {
+                } else if let Some(children) = self.entries(parent.as_fd(), Path::new(&name)) {
                     stack.extend(children);
                 }
             } else {
-                total = total.saturating_add(meta.blocks().saturating_mul(512));
+                let bytes = meta.blocks().saturating_mul(512);
+                total = total.saturating_add(bytes);
+                on_file(&name, if meta.nlink() == 1 { bytes } else { 0 });
             }
         }
         Some(total)
@@ -209,24 +241,96 @@ pub fn inspect_podman(socket_path: &Path, storage_dir: &Path) -> HiddenHogEntry 
     }
 }
 
-/// Strips `-<ver>-<rel>-<arch>.pkg.tar.*` from an Arch package filename to
-/// group versions of the same package stem for reclaimable cache estimation.
+/// Extract the package name from an Arch package archive, ignoring sidecars.
 pub fn parse_pacman_pkg_stem(file_name: &str) -> Option<&str> {
-    if file_name.ends_with(".sig") || file_name.ends_with(".part") {
-        return None;
-    }
-    let pkg_idx = file_name.find(".pkg.tar")?;
-    let base = &file_name[..pkg_idx];
-    let mut parts = base.rsplitn(4, '-');
-    let _arch = parts.next()?;
-    let _pkgrel = parts.next()?;
-    let _pkgver = parts.next()?;
-    let name = parts.next()?;
-    (!name.is_empty()).then_some(name)
+    package_parts(file_name).map(|(name, _, _)| name)
 }
 
-/// Sums Pacman package cache and AUR helper caches (`yay`, `paru`) and
-/// estimates reclaimable bytes if keeping the newest 2 versions per package.
+/// Return name, architecture and [epoch:]pkgver-pkgrel.
+fn package_parts(file_name: &str) -> Option<(&str, &str, &str)> {
+    let (base, suffix) = file_name.rsplit_once(".pkg.tar")?;
+    if !matches!(
+        suffix,
+        "" | ".zst" | ".xz" | ".gz" | ".bz2" | ".lz4" | ".lzo" | ".lrz" | ".Z"
+    ) {
+        return None;
+    }
+    let (package, arch) = base.rsplit_once('-')?;
+    let (prefix, release) = package.rsplit_once('-')?;
+    let (name, version) = prefix.rsplit_once('-')?;
+    if [name, version, release, arch].contains(&"") {
+        return None;
+    }
+    Some((name, arch, &package[name.len() + 1..]))
+}
+
+fn number_order(left: &str, right: &str) -> Ordering {
+    let left = left.trim_start_matches('0');
+    let right = right.trim_start_matches('0');
+    left.len().cmp(&right.len()).then_with(|| left.cmp(right))
+}
+
+// Arch compares runs of letters and digits separately. An attached letter
+// suffix precedes the plain release, while another dotted component follows it.
+fn part_order(mut left: &str, mut right: &str) -> Ordering {
+    while !left.is_empty() && !right.is_empty() {
+        let trim = |c: char| !c.is_ascii_alphanumeric();
+        let a = left.trim_start_matches(trim);
+        let b = right.trim_start_matches(trim);
+        let separators = (left.len() - a.len()).cmp(&(right.len() - b.len()));
+        left = a;
+        right = b;
+        if a.is_empty() || b.is_empty() {
+            break;
+        }
+        if !separators.is_eq() {
+            return separators;
+        }
+        let numeric = a.as_bytes()[0].is_ascii_digit();
+        let other_numeric = b.as_bytes()[0].is_ascii_digit();
+        if numeric != other_numeric {
+            return numeric.cmp(&other_numeric);
+        }
+        let same_kind = |c: char| {
+            if numeric {
+                c.is_ascii_digit()
+            } else {
+                c.is_ascii_alphabetic()
+            }
+        };
+        left = a.trim_start_matches(same_kind);
+        right = b.trim_start_matches(same_kind);
+        let x = &a[..a.len() - left.len()];
+        let y = &b[..b.len() - right.len()];
+        let order = if numeric {
+            number_order(x, y)
+        } else {
+            x.cmp(y)
+        };
+        if !order.is_eq() {
+            return order;
+        }
+    }
+    let suffix = |s: &str| match s.as_bytes().first() {
+        None => 0,
+        Some(c) if c.is_ascii_alphabetic() => -1,
+        Some(_) => 1,
+    };
+    suffix(left).cmp(&suffix(right))
+}
+
+fn version_order(a: &str, b: &str) -> Ordering {
+    let (epoch_a, a) = a.split_once(':').unwrap_or(("0", a));
+    let (epoch_b, b) = b.split_once(':').unwrap_or(("0", b));
+    let (version_a, release_a) = a.rsplit_once('-').unwrap_or((a, ""));
+    let (version_b, release_b) = b.rsplit_once('-').unwrap_or((b, ""));
+    number_order(epoch_a, epoch_b)
+        .then_with(|| part_order(version_a, version_b))
+        .then_with(|| part_order(release_a, release_b))
+}
+
+/// Keep the two newest distinct versions per package and architecture in
+/// each cache. Unrelated build files contribute only to total disk usage.
 pub fn inspect_pacman_and_aur(
     pacman_dir: &Path,
     yay_dir: &Path,
@@ -234,51 +338,31 @@ pub fn inspect_pacman_and_aur(
 ) -> HiddenHogEntry {
     let mut total = 0u64;
     let mut reclaimable = 0u64;
-    let mut found_any = false;
     let mut notes = Vec::new();
-
     let mut walk = Walk::new(MAX_WALK_ENTRIES);
-    if let Some(rd) = walk.entries(pacman_dir) {
-        found_any = true;
-        let mut by_pkg: HashMap<String, Vec<(std::time::SystemTime, u64)>> = HashMap::new();
-        let mut pac_total = 0u64;
-        for (path, meta) in rd {
-            if !meta.is_file() {
-                continue;
+    for (label, dir) in [("pacman", pacman_dir), ("yay", yay_dir), ("paru", paru_dir)] {
+        let mut packages = HashMap::new();
+        let size = walk.visit(CWD, dir, &mut |name, bytes| {
+            if let Some((pkg, arch, version)) = name.to_str().and_then(package_parts) {
+                packages
+                    .entry((pkg.to_owned(), arch.to_owned()))
+                    .or_insert_with(Vec::new)
+                    .push((version.to_owned(), bytes));
             }
-            let bytes = meta.blocks().saturating_mul(512);
-            pac_total = pac_total.saturating_add(bytes);
-            if let Some(stem) = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(parse_pacman_pkg_stem)
-            {
-                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-                by_pkg
-                    .entry(stem.to_string())
-                    .or_default()
-                    .push((mtime, bytes));
-            }
-        }
-        for mut versions in by_pkg.into_values() {
-            if versions.len() > PACMAN_KEEP_VERSIONS {
-                versions.sort_by_key(|a| std::cmp::Reverse(a.0));
-                for (_, bytes) in versions.into_iter().skip(PACMAN_KEEP_VERSIONS) {
-                    reclaimable = reclaimable.saturating_add(bytes);
-                }
-            }
-        }
-        total = total.saturating_add(pac_total);
-        notes.push("pacman".to_string());
-    }
-
-    for (label, dir) in [("yay", yay_dir), ("paru", paru_dir)] {
-        if let Some(bytes) = walk.size(dir) {
-            found_any = true;
+        });
+        if let Some(bytes) = size {
             total = total.saturating_add(bytes);
-            notes.push(label.to_string());
+            notes.push(label);
+        }
+        for mut files in packages.into_values() {
+            files.sort_unstable_by(|a, b| version_order(&b.0, &a.0));
+            let versions = files.chunk_by(|a, b| version_order(&a.0, &b.0).is_eq());
+            for (_, bytes) in versions.skip(PACMAN_KEEP_VERSIONS).flatten() {
+                reclaimable = reclaimable.saturating_add(*bytes);
+            }
         }
     }
+    let found_any = !notes.is_empty();
 
     if !found_any && !walk.partial {
         return HiddenHogEntry {
@@ -444,19 +528,22 @@ pub fn inspect_flatpak(user_dir: &Path, system_dir: &Path, var_app_dir: &Path) -
     }
 
     let mut app_count = 0usize;
-    if let Some(rd) = walk.entries(var_app_dir) {
+    if let Some(rd) = walk.entries(CWD, var_app_dir) {
         found_any = true;
-        for (path, m) in rd {
-            if !m.is_dir() {
+        for entry in rd {
+            if !entry.meta.is_dir() {
                 continue;
             }
             if !walk.reserve_entry() {
                 break;
             }
-            if let Some(b) = walk.size(&path.join("cache")) {
-                app_count += 1;
-                cache_bytes = cache_bytes.saturating_add(b);
-                total = total.saturating_add(b);
+            if let Some(app) = walk.open_dir(entry.parent.as_fd(), Path::new(&entry.name)) {
+                if let Some(b) = walk.visit(app.as_fd(), Path::new("cache"), &mut |_, bytes| {
+                    cache_bytes = cache_bytes.saturating_add(bytes);
+                }) {
+                    app_count += 1;
+                    total = total.saturating_add(b);
+                }
             }
         }
     }
@@ -488,6 +575,113 @@ pub fn inspect_flatpak(user_dir: &Path, system_dir: &Path, var_app_dir: &Path) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_walk_handles_budget_and_skips_external_and_dangling_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let child = root.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        let local = child.join("inside");
+        std::fs::write(&local, vec![1; 4096]).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, vec![2; 65536]).unwrap();
+        for (target, name) in [
+            (outside, "external"),
+            (dir.path().join("absent"), "dangling"),
+            (dir.path().to_path_buf(), "cycle"),
+        ] {
+            std::os::unix::fs::symlink(target, child.join(name)).unwrap();
+        }
+        let mut walk = Walk::new(5);
+        assert_eq!(
+            walk.size(&root),
+            Some(std::fs::metadata(local).unwrap().blocks() * 512)
+        );
+        assert!(!walk.partial);
+        let mut capped = Walk::new(1);
+        assert_eq!(capped.size(&root), Some(0));
+        assert!(capped.partial);
+    }
+
+    #[test]
+    fn cache_ancestors_can_be_links_but_children_cannot_redirect_the_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let actual = dir.path().join("actual");
+        let linked = dir.path().join(".cache");
+        let sub = actual.join("yay/pkg");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("file"), vec![1; 4096]).unwrap();
+        std::os::unix::fs::symlink(&actual, &linked).unwrap();
+        let missing = dir.path().join("absent");
+        let report = inspect_pacman_and_aur(&missing, &linked.join("yay"), &missing);
+        assert_eq!(report.status, "read-only");
+        assert_eq!(
+            report.size_bytes,
+            Some(std::fs::metadata(sub.join("file")).unwrap().blocks() * 512)
+        );
+    }
+
+    #[test]
+    fn package_versions_compare_epochs_runs_suffixes_and_releases() {
+        for (old, new) in [
+            ("1.0rc1-1", "1.0-1"),
+            ("1.0-1", "1.0.1-1"),
+            ("1.0a-1", "1.0b-1"),
+            ("1.a-1", "1.1-1"),
+            ("1.1-1", "1..1-1"),
+            ("1.0-2.2", "1.0-2.11"),
+            ("1.10-1", "2:0.1-1"),
+            ("1-1", "1.-1"),
+        ] {
+            assert!(
+                version_order(old, new).is_lt(),
+                "{old} should precede {new}"
+            );
+            assert!(version_order(new, old).is_gt());
+        }
+        assert!(version_order("1.01-1", "1.1-1").is_eq());
+    }
+
+    #[test]
+    fn package_savings_cover_nested_helpers_and_ignore_file_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        for source in ["yay", "paru", "pacman"] {
+            let cache = dir.path().join(source);
+            let folder = if source == "pacman" {
+                cache.clone()
+            } else {
+                cache.join("build/name")
+            };
+            std::fs::create_dir_all(&folder).unwrap();
+            let file = |v: &str| folder.join(format!("pkg-name-{v}-x86_64.pkg.tar.zst"));
+            for (v, n, age) in [("2:1.0-1", 6, 1), ("1.10-2", 4, 2), ("1.9-3", 2, 3)] {
+                std::fs::write(file(v), vec![1; 4096 * n]).unwrap();
+                std::fs::File::open(file(v))
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(age))
+                    .unwrap();
+            }
+            let expected = std::fs::metadata(file("1.9-3")).unwrap().blocks() * 512;
+            // Repacked archives share a retained version. Other architectures
+            // have separate histories, and an outside link prevents savings.
+            std::fs::write(file("2:1.0-1").with_extension("xz"), vec![2; 8192]).unwrap();
+            std::fs::write(
+                folder.join("pkg-name-0.1-1-aarch64.pkg.tar.zst"),
+                vec![3; 8192],
+            )
+            .unwrap();
+            std::fs::write(file("0.2-1"), vec![4; 8192]).unwrap();
+            std::fs::hard_link(file("0.2-1"), dir.path().join(format!("linked-{source}"))).unwrap();
+            let report = match source {
+                "pacman" => inspect_pacman_and_aur(&cache, &missing, &missing),
+                "yay" => inspect_pacman_and_aur(&missing, &cache, &missing),
+                _ => inspect_pacman_and_aur(&missing, &missing, &cache),
+            };
+            assert_eq!(report.reclaimable_bytes, Some(expected), "{source}");
+        }
+    }
 
     #[test]
     fn parsers_cover_pacman_stems_and_journal_units() {
@@ -600,6 +794,10 @@ mod tests {
         assert_eq!(fp_entry.status, "read-only");
         assert!(fp_entry.reclaimable_bytes.unwrap() >= 4096);
         assert!(fp_entry.details.contains("1 app cache(s)"));
+        std::fs::hard_link(app_cache.join("blob"), dir.path().join("outside")).unwrap();
+        let linked = inspect_flatpak(&fp_user, &missing, &fp_var);
+        assert_eq!(linked.size_bytes, fp_entry.size_bytes);
+        assert_eq!(linked.reclaimable_bytes, Some(0));
 
         // Bounded subprocess: missing binary, valid parse, unparseable output, timeout.
         assert_eq!(
@@ -617,6 +815,19 @@ mod tests {
             "timed out"
         );
         assert_eq!(inspect_systemd_journal("echo").status, "unavailable");
+        // Exercise success even if the test host has no systemd journal.
+        use std::os::unix::fs::PermissionsExt;
+        let journal = dir.path().join("journalctl");
+        std::fs::write(
+            &journal,
+            "#!/bin/sh\necho 'Archived and active journals take up 12M in the file system.'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            inspect_systemd_journal(journal.to_str().unwrap()).size_bytes,
+            Some(12 * 1024 * 1024)
+        );
 
         // Live read-only scan and None-env fallback return all 4 entries without panicking.
         assert_eq!(scan_linux_hidden_hogs().len(), 4);

@@ -150,7 +150,7 @@ ghostdu diff before.json after.json # see what grew between two scans
 ghostdu --types ~                   # text extension breakdown (keeps schema_version: 1 untouched)
 ghostdu --stale-artifacts --stale-days 90 ~/Projects # dev build dirs in dormant projects (read-only)
 ghostdu --dupes --min-size 1048576 ~ # 3-stage SHA-256 duplicate finder (skips hardlinks/symlinks/FIFOs)
-ghostdu --check-usage 85 --notify ~ # exit 0 below 85% (no scan), 1 at/above with top 3 safe candidates, 2 bad threshold
+ghostdu --check-usage 85 --notify ~ # exit 0 below 85% (no scan), 1 for an alert, 2 on error
 
 sudo ghostdu --btrfs-qgroups /home  # Btrfs subvolume/qgroup space (needs quotas enabled)
 sudo ghostdu --btrfs-extents /home  # Btrfs extent-tree CoW accounting (no quotas needed)
@@ -174,6 +174,20 @@ The estimate assumes you keep the first path in each group, as the **`a`** short
 and permanently remove the extras. It counts allocated blocks and excludes copies
 with other hard links. Shared extents can reduce the actual savings. Moving files
 to Trash keeps their blocks in use until you empty it.
+
+### Usage alerts and System Hogs
+
+`--check-usage` compares used space with used space plus the space available to ordinary
+users. Reserved blocks don't count as available. At or above the threshold, the alert
+lists up to three complete cleanup candidates on the checked filesystem. It skips Trash
+and items requiring manual selection. It stops at mount boundaries even with
+`--cross-mounts`. A failed desktop notification leaves the alert exit code unchanged.
+
+Press **`g`**, then **`3`** to inspect System Hogs. The package estimate keeps the two
+newest distinct versions of each package per architecture in each Pacman, yay or paru
+cache. It uses package versions and releases, so copying archives preserves their order.
+The read-only walk allows linked cache ancestors such as `~/.cache` and skips symlinks
+inside each tree.
 
 ### Trash recovery
 

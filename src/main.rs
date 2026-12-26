@@ -169,7 +169,7 @@ struct Cli {
     #[arg(long, requires = "dupes", conflicts_with_all = REPORT_CONFLICTS, conflicts_with = "check_usage", value_name = "BYTES", value_parser = clap::value_parser!(u64).range(1..))]
     min_size: Option<u64>,
 
-    /// Check partition use%; exit 0 below threshold (no scan) or 1 at/above with top 3 safe candidates (text only; read-only)
+    /// Check usage on PATH's filesystem only. Exit 0 below threshold, 1 for an alert, 2 on error
     #[arg(long, value_name = "PCT", conflicts_with_all = REPORT_CONFLICTS)]
     check_usage: Option<String>,
 
@@ -281,7 +281,15 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
 
     let target_path = cli.path.clone();
 
-    if !target_path.exists() {
+    if cli.check_usage.is_some() && !target_path.is_dir() {
+        return Ok(emit_cli_error(
+            false,
+            "check_usage",
+            2,
+            &format!("Usage check requires an accessible directory: {target_path:?}"),
+        ));
+    }
+    if cli.check_usage.is_none() && !target_path.exists() {
         return report_or_err(
             cli.json,
             cli_mode(&cli),
@@ -1784,6 +1792,36 @@ fn parse_usage_threshold(spec: &str) -> Result<u8, String> {
     Ok(pct)
 }
 
+// Freedesktop notification bodies can interpret a subset of XML markup.
+fn notification_text(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn alert_scan_options(options: &ScannerOptions) -> ScannerOptions {
+    ScannerOptions {
+        cross_mounts: false,
+        ..options.clone()
+    }
+}
+
+// Directory descent stops at mounts, but a single bind-mounted file can
+// still belong to another device. Reject any cleanup unit containing it.
+fn mark_foreign_alert_files(node: &mut fs::FileEntry) {
+    for child in &mut node.children {
+        if child.is_dir {
+            mark_foreign_alert_files(child);
+        }
+        child.is_complete &= child.dev == node.dev;
+        node.is_complete &= child.is_complete;
+    }
+}
+
+fn alert_candidate(item: &ghostdu::ops::CleanableItem) -> bool {
+    item.is_complete && !item.trash_only_delete && item.unattended_skip_reason.is_none()
+}
+
 fn run_check_usage_with(
     target_path: &std::path::Path,
     scan_options: &ScannerOptions,
@@ -1805,11 +1843,40 @@ fn run_check_usage_with(
             "Could not query filesystem usage for target path",
         ));
     };
-    if info.use_percent < f64::from(threshold) {
+    // Exclude reserved blocks from the space available to an ordinary user.
+    // Compare before rounding, even on filesystems larger than 2^53 bytes.
+    let used = u128::from(info.used_bytes);
+    let capacity = used + u128::from(info.avail_bytes);
+    if capacity == 0 {
+        return Ok(emit_cli_error(
+            false,
+            "check_usage",
+            2,
+            "Filesystem capacity is unavailable",
+        ));
+    }
+    if used * 100 < u128::from(threshold) * capacity {
         return Ok(0);
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let mut scanned = scan_directory_with_options(target_path, None, stop, scan_options.clone())?;
+    let mut scanned = match scan_directory_with_options(
+        target_path,
+        None,
+        stop,
+        alert_scan_options(scan_options),
+    ) {
+        Ok(tree) => tree,
+        Err(err) => return Ok(emit_cli_error(false, "check_usage", 2, &err)),
+    };
+    if scanned.root.own_incomplete() {
+        return Ok(emit_cli_error(
+            false,
+            "check_usage",
+            2,
+            "Could not read the target directory",
+        ));
+    }
+    mark_foreign_alert_files(&mut scanned.root);
     ghostdu::config::restrict_cleanup(&scanned.root_path, &mut scanned.root, rules);
     if !scanned.root.is_complete {
         eprintln!("Warning: incomplete scan. Showing only complete cleanup targets.");
@@ -1822,7 +1889,7 @@ fn run_check_usage_with(
     let mut items: Vec<_> = groups
         .into_iter()
         .flat_map(|g| g.items)
-        .filter(|item| item.is_complete)
+        .filter(alert_candidate)
         .collect();
     items.sort_by_key(|item| std::cmp::Reverse(item.size));
     items.truncate(3);
@@ -1831,7 +1898,7 @@ fn run_check_usage_with(
     let headline = format!(
         "Disk usage alert: {} is at {:.1}% (threshold {threshold}%)",
         sanitize_control_chars(&root_lossy),
-        info.use_percent
+        (used * 100) as f64 / capacity as f64
     );
     println!("{headline}");
     let mut body = String::new();
@@ -1854,7 +1921,7 @@ fn run_check_usage_with(
         };
         if let Err(e) = ghostdu::ghost::run_command_bounded(
             notify_bin,
-            &["ghostdu", &msg],
+            &["ghostdu", &notification_text(&msg)],
             std::time::Duration::from_secs(2),
             1024,
         ) {
@@ -3392,6 +3459,8 @@ mod cli_tests {
             2
         );
         let low_info = fs::FsMountInfo {
+            used_bytes: 40,
+            avail_bytes: 60,
             use_percent: 40.0,
             ..Default::default()
         };
@@ -3418,6 +3487,8 @@ mod cli_tests {
         .unwrap();
         std::fs::write(cache_dir.join("blob.bin"), vec![1u8; 4096]).unwrap();
         let high_info = fs::FsMountInfo {
+            used_bytes: 925,
+            avail_bytes: 75,
             use_percent: 92.5,
             ..Default::default()
         };
@@ -3470,6 +3541,133 @@ mod cli_tests {
             cli_mode(&parse(&["ghostdu", "--check-usage", "85", &path])),
             "check_usage"
         );
+    }
+
+    #[test]
+    fn alert_skips_units_containing_foreign_files_but_keeps_local_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        for project in ["foreign", "local"] {
+            let path = dir.path().join(project);
+            std::fs::create_dir_all(path.join("target")).unwrap();
+            std::fs::write(path.join("Cargo.toml"), "").unwrap();
+            std::fs::write(path.join("target/data"), vec![1; 4096]).unwrap();
+        }
+        let mut tree =
+            fs::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+        let foreign = tree
+            .root
+            .children
+            .iter_mut()
+            .find(|c| c.name == "foreign")
+            .unwrap();
+        let target = foreign
+            .children
+            .iter_mut()
+            .find(|c| c.name == "target")
+            .unwrap();
+        target.children[0].dev ^= 1;
+        mark_foreign_alert_files(&mut tree.root);
+        assert!(!tree.root.is_complete);
+        let groups =
+            ghostdu::ops::collect_cleanable_groups_with_options(&tree.root_path, &tree.root, true);
+        let items: Vec<_> = groups
+            .into_iter()
+            .flat_map(|g| g.items)
+            .filter(alert_candidate)
+            .collect();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].targets, [dir.path().join("local/target")]);
+    }
+
+    #[test]
+    fn alert_scope_and_text_preserve_safety_boundaries() {
+        let original = ScannerOptions {
+            cross_mounts: true,
+            excludes: vec!["cache".into()],
+            max_depth: Some(3),
+        };
+        let scoped = alert_scan_options(&original);
+        assert!(!scoped.cross_mounts && original.cross_mounts);
+        assert_eq!(scoped.excludes, original.excludes);
+        assert_eq!(scoped.max_depth, original.max_depth);
+        assert_eq!(
+            notification_text("A&B\n<test> &lt;"),
+            "A&amp;B\n&lt;test&gt; &amp;lt;"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let trash = dir.path().join(".local/share/Trash/files");
+        std::fs::create_dir_all(&trash).unwrap();
+        std::fs::write(trash.join("blob"), vec![0; 4096]).unwrap();
+        let tree = fs::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+        let groups =
+            ghostdu::ops::collect_cleanable_groups_with_options(&tree.root_path, &tree.root, true);
+        let mut item = groups
+            .into_iter()
+            .flat_map(|g| g.items)
+            .find(|i| i.trash_only_delete)
+            .unwrap();
+        assert!(!alert_candidate(&item));
+        item.trash_only_delete = false;
+        assert!(item.unattended_skip_reason.is_some());
+        assert!(!alert_candidate(&item));
+        item.unattended_skip_reason = None;
+        assert!(alert_candidate(&item));
+        item.is_complete = false;
+        assert!(!alert_candidate(&item));
+    }
+
+    #[test]
+    fn usage_alert_counts_reserved_space_and_distinguishes_scan_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let full = fs::FsMountInfo {
+            total_bytes: 100,
+            used_bytes: 95,
+            free_bytes: 5,
+            avail_bytes: 0,
+            use_percent: 95.0,
+            ..Default::default()
+        };
+        let check = |path: &std::path::Path| {
+            run_check_usage_with(
+                path,
+                &ScannerOptions::default(),
+                &[],
+                "100",
+                false,
+                "notify-send",
+                Some(full.clone()),
+            )
+            .unwrap()
+        };
+        assert_eq!(check(dir.path()), 1);
+        assert_eq!(
+            run_check_usage_with(
+                dir.path(),
+                &ScannerOptions::default(),
+                &[],
+                "50",
+                false,
+                "notify-send",
+                Some(fs::FsMountInfo::default())
+            )
+            .unwrap(),
+            2
+        );
+        let absent = dir.path().join("missing");
+        assert_eq!(check(&absent), 2);
+        assert_eq!(
+            run(parse(&[
+                "ghostdu",
+                "--no-config",
+                "--check-usage",
+                "99",
+                absent.to_str().unwrap()
+            ]))
+            .unwrap(),
+            2
+        );
+        std::fs::write(&absent, "file").unwrap();
+        assert_eq!(check(&absent), 2);
     }
 
     #[test]
