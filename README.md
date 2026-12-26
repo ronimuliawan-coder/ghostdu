@@ -3,11 +3,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.99.1-brightgreen.svg)](rust-toolchain.toml)
 [![Platform](https://img.shields.io/badge/platform-Linux-orange.svg)]()
-[![Binary Size](https://img.shields.io/badge/binary-3.0_MiB-purple.svg)]()
+[![Binary Size](https://img.shields.io/badge/binary-3.1_MiB-purple.svg)]()
 
 **Find out what's eating your Linux disk space — and clean it up without guessing what's safe to delete.**
 
-Most disk analyzers hand you a giant tree of folders and wish you luck. `ghostdu` runs in your terminal, points out the junk in plain view, flags the stuff you should double-check, and refuses to delete critical system files. It starts in one command, takes up about 3.1 MiB, and defaults to your normal Trash so you can undo mistakes (permanent delete is always opt-in via `d` or `--delete --yes`).
+Most disk analyzers hand you a giant tree of folders and wish you luck. `ghostdu` runs in your terminal, points out the junk in plain view, flags the stuff you should double-check, and refuses to delete critical system files. It starts in one command and defaults to your normal Trash so you can undo mistakes (permanent delete is always opt-in via `d` or `--delete --yes`).
 
 ![ghostdu Explorer showing color-coded safety tiers, category badges, and proportional usage bars](assets/explorer.png)
 
@@ -243,6 +243,9 @@ For stale artifacts, ghostdu checks activity across the enclosing Git checkout o
 `--snapshot-save` and `--since` both omit the snapshot store from the scan.
 `--since` matches the canonical directory, ordered exclusions, depth and mount
 policy. It skips unusable files with a warning and prints the chosen baseline's age.
+An incomplete scan still produces a snapshot or comparison. `--snapshot-save`
+returns exit code `3` for a partial save, and `--since` returns `3` if either
+the saved baseline or the live scan is partial.
 For files without growth metadata, use `--import`, `diff` or `--diff-tui` directly.
 These commands accept symlinks to regular files.
 

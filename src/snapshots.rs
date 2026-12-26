@@ -190,6 +190,15 @@ pub fn open_store(dir: &Path, create: bool) -> std::io::Result<std::fs::File> {
     Ok(handle)
 }
 
+// A concurrent save can prune a listed entry before its stat or unlink.
+// Only disappearance is benign. Other errors must still reach the caller.
+fn if_present<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match result {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        other => other.map(Some),
+    }
+}
+
 /// Ignore unrelated names and special files. Enumeration failures invalidate retention.
 pub fn list_snapshots_sorted(dir: &Path) -> std::io::Result<Vec<(u64, PathBuf)>> {
     let mut items = Vec::new();
@@ -197,8 +206,8 @@ pub fn list_snapshots_sorted(dir: &Path) -> std::io::Result<Vec<(u64, PathBuf)>>
         let entry = entry?;
         let name = entry.file_name();
         if let Some(epoch) = name.to_str().and_then(parse_snapshot_epoch) {
-            if entry.file_type()?.is_file()
-                && name == std::ffi::OsStr::new(&snapshot_filename(epoch))
+            if name == std::ffi::OsStr::new(&snapshot_filename(epoch))
+                && if_present(entry.file_type())?.is_some_and(|kind| kind.is_file())
             {
                 items.push((epoch, entry.path()));
             }
@@ -209,7 +218,10 @@ pub fn list_snapshots_sorted(dir: &Path) -> std::io::Result<Vec<(u64, PathBuf)>>
 }
 
 pub fn prune_old_snapshots(dir: &Path, keep: usize) -> std::io::Result<usize> {
-    let items = list_snapshots_sorted(dir)?;
+    prune_listed_snapshots(list_snapshots_sorted(dir)?, keep)
+}
+
+fn prune_listed_snapshots(items: Vec<(u64, PathBuf)>, keep: usize) -> std::io::Result<usize> {
     let excess = items.len().saturating_sub(keep);
     if excess == 0 {
         return Ok(0);
@@ -235,12 +247,13 @@ pub fn prune_old_snapshots(dir: &Path, keep: usize) -> std::io::Result<usize> {
         }
         retained.insert(epoch);
     }
+    let mut removed = 0;
     for (epoch, path) in items {
-        if !retained.contains(&epoch) {
-            std::fs::remove_file(path)?;
+        if !retained.contains(&epoch) && if_present(std::fs::remove_file(path))?.is_some() {
+            removed += 1;
         }
     }
-    Ok(excess)
+    Ok(removed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -635,6 +648,24 @@ mod tests {
         assert_eq!(remaining.len(), 2);
         assert_eq!(remaining[0].0, 300);
         assert_eq!(remaining[1].0, 400);
+    }
+
+    #[test]
+    fn overlapping_retention_counts_only_own_removals_and_preserves_real_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |time| dir.path().join(snapshot_filename(time));
+        for time in [100, 200, 300] {
+            std::fs::write(path(time), "{}").unwrap();
+        }
+        // Both saves listed the files before either started pruning.
+        let listed = list_snapshots_sorted(dir.path()).unwrap();
+        assert_eq!(prune_listed_snapshots(listed.clone(), 2).unwrap(), 1);
+        assert_eq!(prune_listed_snapshots(listed.clone(), 1).unwrap(), 1);
+        assert_eq!(prune_listed_snapshots(listed.clone(), 1).unwrap(), 0);
+        assert!(path(300).is_file());
+        std::fs::create_dir(path(100)).unwrap();
+        assert!(prune_listed_snapshots(listed, 1).is_err());
+        assert!(path(100).is_dir());
     }
 
     #[test]

@@ -357,8 +357,7 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
     }
 
     if let Some(ref export_file) = cli.export {
-        export_scan(target_path, &scan_options, export_file)?;
-        return Ok(0);
+        return export_scan(target_path, &scan_options, export_file);
     }
 
     if cli.trash {
@@ -1235,7 +1234,7 @@ fn export_scan(
     target_path: PathBuf,
     scan_options: &ScannerOptions,
     export_file: &std::path::Path,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<i32, Box<dyn std::error::Error>> {
     export_scan_with_limit(
         target_path,
         scan_options,
@@ -1251,7 +1250,7 @@ fn export_scan_with_limit(
     export_file: &std::path::Path,
     max_bytes: u64,
     store_path: Option<&std::path::Path>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<i32, Box<dyn std::error::Error>> {
     use std::io::{BufWriter, Write};
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -1265,6 +1264,13 @@ fn export_scan_with_limit(
             Arc::new(AtomicBool::new(false)),
             scan_options.clone(),
         )?
+    };
+    // Preserve --export's existing success status. Scheduled growth saves
+    // also signal partial coverage while still publishing the snapshot.
+    let status = if store.is_some() {
+        report_status(&scanned)?
+    } else {
+        0
     };
     let items = scanned.root.items_count;
     let apparent = scanned.root.size;
@@ -1319,7 +1325,7 @@ fn export_scan_with_limit(
         format_size(apparent),
         sanitize_control_chars(&store_path.unwrap_or(export_file).to_string_lossy())
     );
-    Ok(())
+    Ok(status)
 }
 
 /// Docker section of the headless summary, pure so tests can fabricate both
@@ -1978,7 +1984,7 @@ fn run_snapshot_save_in(
     let store = ghostdu::snapshots::open_store(dir, true)?;
     let pinned = PathBuf::from(format!("/proc/self/fd/{}", store.as_raw_fd()));
     let name = ghostdu::snapshots::snapshot_filename(epoch_secs);
-    export_scan_with_limit(
+    let status = export_scan_with_limit(
         target_path,
         scan_options,
         &pinned.join(&name),
@@ -1991,7 +1997,7 @@ fn run_snapshot_save_in(
     if pruned > 0 {
         println!("Pruned {pruned} old snapshot(s)");
     }
-    Ok(0)
+    Ok(status)
 }
 
 fn run_since_in(
@@ -2062,7 +2068,11 @@ fn run_since_in(
         age / 60 % 60
     );
     println!("{report}");
-    Ok(0)
+    Ok(if report.before_incomplete || report.after_incomplete {
+        3
+    } else {
+        0
+    })
 }
 
 fn growth_report(
@@ -4102,6 +4112,32 @@ mod cli_tests {
         );
         std::fs::write(&absent, "file").unwrap();
         assert_eq!(check(&absent), 2);
+    }
+
+    #[test]
+    fn growth_returns_partial_status_for_either_scan_and_keeps_the_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let store = tmp.path().join("store");
+        std::fs::create_dir(&root).unwrap();
+        let opts = ScannerOptions {
+            max_depth: Some(1),
+            ..Default::default()
+        };
+        let save = |time| run_snapshot_save_in(root.clone(), &opts, Some(&store), time).unwrap();
+        let compare = || run_since_in(root.clone(), &opts, "1m", Some(&store), 500).unwrap();
+        assert_eq!(save(100), 0);
+        assert_eq!(compare(), 0);
+
+        let nested = root.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        assert_eq!(compare(), 3, "live scan is partial");
+        assert_eq!(save(200), 3);
+        let saved = store.join(ghostdu::snapshots::snapshot_filename(200));
+        assert!(!load_snapshot(&saved).unwrap().root.is_complete);
+        assert_eq!(compare(), 3, "both scans are partial");
+        std::fs::remove_dir(nested).unwrap();
+        assert_eq!(compare(), 3, "only the baseline is partial");
     }
 
     #[test]

@@ -32,7 +32,8 @@ request as the change (and keep the local developer QA checklist in sync).
   partial-snapshot warnings, plus saved growth snapshots (`--snapshot-save` under
   `$XDG_STATE_HOME/ghostdu/snapshots/` with atomic staging and up to ten recent and weekly saves).
   `--since <DURATION>` (`m`/`h`/`d`/`w`) compares with the newest usable baseline at least that
-  old for the same directory and scan settings. Both scans omit the snapshot store.
+  old for the same directory and scan settings. Both commands omit the snapshot store
+  and return exit code `3` when a scan used in the save or comparison is incomplete.
 - Read-only Linux hidden-hogs tab (`3. System Hogs`) in Ghost & System Storage Inspector (`Tab`/`g`),
   lazily reporting Podman rootless socket/storage, Pacman/AUR (`yay`/`paru`) cache totals with
   estimates based on keeping the two newest package versions, bounded-timeout `journalctl --disk-usage`, and Flatpak
