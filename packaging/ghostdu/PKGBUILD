@@ -1,16 +1,16 @@
 # Maintainer: Roni Muliawan <ronimuliawan@proton.me>
 pkgname=ghostdu
-pkgver=0.3.0
+pkgver=0.4.0
 pkgrel=1
 pkgdesc="High-performance TUI disk usage analyzer and ghost space detector"
 arch=('x86_64' 'aarch64')
-url="https://github.com/ronimuliawan-coder/ghostdu"
+url="https://github.com/rons-codes/ghostdu"
 license=('MIT')
 depends=('libgcc')
 makedepends=('cargo')
 # Upstream tags are stable; run `updpkgsums` when bumping pkgver.
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('f9b0b371f3ba05b95445f6859749f7d6f6fdb7066c05b2b71a20402e610b75a4')
+sha256sums=('c189b298c84a4325ce648f4bddb20bf900f89cd9570539f8337ba3f3808d29c3')
 
 build() {
   cd "$pkgname-$pkgver"
