@@ -19,7 +19,7 @@ Most disk analyzers hand you a giant tree of folders and wish you luck. `ghostdu
 - **Safer by default:** Color-coded dots tell you what is usually safe to clear, what deserves a second look, what is personal, and what is hands-off.
 - **Trash instead of panic:** Send files straight to your desktop Wastebin (Dolphin, Nautilus, Thunar, or `trash-cli`) when you want to undo mistakes, or use permanent delete when you're sure.
 - **Finds hidden "ghost" space:** Shows files you already deleted that a running app is still holding open — plus Docker leftovers — in one side panel.
-- **Fast and tiny:** Scans a 72.57 GiB / 1.80M-item home folder in **0.94–0.97 s warm** (3.61 s cold) using 415.0 MiB peak RSS on NVMe Btrfs *(measured 2026-12-25)*.
+- **Fast scans.** `ghostdu --types` scanned 250,000 generated files and grouped them by extension in **75 ms** (median of seven warm runs, 43.5 MiB peak RSS on a Ryzen 7 7800X3D with NVMe Btrfs, 2026-12-27).
 
 ---
 
