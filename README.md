@@ -56,7 +56,7 @@ yay -S ghostdu       # build from source
 
 ```bash
 # Clone the repository
-git clone https://github.com/ronimuliawan-coder/ghostdu.git
+git clone https://github.com/rons-codes/ghostdu.git
 cd ghostdu
 
 # Install directly to ~/.cargo/bin
@@ -67,7 +67,7 @@ cargo build --release
 install -m 755 target/release/ghostdu ~/.local/bin/ghostdu
 ```
 
-Or grab a release tarball (with checksums, SBOM, and build provenance) from [Releases](https://github.com/ronimuliawan-coder/ghostdu/releases).
+Or grab a release tarball (with checksums, SBOM, and build provenance) from [Releases](https://github.com/rons-codes/ghostdu/releases).
 
 ---
 
