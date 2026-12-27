@@ -63,24 +63,38 @@ Release archives ship with `.sha256` sidecar files for integrity checks. Release
 built after `v0.1.1` also emit keyless Sigstore SLSA build provenance
 attestations via `actions/attest`, and releases built after `v0.2.0` attach a
 CycloneDX 1.5 JSON SBOM (`ghostdu-<version>.cdx.json` + `.sha256`) alongside a
-signed `https://cyclonedx.org/bom` SBOM attestation:
+signed `https://cyclonedx.org/bom` SBOM attestation.
+
+For v0.4.0 and later, download the archive, SBOM and both checksum files
+from [Releases](https://github.com/rons-codes/ghostdu/releases) into one directory.
+Run the following checks there with [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify).
+Set the version and architecture to match your downloads. Earlier releases
+were built under the previous owner, `ronimuliawan-coder`.
 
 ```sh
-sha256sum -c ghostdu-<version>-<arch>.tar.gz.sha256
-sha256sum -c ghostdu-<version>.cdx.json.sha256
-gh attestation verify ghostdu-<version>-<arch>.tar.gz \
-  --repo ronimuliawan-coder/ghostdu \
-  --signer-workflow ronimuliawan-coder/ghostdu/.github/workflows/release.yml \
-  --source-ref refs/tags/v<version>
-gh attestation verify ghostdu-<version>.cdx.json \
-  --repo ronimuliawan-coder/ghostdu \
-  --signer-workflow ronimuliawan-coder/ghostdu/.github/workflows/release.yml \
-  --source-ref refs/tags/v<version>
-gh attestation verify ghostdu-<version>-<arch>.tar.gz \
-  --repo ronimuliawan-coder/ghostdu \
-  --predicate-type https://cyclonedx.org/bom \
-  --signer-workflow ronimuliawan-coder/ghostdu/.github/workflows/release.yml \
-  --source-ref refs/tags/v<version>
+(
+  set -e
+  version=0.4.0
+  arch=x86_64  # or aarch64
+  archive="ghostdu-$version-$arch.tar.gz"
+  sbom="ghostdu-$version.cdx.json"
+
+  sha256sum -c "$archive.sha256"
+  sha256sum -c "$sbom.sha256"
+  gh attestation verify "$archive" \
+    --repo rons-codes/ghostdu \
+    --signer-workflow rons-codes/ghostdu/.github/workflows/release.yml \
+    --source-ref "refs/tags/v$version"
+  gh attestation verify "$sbom" \
+    --repo rons-codes/ghostdu \
+    --signer-workflow rons-codes/ghostdu/.github/workflows/release.yml \
+    --source-ref "refs/tags/v$version"
+  gh attestation verify "$archive" \
+    --repo rons-codes/ghostdu \
+    --predicate-type https://cyclonedx.org/bom \
+    --signer-workflow rons-codes/ghostdu/.github/workflows/release.yml \
+    --source-ref "refs/tags/v$version"
+)
 ```
 
 The `.sha256` files catch corruption against the release page; `gh attestation

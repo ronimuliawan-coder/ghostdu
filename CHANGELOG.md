@@ -15,13 +15,6 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ## [Unreleased]
 
-### Fixed
-
-- Piping a report into a reader that exits early, such as `head`, no longer causes
-  a panic. Scan failures, partial reports and refused operations keep their exit
-  codes. If output fails, `--notify` still attempts delivery and `--snapshot-save`
-  still applies the retention limit. (#87)
-
 ---
 
 ## [0.4.0] — 2026-12-27
@@ -72,6 +65,10 @@ terminal. The CLI JSON contract stays at `schema_version: 1`.
 
 ### Fixed
 
+- Piping a report into a reader that exits early, such as `head`, no longer causes
+  a panic. Scan failures, partial reports and refused operations keep their exit
+  codes. If output fails, `--notify` still attempts delivery and `--snapshot-save`
+  still applies the retention limit. (#87)
 - Help (`?`) now fits the shortcut descriptions at 72×24 and 80×24 without clipping. (#79)
 
 ### Packaging

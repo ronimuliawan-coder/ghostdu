@@ -20,7 +20,7 @@ The repository pins Rust in [rust-toolchain.toml](rust-toolchain.toml) (`1.99.1`
 and `rustfmt`). Use that version so local results match CI.
 
 ```bash
-git clone https://github.com/ronimuliawan-coder/ghostdu.git
+git clone https://github.com/rons-codes/ghostdu.git
 cd ghostdu
 git checkout dev
 ```
