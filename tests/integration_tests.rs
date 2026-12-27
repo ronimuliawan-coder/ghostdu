@@ -992,6 +992,36 @@ fn cli_reports_other_stdout_failures() {
 }
 
 #[test]
+fn snapshot_retention_runs_even_when_stdout_is_full() {
+    use ghostdu::snapshots::{
+        list_snapshots_sorted, open_store, snapshot_filename, MAX_SAVED_SNAPSHOTS,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let store = state.path().join("ghostdu/snapshots");
+    open_store(&store, true).unwrap();
+    for epoch in 1..=MAX_SAVED_SNAPSHOTS as u64 {
+        fs::write(store.join(snapshot_filename(epoch)), "{}").unwrap();
+    }
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ghostdu"))
+        .env("XDG_STATE_HOME", state.path())
+        .args(["--no-config", "--snapshot-save"])
+        .arg(root.path())
+        .stdout(File::options().write(true).open("/dev/full").unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let saved = list_snapshots_sorted(&store).unwrap();
+    assert_eq!(saved.len(), MAX_SAVED_SNAPSHOTS);
+    let latest = &saved.last().unwrap().1;
+    let snapshot: ghostdu::fs::ExportEnvelope =
+        serde_json::from_reader(File::open(latest).unwrap()).unwrap();
+    assert_eq!(snapshot.root_path, root.path().canonicalize().unwrap());
+}
+
+#[test]
 fn test_summary_columns_align_for_unicode_names() {
     use unicode_width::UnicodeWidthStr;
 

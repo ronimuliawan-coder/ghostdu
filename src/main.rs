@@ -1282,22 +1282,26 @@ fn export_scan(
     scan_options: &ScannerOptions,
     export_file: &std::path::Path,
 ) -> Result<i32, Box<dyn std::error::Error>> {
-    export_scan_with_limit(
+    let (status, confirmation) = export_scan_with_limit(
         target_path,
         scan_options,
         export_file,
         MAX_SNAPSHOT_BYTES,
         None,
-    )
+    )?;
+    write_line(confirmation)?;
+    Ok(status)
 }
 
+/// Return the confirmation to the caller so a scheduled save can finish
+/// retention on its pinned store before a fallible stdout write.
 fn export_scan_with_limit(
     target_path: PathBuf,
     scan_options: &ScannerOptions,
     export_file: &std::path::Path,
     max_bytes: u64,
     store_path: Option<&std::path::Path>,
-) -> Result<i32, Box<dyn std::error::Error>> {
+) -> Result<(i32, String), Box<dyn std::error::Error>> {
     use std::io::{BufWriter, Write};
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -1366,13 +1370,13 @@ fn export_scan_with_limit(
         let _ = std::fs::remove_file(&temp_path);
         return Err(err);
     }
-    write_line(format_args!(
+    let confirmation = format!(
         "Exported {} ({} apparent) to {}",
         format_count(items),
         format_size(apparent),
         sanitize_control_chars(&store_path.unwrap_or(export_file).to_string_lossy())
-    ))?;
-    Ok(status)
+    );
+    Ok((status, confirmation))
 }
 
 /// Docker section of the headless summary, pure so tests can fabricate both
@@ -2035,7 +2039,7 @@ fn run_snapshot_save_in(
     let store = ghostdu::snapshots::open_store(dir, true)?;
     let pinned = PathBuf::from(format!("/proc/self/fd/{}", store.as_raw_fd()));
     let name = ghostdu::snapshots::snapshot_filename(epoch_secs);
-    let status = export_scan_with_limit(
+    let (status, confirmation) = export_scan_with_limit(
         target_path,
         scan_options,
         &pinned.join(&name),
@@ -2045,6 +2049,7 @@ fn run_snapshot_save_in(
     let pruned =
         ghostdu::snapshots::prune_old_snapshots(&pinned, ghostdu::snapshots::MAX_SAVED_SNAPSHOTS)
             .map_err(|e| format!("Snapshot saved but retention failed: {e}"))?;
+    write_line(confirmation)?;
     if pruned > 0 {
         write_line(format_args!("Pruned {pruned} old snapshot(s)"))?;
     }
@@ -2274,10 +2279,26 @@ fn run_check_usage_with(
         body.push_str(&line);
         body.push('\n');
     }
-    write_stdout(|out| write!(out, "{headline}\n{body}"))?;
-    if notify {
+    Ok(deliver_usage_alert(
+        &mut report_output(),
+        &headline,
+        &body,
+        notify.then_some(notify_bin),
+    ))
+}
+
+fn deliver_usage_alert(
+    out: &mut dyn Write,
+    headline: &str,
+    body: &str,
+    notify_bin: Option<&str>,
+) -> i32 {
+    // The two delivery channels are independent. A failed report still
+    // warrants a notification, but exit 1 is reserved for an alert.
+    let report = write_report(out, |out| write!(out, "{headline}\n{body}"));
+    if let Some(notify_bin) = notify_bin {
         let msg = if body.is_empty() {
-            headline.clone()
+            headline.to_owned()
         } else {
             format!("{headline}\n{body}")
         };
@@ -2290,7 +2311,15 @@ fn run_check_usage_with(
             diagnostic(format_args!("Warning: desktop notification failed: {e}"));
         }
     }
-    Ok(1)
+    match report {
+        Ok(_) => 1,
+        Err(err) => emit_cli_error(
+            false,
+            "check_usage",
+            2,
+            &format!("Could not write usage alert: {err}"),
+        ),
+    }
 }
 
 fn run_btrfs_snapshots(target_path: &std::path::Path) -> Result<i32, Box<dyn std::error::Error>> {
@@ -3184,21 +3213,22 @@ fn run_headless_summary(
     scan_options: &ScannerOptions,
     out: &mut dyn Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if !write_report(out, |out| {
+    let reader_present = write_report(out, |out| {
         writeln!(
             out,
             "👻 ghostdu: Analyzing disk usage & ghost files for {target_path:?}..."
         )
-    })? {
-        return Ok(());
-    }
+    })?;
 
+    // The scan determines the command's outcome even if the reader left.
     let stop_signal = Arc::new(AtomicBool::new(false));
     let scanned =
         scan_directory_with_options(&target_path, None, stop_signal, scan_options.clone())?;
-    write_report(out, |out| {
-        write_headless_report(out, &scanned.root, &scanned.root_path, true)
-    })?;
+    if reader_present {
+        write_report(out, |out| {
+            write_headless_report(out, &scanned.root, &scanned.root_path, true)
+        })?;
+    }
     Ok(())
 }
 
@@ -4129,6 +4159,37 @@ mod cli_tests {
     }
 
     #[test]
+    fn usage_alert_attempts_notification_independently_of_stdout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let notifier = dir.path().join("notify-send");
+        std::fs::write(
+            &notifier,
+            "#!/bin/sh\nprintf '%s\\n' \"$2\" >> \"$0.calls\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&notifier, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let send = |out: &mut dyn Write| {
+            deliver_usage_alert(out, "Disk & space", "", Some(notifier.to_str().unwrap()))
+        };
+        let (reader, mut writer) = io::pipe().unwrap();
+        drop(reader);
+        let calls = notifier.with_extension("calls");
+        assert_eq!(send(&mut writer), 1);
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap(),
+            "Disk &amp; space\n"
+        );
+        let mut full = &mut [][..];
+        assert_eq!(send(&mut full), 2);
+        assert_eq!(
+            std::fs::read_to_string(calls).unwrap(),
+            "Disk &amp; space\nDisk &amp; space\n"
+        );
+    }
+
+    #[test]
     fn usage_alert_counts_reserved_space_and_distinguishes_scan_errors() {
         let dir = tempfile::tempdir().unwrap();
         let full = fs::FsMountInfo {
@@ -5012,6 +5073,10 @@ mod cli_tests {
         let (reader, mut writer) = io::pipe().unwrap();
         drop(reader);
         run_headless_summary(dir.path().to_owned(), &opts, &mut writer).unwrap();
+        // A root can disappear after the initial CLI path check. The scan
+        // must still detect the failure when the banner has no reader.
+        let err = run_headless_summary(dir.path().join("gone"), &opts, &mut writer).unwrap_err();
+        assert!(err.to_string().contains("Cannot resolve path"));
 
         let mut full = &mut [][..];
         let err = run_headless_summary(dir.path().to_owned(), &opts, &mut full).unwrap_err();
@@ -5019,6 +5084,27 @@ mod cli_tests {
             err.downcast_ref::<io::Error>().unwrap().kind(),
             io::ErrorKind::WriteZero
         );
+    }
+
+    #[test]
+    fn summary_stops_writing_when_the_banner_flush_loses_its_reader() {
+        #[derive(Default)]
+        struct ClosedAfterBanner(Vec<u8>);
+        impl Write for ClosedAfterBanner {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut out = ClosedAfterBanner::default();
+        run_headless_summary(dir.path().to_owned(), &ScannerOptions::default(), &mut out).unwrap();
+        let text = String::from_utf8(out.0).unwrap();
+        assert!(text.contains("Analyzing disk usage"));
+        assert_eq!(text.lines().count(), 1, "{text}");
     }
 
     #[test]

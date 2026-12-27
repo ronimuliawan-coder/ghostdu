@@ -18,7 +18,9 @@ request as the change (and keep the local developer QA checklist in sync).
 ### Fixed
 
 - Piping a report into a reader that exits early, such as `head`, no longer causes
-  a panic. Partial scans and refused operations keep their original exit codes. (#87)
+  a panic. Scan failures, partial reports and refused operations keep their exit
+  codes. If output fails, `--notify` still attempts delivery and `--snapshot-save`
+  still applies the retention limit. (#87)
 
 ---
 
