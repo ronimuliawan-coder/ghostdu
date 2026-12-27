@@ -15,6 +15,11 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ## [Unreleased]
 
+### Fixed
+
+- Piping a report into a reader that exits early, such as `head`, no longer causes
+  a panic. Partial scans and refused operations keep their original exit codes. (#87)
+
 ---
 
 ## [0.4.0] — 2026-12-27

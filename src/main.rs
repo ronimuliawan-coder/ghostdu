@@ -13,7 +13,7 @@ use fs::{
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::{
-    io::{self, stdout},
+    io::{self, stdout, IsTerminal, Write},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -26,8 +26,6 @@ use ui::{
     handle_key_event, render_scan_progress, render_ui, App, EventResult, GhostFilterMode, SortMode,
 };
 use unicode_width::UnicodeWidthStr;
-
-use std::io::IsTerminal;
 
 /// Shared section divider for the headless report. A const has no executable
 /// lines and every use site carries a format arg, so all of it maps cleanly.
@@ -251,6 +249,46 @@ enum SortArg {
     AgeAsc,
 }
 
+fn report_output() -> impl Write {
+    // Direct stdout writes bypass libtest capture. Keep live host reports out
+    // of unit-test logs. Subprocess tests exercise the binary's real stdout.
+    #[cfg(test)]
+    return io::sink();
+    #[cfg(not(test))]
+    stdout()
+}
+
+/// A reader such as `head` can finish before the report does. Return false
+/// so callers can skip optional work while preserving the command's status.
+fn write_report(
+    out: &mut dyn Write,
+    render: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<bool> {
+    match render(out).and_then(|()| out.flush()) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn write_stdout(render: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> io::Result<()> {
+    write_report(&mut report_output(), render)?;
+    Ok(())
+}
+
+fn write_text(text: &str) -> io::Result<()> {
+    write_stdout(|out| out.write_all(text.as_bytes()))
+}
+
+fn write_line(line: impl std::fmt::Display) -> io::Result<()> {
+    write_stdout(|out| writeln!(out, "{line}"))
+}
+
+/// Diagnostics are best effort, including when stderr shares a closed pipe with stdout.
+fn diagnostic(message: std::fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr(), "{message}");
+}
+
 /// Binary entry point. Excluded from ptrace-based line coverage: the test
 /// harness never calls `main()`, and the `exit(1)` arm is untestable.
 #[cfg(not(tarpaulin_include))]
@@ -260,10 +298,10 @@ fn main() {
         Ok(0) => {}
         Ok(code) => std::process::exit(code),
         Err(error) => {
-            eprintln!(
+            diagnostic(format_args!(
                 "ghostdu error: {}",
                 sanitize_control_chars(&error.to_string())
-            );
+            ));
             std::process::exit(1);
         }
     }
@@ -273,14 +311,17 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
     use clap::CommandFactory;
 
     if let Some(shell) = cli.print_completions {
-        let mut command = Cli::command();
-        clap_complete::generate(shell, &mut command, "ghostdu", &mut io::stdout());
+        // Even the fallible Fish generator panics on some write errors.
+        // Render the fixed CLI definition in memory before touching stdout.
+        let mut script = Vec::new();
+        clap_complete::generate(shell, &mut Cli::command(), "ghostdu", &mut script);
+        write_stdout(|out| out.write_all(&script))?;
         return Ok(0);
     }
     if cli.print_manpage {
         let command = Cli::command();
         let man = clap_mangen::Man::new(command);
-        man.render(&mut io::stdout())?;
+        write_stdout(|out| man.render(out))?;
         return Ok(0);
     }
 
@@ -464,7 +505,7 @@ fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
     let is_interactive = io::stdout().is_terminal() && io::stdin().is_terminal() && !cli.summary;
 
     if !is_interactive {
-        run_headless_summary(target_path, &scan_options)?;
+        run_headless_summary(target_path, &scan_options, &mut report_output())?;
         return Ok(0);
     }
 
@@ -1074,7 +1115,7 @@ fn run_diff(
     let before_reader = open_limited_snapshot_reader(before_path, MAX_SNAPSHOT_BYTES)?;
     let after_reader = open_limited_snapshot_reader(after_path, MAX_SNAPSHOT_BYTES)?;
     let report = ghostdu::diff::diff_snapshot_readers(before_reader, after_reader)?;
-    println!("{report}");
+    write_line(&report)?;
     Ok(())
 }
 
@@ -1093,10 +1134,11 @@ fn run_imported(
     if cli.types {
         let status = report_status(&tree)?;
         let breakdown = fs::collect_extension_breakdown(&tree.root, cli.apparent_size, 20);
-        print!(
-            "{}",
-            fs::format_extension_report(&tree.root_path, &breakdown, cli.apparent_size)
-        );
+        write_text(&fs::format_extension_report(
+            &tree.root_path,
+            &breakdown,
+            cli.apparent_size,
+        ))?;
         return Ok(status);
     }
     if cli.stale_artifacts {
@@ -1113,22 +1155,27 @@ fn run_imported(
             fs::unix_now_secs(),
             stale_days,
         );
-        print!(
-            "{}",
-            ghostdu::ops::format_stale_artifacts_report(&tree.root_path, &found, stale_days)
-        );
+        write_text(&ghostdu::ops::format_stale_artifacts_report(
+            &tree.root_path,
+            &found,
+            stale_days,
+        ))?;
         return Ok(status);
     }
     if cli.json {
         ghostdu::config::restrict_cleanup(&tree.root_path, &mut tree.root, &cli.config_rules);
-        println!(
-            "{}",
-            build_summary_json(&tree.root, &tree.root_path, false, None, None, None)
-        );
+        write_line(build_summary_json(
+            &tree.root,
+            &tree.root_path,
+            false,
+            None,
+            None,
+            None,
+        ))?;
         return Ok(0);
     }
     if !(io::stdout().is_terminal() && io::stdin().is_terminal() && !cli.summary) {
-        print_headless_report(&tree.root, &tree.root_path, false);
+        write_stdout(|out| write_headless_report(out, &tree.root, &tree.root_path, false))?;
         return Ok(0);
     }
 
@@ -1319,12 +1366,12 @@ fn export_scan_with_limit(
         let _ = std::fs::remove_file(&temp_path);
         return Err(err);
     }
-    println!(
+    write_line(format_args!(
         "Exported {} ({} apparent) to {}",
         format_count(items),
         format_size(apparent),
         sanitize_control_chars(&store_path.unwrap_or(export_file).to_string_lossy())
-    );
+    ))?;
     Ok(status)
 }
 
@@ -1640,9 +1687,9 @@ fn run_btrfs_extents(
     match ghostdu::fs::btrfs::query_btrfs_extents(path) {
         Ok(report) => {
             if as_json {
-                println!("{}", build_btrfs_extents_json(path, &report));
+                write_line(build_btrfs_extents_json(path, &report))?;
             } else {
-                print!("{}", format_btrfs_extents_text(path, &report));
+                write_text(&format_btrfs_extents_text(path, &report))?;
             }
             Ok(0)
         }
@@ -1658,9 +1705,9 @@ fn run_btrfs_qgroups(
     match ghostdu::fs::btrfs::query_btrfs_qgroups(path) {
         Ok(report) => {
             if as_json {
-                println!("{}", build_btrfs_qgroups_json(path, &report));
+                write_line(build_btrfs_qgroups_json(path, &report))?;
             } else {
-                print!("{}", format_btrfs_qgroups_text(path, &report));
+                write_text(&format_btrfs_qgroups_text(path, &report))?;
             }
             Ok(0)
         }
@@ -1827,7 +1874,9 @@ fn report_status(tree: &fs::ScannedTree) -> Result<i32, Box<dyn std::error::Erro
         .then_some(())
         .ok_or("Report requires a directory")?;
     if !tree.root.is_complete || tree.root.has_err {
-        eprintln!("Warning: incomplete scan. Report covers only the scanned entries.");
+        diagnostic(format_args!(
+            "Warning: incomplete scan. Report covers only the scanned entries."
+        ));
         return Ok(3);
     }
     Ok(0)
@@ -1842,10 +1891,11 @@ fn run_types(
     let scanned = scan_directory_with_options(&target_path, None, stop, scan_options.clone())?;
     let status = report_status(&scanned)?;
     let breakdown = fs::collect_extension_breakdown(&scanned.root, apparent_size, 20);
-    print!(
-        "{}",
-        fs::format_extension_report(&scanned.root_path, &breakdown, apparent_size)
-    );
+    write_text(&fs::format_extension_report(
+        &scanned.root_path,
+        &breakdown,
+        apparent_size,
+    ))?;
     Ok(status)
 }
 
@@ -1865,10 +1915,11 @@ fn run_stale_artifacts(
         fs::unix_now_secs(),
         stale_days,
     );
-    print!(
-        "{}",
-        ghostdu::ops::format_stale_artifacts_report(&scanned.root_path, &found, stale_days)
-    );
+    write_text(&ghostdu::ops::format_stale_artifacts_report(
+        &scanned.root_path,
+        &found,
+        stale_days,
+    ))?;
     Ok(status)
 }
 
@@ -1995,7 +2046,7 @@ fn run_snapshot_save_in(
         ghostdu::snapshots::prune_old_snapshots(&pinned, ghostdu::snapshots::MAX_SAVED_SNAPSHOTS)
             .map_err(|e| format!("Snapshot saved but retention failed: {e}"))?;
     if pruned > 0 {
-        println!("Pruned {pruned} old snapshot(s)");
+        write_line(format_args!("Pruned {pruned} old snapshot(s)"))?;
     }
     Ok(status)
 }
@@ -2042,11 +2093,11 @@ fn run_since_in(
                 break;
             }
             Ok(None) => continue,
-            Err(err) => eprintln!(
+            Err(err) => diagnostic(format_args!(
                 "Skipping {}: {}",
                 ghostdu::snapshots::snapshot_filename(epoch),
-                sanitize_control_chars(&err.to_string())
-            ),
+                sanitize_control_chars(&err.to_string()),
+            )),
         }
     }
     let Some((epoch, before)) = baseline else {
@@ -2060,14 +2111,13 @@ fn run_since_in(
     let scanned = fs::scanner::scan_growth(&target, scan_options.clone(), &store_dir)?;
     let report = growth_report(&before, &scanned)?;
     let age = now_secs - epoch;
-    println!(
-        "Baseline: {} ({}d {}h {}m ago)",
+    write_line(format_args!(
+        "Baseline: {} ({}d {}h {}m ago)\n{report}",
         ghostdu::snapshots::snapshot_filename(epoch),
         age / 86_400,
         age / 3600 % 24,
         age / 60 % 60
-    );
-    println!("{report}");
+    ))?;
     Ok(if report.before_incomplete || report.after_incomplete {
         3
     } else {
@@ -2190,7 +2240,9 @@ fn run_check_usage_with(
     mark_foreign_alert_files(&mut scanned.root);
     ghostdu::config::restrict_cleanup(&scanned.root_path, &mut scanned.root, rules);
     if !scanned.root.is_complete {
-        eprintln!("Warning: incomplete scan. Showing only complete cleanup targets.");
+        diagnostic(format_args!(
+            "Warning: incomplete scan. Showing only complete cleanup targets."
+        ));
     }
     let groups = ghostdu::ops::collect_cleanable_groups_with_options(
         &scanned.root_path,
@@ -2211,7 +2263,6 @@ fn run_check_usage_with(
         sanitize_control_chars(&root_lossy),
         (used * 100) as f64 / capacity as f64
     );
-    println!("{headline}");
     let mut body = String::new();
     for (idx, item) in items.iter().enumerate() {
         let line = format!(
@@ -2220,10 +2271,10 @@ fn run_check_usage_with(
             format_size(item.size),
             sanitize_control_chars(&item.display)
         );
-        println!("{line}");
         body.push_str(&line);
         body.push('\n');
     }
+    write_stdout(|out| write!(out, "{headline}\n{body}"))?;
     if notify {
         let msg = if body.is_empty() {
             headline.clone()
@@ -2236,7 +2287,7 @@ fn run_check_usage_with(
             std::time::Duration::from_secs(2),
             1024,
         ) {
-            eprintln!("Warning: desktop notification failed: {e}");
+            diagnostic(format_args!("Warning: desktop notification failed: {e}"));
         }
     }
     Ok(1)
@@ -2246,10 +2297,11 @@ fn run_btrfs_snapshots(target_path: &std::path::Path) -> Result<i32, Box<dyn std
     let qg_res = ghostdu::fs::btrfs::query_btrfs_qgroups(target_path).map_err(|e| e.to_string());
     let holders = ghostdu::fs::btrfs::snapshot_holders(target_path, qg_res.as_ref().ok())?;
     let note = qg_res.as_ref().err().map(String::as_str);
-    print!(
-        "{}",
-        ghostdu::fs::btrfs::format_btrfs_snapshots_report(target_path, &holders, note)
-    );
+    write_text(&ghostdu::fs::btrfs::format_btrfs_snapshots_report(
+        target_path,
+        &holders,
+        note,
+    ))?;
     Ok(0)
 }
 
@@ -2272,10 +2324,11 @@ fn run_dupes(
         &stop,
         None,
     );
-    print!(
-        "{}",
-        ghostdu::ops::format_duplicates_report(&scanned.root_path, &report, min_bytes)
-    );
+    write_text(&ghostdu::ops::format_duplicates_report(
+        &scanned.root_path,
+        &report,
+        min_bytes,
+    ))?;
     Ok(if report.skipped > 0 { 3 } else { status })
 }
 
@@ -2326,9 +2379,13 @@ fn build_error_json(mode: &'static str, exit_code: i32, message: &str) -> String
 
 fn emit_cli_error(as_json: bool, mode: &'static str, exit_code: i32, message: &str) -> i32 {
     if as_json {
-        println!("{}", build_error_json(mode, exit_code, message));
+        // Keep the original failure code even if its JSON diagnostic cannot be delivered.
+        let _ = write_line(build_error_json(mode, exit_code, message));
     }
-    eprintln!("ghostdu error: {}", sanitize_control_chars(message));
+    diagnostic(format_args!(
+        "ghostdu error: {}",
+        sanitize_control_chars(message)
+    ));
     exit_code
 }
 
@@ -2354,13 +2411,13 @@ fn with_cli_scan<F>(
     on_scanned: F,
 ) -> Result<i32, Box<dyn std::error::Error>>
 where
-    F: FnOnce(&ghostdu::fs::ScannedTree) -> i32,
+    F: FnOnce(&ghostdu::fs::ScannedTree) -> io::Result<i32>,
 {
     let stop_signal = Arc::new(AtomicBool::new(false));
     match scan_directory_with_options(target_path, None, stop_signal, scan_options.clone()) {
         Ok(mut scanned) => {
             ghostdu::config::restrict_cleanup(&scanned.root_path, &mut scanned.root, rules);
-            Ok(on_scanned(&scanned))
+            on_scanned(&scanned).map_err(Into::into)
         }
         Err(error) => report_or_err(as_json, mode, 1, error),
     }
@@ -3017,28 +3074,22 @@ fn run_delete(
         let result = ghostdu::ops::permanently_delete_verified(&targets);
         let exit_code = delete_exit_code(scanned.root.is_complete, &result, &skipped);
         if as_json {
-            println!(
-                "{}",
-                build_delete_json(
-                    &scanned.root_path,
-                    scanned.root.is_complete,
-                    &result,
-                    &skipped,
-                    exit_code,
-                )
-            );
+            write_line(build_delete_json(
+                &scanned.root_path,
+                scanned.root.is_complete,
+                &result,
+                &skipped,
+                exit_code,
+            ))?;
         } else {
-            print!(
-                "{}",
-                format_delete_text(
-                    &scanned.root_path,
-                    scanned.root.is_complete,
-                    &result,
-                    &skipped,
-                )
-            );
+            write_text(&format_delete_text(
+                &scanned.root_path,
+                scanned.root.is_complete,
+                &result,
+                &skipped,
+            ))?;
         }
-        exit_code
+        Ok(exit_code)
     })
 }
 
@@ -3059,28 +3110,22 @@ fn run_trash(
         let result = ghostdu::ops::move_verified_to_trash(&targets);
         let exit_code = trash_exit_code(scanned.root.is_complete, &result, &skipped);
         if as_json {
-            println!(
-                "{}",
-                build_trash_json(
-                    &scanned.root_path,
-                    scanned.root.is_complete,
-                    &result,
-                    &skipped,
-                    exit_code,
-                )
-            );
+            write_line(build_trash_json(
+                &scanned.root_path,
+                scanned.root.is_complete,
+                &result,
+                &skipped,
+                exit_code,
+            ))?;
         } else {
-            print!(
-                "{}",
-                format_trash_text(
-                    &scanned.root_path,
-                    scanned.root.is_complete,
-                    &result,
-                    &skipped,
-                )
-            );
+            write_text(&format_trash_text(
+                &scanned.root_path,
+                scanned.root.is_complete,
+                &result,
+                &skipped,
+            ))?;
         }
-        exit_code
+        Ok(exit_code)
     })
 }
 
@@ -3097,17 +3142,19 @@ fn run_plan(
             true,
         );
         if as_json {
-            println!(
-                "{}",
-                build_plan_json(&scanned.root_path, scanned.root.is_complete, &groups)
-            );
+            write_line(build_plan_json(
+                &scanned.root_path,
+                scanned.root.is_complete,
+                &groups,
+            ))?;
         } else {
-            print!(
-                "{}",
-                format_plan_text(&scanned.root_path, scanned.root.is_complete, &groups)
-            );
+            write_text(&format_plan_text(
+                &scanned.root_path,
+                scanned.root.is_complete,
+                &groups,
+            ))?;
         }
-        0
+        Ok(0)
     })
 }
 
@@ -3120,40 +3167,49 @@ fn run_headless_json(
         let fs_info = ghostdu::fs::query_fs_info(&scanned.root_path);
         let docker_info = ghostdu::ghost::fetch_docker_disk_info();
         let deleted_open = ghostdu::ghost::scan_deleted_open_files();
-        println!(
-            "{}",
-            build_summary_json(
-                &scanned.root,
-                &scanned.root_path,
-                true,
-                fs_info.as_ref(),
-                Some(&docker_info),
-                Some(&deleted_open),
-            )
-        );
-        0
+        write_line(build_summary_json(
+            &scanned.root,
+            &scanned.root_path,
+            true,
+            fs_info.as_ref(),
+            Some(&docker_info),
+            Some(&deleted_open),
+        ))?;
+        Ok(0)
     })
 }
 
 fn run_headless_summary(
     target_path: PathBuf,
     scan_options: &ScannerOptions,
+    out: &mut dyn Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    println!(
-        "👻 ghostdu: Analyzing disk usage & ghost files for {:?}...",
-        target_path
-    );
+    if !write_report(out, |out| {
+        writeln!(
+            out,
+            "👻 ghostdu: Analyzing disk usage & ghost files for {target_path:?}..."
+        )
+    })? {
+        return Ok(());
+    }
 
     let stop_signal = Arc::new(AtomicBool::new(false));
     let scanned =
         scan_directory_with_options(&target_path, None, stop_signal, scan_options.clone())?;
-    print_headless_report(&scanned.root, &scanned.root_path, true);
+    write_report(out, |out| {
+        write_headless_report(out, &scanned.root, &scanned.root_path, true)
+    })?;
     Ok(())
 }
 
 /// Prints the headless summary for an already-scanned or imported tree.
 /// Shared by live summaries and `--import` so both render identically.
-fn print_headless_report(root_entry: &fs::FileEntry, root_path: &std::path::Path, live: bool) {
+fn write_headless_report(
+    out: &mut dyn Write,
+    root_entry: &fs::FileEntry,
+    root_path: &std::path::Path,
+    live: bool,
+) -> io::Result<()> {
     // Imported snapshots describe another host or an earlier time: live
     // queries would present this machine's capacity as part of the
     // historical report, so only live scans read the local filesystem.
@@ -3163,12 +3219,13 @@ fn print_headless_report(root_entry: &fs::FileEntry, root_path: &std::path::Path
         None
     };
 
-    println!();
-    println!("{SECTION_RULE}");
-    println!(
+    writeln!(out)?;
+    writeln!(out, "{SECTION_RULE}")?;
+    writeln!(
+        out,
         "  📂 PATH: {}",
         sanitize_control_chars(&root_path.to_string_lossy())
-    );
+    )?;
     if let Some(ref fs) = fs_info {
         let percent = fs.use_percent;
         let bar_len = 10;
@@ -3179,26 +3236,30 @@ fn print_headless_report(root_entry: &fs::FileEntry, root_path: &std::path::Path
         let fs_type = sanitize_control_chars(&fs.fs_type);
         let mount_lossy = fs.mount_point.to_string_lossy();
         let mount = sanitize_control_chars(&mount_lossy);
-        println!("  💾 FILESYSTEM: {device} ({fs_type} on {mount})");
+        writeln!(out, "  💾 FILESYSTEM: {device} ({fs_type} on {mount})")?;
         let total = format_size(fs.total_bytes);
         let used = format_size(fs.used_bytes);
         let avail = format_size(fs.avail_bytes);
-        println!("     Capacity: {total} | Used: {used} [{bar_filled}{bar_empty}] {percent:.1}% | Free Space: {avail}");
+        writeln!(out, "     Capacity: {total} | Used: {used} [{bar_filled}{bar_empty}] {percent:.1}% | Free Space: {avail}")?;
     }
     let disk = format_size(root_entry.disk_usage);
     let apparent = format_size(root_entry.size);
     let items = format_count(root_entry.items_count);
-    println!("  📊 TOTAL DISK USAGE: {disk} (Apparent: {apparent})");
-    println!("  📦 TOTAL ITEMS: {items}");
+    writeln!(out, "  📊 TOTAL DISK USAGE: {disk} (Apparent: {apparent})")?;
+    writeln!(out, "  📦 TOTAL ITEMS: {items}")?;
     if !root_entry.is_complete {
-        println!("  ⚠ PARTIAL SCAN: totals cover scanned entries only");
+        writeln!(out, "  ⚠ PARTIAL SCAN: totals cover scanned entries only")?;
     }
-    println!("{SECTION_RULE}");
-    println!(
+    writeln!(out, "{SECTION_RULE}")?;
+    writeln!(
+        out,
         "{:<4} {:<40} {:<12} {:<18} {:<12}",
         "SEL", "NAME", "SIZE", "USAGE BAR", "CATEGORY"
-    );
-    println!("────────────────────────────────────────────────────────────────────────────────");
+    )?;
+    writeln!(
+        out,
+        "────────────────────────────────────────────────────────────────────────────────"
+    )?;
 
     let parent_size = root_entry.disk_usage.max(1);
     for entry in root_entry.children.iter().take(20) {
@@ -3215,36 +3276,43 @@ fn print_headless_report(root_entry: &fs::FileEntry, root_path: &std::path::Path
         let padding = " ".repeat(40usize.saturating_sub(name.width()));
         let badge = entry.ghost_kind.badge();
 
-        println!(
+        writeln!(
+            out,
             "     {}{} {:<12} {:<18} {:<12}",
             name,
             padding,
             format_size(entry.disk_usage),
             bar_text,
             badge
-        );
+        )?;
     }
 
     if root_entry.children.len() > 20 {
-        println!("     ... and {} more items", root_entry.children.len() - 20);
+        writeln!(
+            out,
+            "     ... and {} more items",
+            root_entry.children.len() - 20
+        )?;
     }
 
     // Ghost & Docker Summary (live scans only: imports have no host data).
     if live {
-        println!();
-        print!(
+        writeln!(out)?;
+        write!(
+            out,
             "{}",
             format_docker_section(&ghostdu::ghost::fetch_docker_disk_info())
-        );
+        )?;
 
-        println!();
-        print!(
+        writeln!(out)?;
+        write!(
+            out,
             "{}",
             format_ghost_section(&ghostdu::ghost::scan_deleted_open_files())
-        );
+        )?;
     }
 
-    println!("{SECTION_RULE}");
+    writeln!(out, "{SECTION_RULE}")
 }
 
 /// Serializes tests that mutate process-wide stdin or terminal mode. The pty
@@ -3421,7 +3489,7 @@ mod cli_tests {
             &[],
             true,
             "plan",
-            |_| 0,
+            |_| Ok(0),
         );
         assert_eq!(missing_scan.unwrap(), 1);
         let err_json = build_error_json("trash", 1, "boom");
@@ -4935,6 +5003,35 @@ mod cli_tests {
     fn run_rejects_missing_path() {
         let cli = parse(&["ghostdu", "/definitely/not/here-12345"]);
         assert!(run(cli).is_err());
+    }
+
+    #[test]
+    fn headless_summary_handles_an_early_reader_and_propagates_other_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = ScannerOptions::default();
+        let (reader, mut writer) = io::pipe().unwrap();
+        drop(reader);
+        run_headless_summary(dir.path().to_owned(), &opts, &mut writer).unwrap();
+
+        let mut full = &mut [][..];
+        let err = run_headless_summary(dir.path().to_owned(), &opts, &mut full).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::WriteZero
+        );
+    }
+
+    #[test]
+    fn summary_reader_can_close_between_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = fs::scan_directory(dir.path(), None, stop_signal()).unwrap();
+        let (reader, mut writer) = io::pipe().unwrap();
+        assert!(write_report(&mut writer, |out| writeln!(out, "header")).unwrap());
+        drop(reader);
+        assert!(!write_report(&mut writer, |out| {
+            write_headless_report(out, &tree.root, &tree.root_path, false)
+        })
+        .unwrap());
     }
 
     #[test]

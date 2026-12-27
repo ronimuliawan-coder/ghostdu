@@ -922,6 +922,76 @@ fn test_truncation_measures_complete_unicode_sequences() {
 }
 
 #[test]
+fn cli_closed_stdout_preserves_command_status() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub/file"), "keep").unwrap();
+
+    for (args, code, diagnostic) in [
+        (&[][..], 0, ""),
+        (&["--summary"], 0, ""),
+        (&["--json"], 0, ""),
+        (&["--plan"], 0, ""),
+        (&["--print-completions", "bash"], 0, ""),
+        (&["--print-completions", "elvish"], 0, ""),
+        (&["--print-completions", "fish"], 0, ""),
+        (&["--print-completions", "powershell"], 0, ""),
+        (&["--print-completions", "zsh"], 0, ""),
+        (&["--print-manpage"], 0, ""),
+        (&["--delete", "--json"], 1, "without --yes"),
+        (&["--json", "--exclude", "["], 2, "ghostdu error"),
+        (&["--types", "--depth", "0"], 3, "incomplete scan"),
+    ] {
+        // Close before spawn so even a one-line report deterministically hits EPIPE.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ghostdu"))
+            .arg("--no-config")
+            .args(args)
+            .arg(dir.path())
+            .stdout(writer)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{args:?}: {stderr}");
+        if code == 0 {
+            assert!(stderr.is_empty(), "{args:?}: {stderr}");
+        } else {
+            assert!(stderr.contains(diagnostic), "{args:?}: {stderr}");
+            assert!(!stderr.contains("Broken pipe"), "{args:?}: {stderr}");
+        }
+    }
+    assert_eq!(fs::read(dir.path().join("sub/file")).unwrap(), b"keep");
+}
+
+#[test]
+fn cli_refusal_survives_a_closed_combined_pipe() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_ghostdu"))
+        .args(["--no-config", "--trash", "--json"])
+        .arg(tempfile::tempdir().unwrap().path())
+        .stdout(writer.try_clone().unwrap())
+        .stderr(writer)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+}
+
+#[test]
+fn cli_reports_other_stdout_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ghostdu"))
+        .args(["--no-config", "--summary"])
+        .arg(dir.path())
+        .stdout(File::options().write(true).open("/dev/full").unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ghostdu error"));
+}
+
+#[test]
 fn test_summary_columns_align_for_unicode_names() {
     use unicode_width::UnicodeWidthStr;
 
