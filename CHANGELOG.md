@@ -15,81 +15,61 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ## [Unreleased]
 
+---
+
+## [0.4.0] — 2026-12-27
+
+Find what grew, compare duplicate files and recover items from Trash without leaving the
+terminal. The CLI JSON contract stays at `schema_version: 1`.
+
 ### Added
 
-- Opt-in mouse support (`--mouse` or `mouse = true` in `config.toml`; default off so terminal drag
-  selection stays unmodified). Scroll wheel moves the cursor, single left-click selects a row inside
-  the tracked table `Rect`, and double left-click enters directories; mouse capture is guarded by
-  `TerminalSetupGuard` and panic hook teardown, and single clicks never trigger destructive actions.
-- Low-space watch / alert mode (`--check-usage <PCT> [PATH]` with optional `--notify` via
-  bounded-timeout `notify-send`). Short-circuits with exit `0` and no scan below threshold, prints
-  up to three complete candidates on the checked filesystem and exits `1` at/above threshold.
-  Uses space available to ordinary users and exits `2` on invalid thresholds or scan errors.
-- The `b` / `B` modal and read-only `--btrfs-snapshots` report now show exclusive and
-  shared bytes for mounted Btrfs snapshots when qgroup accounting is available.
-  Snapshot stores are labeled separately because their sizes exclude nested snapshots.
-- Interactive diff TUI (`--diff-tui <BEFORE> <AFTER>`) with `+`/`-` bars, filter/sort cycling, and
-  partial-snapshot warnings, plus saved growth snapshots (`--snapshot-save` under
-  `$XDG_STATE_HOME/ghostdu/snapshots/` with atomic staging and up to ten recent and weekly saves).
-  `--since <DURATION>` (`m`/`h`/`d`/`w`) compares with the newest usable baseline at least that
-  old for the same directory and scan settings. Both commands omit the snapshot store
-  and return exit code `3` when a scan used in the save or comparison is incomplete.
-- Read-only Linux hidden-hogs tab (`3. System Hogs`) in Ghost & System Storage Inspector (`Tab`/`g`),
-  lazily reporting Podman rootless socket/storage, Pacman/AUR (`yay`/`paru`) cache totals with
-  estimates based on keeping the two newest package versions, bounded-timeout `journalctl --disk-usage`, and Flatpak
-  user/system/`~/.var/app/*/cache` usage without startup cost or `sudo` elevation.
-- Opt-in duplicate file finder (`f` key in TUI and text-only `--dupes` with `--min-size <BYTES>`,
-  default `1 MiB`) using a zero-dependency FIPS 180-4 SHA-256 3-stage pipeline (size → 64 KiB
-  head/tail partial hash → full streaming hash) with `NO_SYMLINKS | NOFOLLOW | NONBLOCK`, hardlink
-  deduplication by `(dev, ino)`, background progress and cancel, Btrfs reflink/snapshot warning,
-  refusal to Trash all copies in a group without confirmation, and `TargetIdentity` re-verification.
-- In-TUI FreeDesktop Trash restore browser (`U` key) listing private entries under
-  `$XDG_DATA_HOME/Trash` and same-mount `.Trash-<uid>`. Strictly percent-decodes and validates
-  `.trashinfo` metadata (16 KiB cap, rejects `..`/`.`/NUL/malformed escapes), flags orphaned and
-  colliding targets, restores atomically via `openat2(..., NO_SYMLINKS)` and
-  `RenameFlags::NOREPLACE` (never overwrites), and gates permanent deletion behind an explicit
-  confirmation prompt.
-- Configuration file support (`$XDG_CONFIG_HOME/ghostdu/config.toml` or
-  `~/.config/ghostdu/config.toml`, with `--config <PATH>` and `--no-config`) parsed strictly with
-  zero new dependencies (64 KiB cap; exit code `2` on malformed TOML, unknown keys including `yes`,
-  or invalid globs). Supports `apparent_size`, `cross_mounts`, `sort`, `stale_days`, `mouse`,
-  `exclude` (prepended before CLI `--exclude` so CLI overrides), and custom `[[rules]]` restricted
-  to `safe`/`recheck` (protected `System` paths can never be downgraded).
-- Stale dev-artifact finder (`--stale-artifacts` with `--stale-days <DAYS>`, default `90`, also
-  supported with `--import`, plus a `Stale Dev Artifacts` section in System Janitor `J`). Ranks
-  dormant `target/`, `node_modules/`, `.venv/`, `.gradle/`, `.next/`, `build/`, `dist/`, and
-  similar caches by their enclosing project's newest non-artifact, non-`.git` source `mtime`
-  while keeping `RECHECK` tiers explicit and excluded from unattended `--trash`/`--delete --yes`.
-- In-memory file-type / extension breakdown modal (`e` / `E` key; `Tab` toggles current folder vs
-  whole scan, `A` toggles disk vs apparent size, caps rows with an `Other (N types)` bucket) and
-  text-only `ghostdu --types [PATH]` CLI flag (also works with `--import`, keeping
-  `schema_version: 1` CLI JSON unchanged). Reports flag partial scans and skip special files.
-  Older snapshots without file kinds show entry counts.
-- Toggleable right-hand preview pane (`v` key, default off, auto-hidden below `110` columns) in
-  the Explorer view. Directories show the top 8 entries from memory sorted by active size mode
-  with mini bars, percentages, and safety dots; files show disk/apparent size, age, mode/owner,
-  `SafetyReason`, and optional Btrfs `cow_sharing`. Live metadata loads in the background
-  only for visible file previews. Imported snapshots never request it.
-- `Reason:` line and `Safe Reclaim:` breakdown note in the `i` Item Info modal explaining the
-  exact rule behind each `DeleteSafety` tier (shared with `classify_safety` via
-  `classify_safety_with_reason`), why multiply-linked files report `0 B` reclaimable, and that
-  directory `🟢 Safe` totals sum uniquely-linked `SAFE` payload bytes (excluding directory inode
-  blocks and hardlinks). `schema_version: 1` CLI output and `FileEntry` size (`128` B) are
-  unchanged.
-- Opt-in on-demand `b` / `B` Btrfs summary modal in the TUI querying subvolume qgroups and
-  filesystem-wide extent-tree accounting in a background thread (never run on startup or scan;
-  degrades explicitly on non-Btrfs, unprivileged, disabled-quota, or imported views).
-- Glob (`*`, `?`, `**`, `[...]`, `\x`) and ordered negation (`!PATTERN`, last match wins) support
-  for `--exclude`, preserving substring matching for plain patterns without glob metacharacters and
-  failing with exit code `2` on malformed globs. Parent directories matched by an exclude rule are
-  pruned immediately (matching `.gitignore` semantics: use `--exclude 'dir/*' --exclude '!dir/keep'`
-  to re-include descendants).
+- Save a scan with `--snapshot-save`. All roots share ten recent and weekly saves.
+  `--since 7d` compares the current scan with the newest matching snapshot at least a week
+  old and shows its actual age. Both commands keep their output and return `3` for partial
+  scans. Use `--diff-tui BEFORE AFTER` to browse changes between two exports. (#84)
+- Press `f` to find duplicate files or run `--dupes` for a read-only report. Matches are
+  verified with SHA-256. The default minimum size is 1 MiB, adjustable with `--min-size`.
+  Press `a` to select the extras. Changed copies require a rescan, and moving every copy
+  to Trash requires confirmation. Shared extents can reduce actual savings. (#82)
+- Press `U` to browse Trash in your home directory and on accessible local volumes.
+  Press `Enter` to restore an item without overwriting existing paths. Ghostdu flags
+  orphaned entries and name conflicts and asks before permanently removing an item. (#81)
+- Use `--stale-artifacts` or open System Janitor with `J` to find build and dependency
+  directories in idle projects. The default threshold is 90 days, adjustable with
+  `--stale-days`. Select stale items individually in Janitor. (#80)
+- Set scan defaults, exclusions and safety rules in `~/.config/ghostdu/config.toml`.
+  Use `--config FILE` to choose a file or `--no-config` to skip it. A `recheck` rule
+  protects matching paths and their descendants from unattended cleanup. A `safe` rule
+  cannot override system protection or expand unattended cleanup. (#80)
+- Press `i` to see why a path received its safety rating and which bytes count toward
+  safe reclaim. Press `v` in terminals at least 110 columns wide to preview file details
+  or the eight largest entries in a directory. (#79)
+- Press `e` or run `--types` to see space by file extension. Switch scope with `Tab` and
+  size mode with `A`. Older snapshots show entry counts when file kinds are unavailable.
+  The CLI returns `3` for a partial scan. (#79)
+- Enable `--mouse` to scroll, select a row or double-click to open a directory. Mouse
+  capture is off by default so terminal text selection still works. (#79)
+- Press `g`, then `3`, for a read-only breakdown of Podman storage, package caches,
+  systemd journal usage and Flatpak data. These checks run on demand. (#83)
+- Run `--check-usage PCT` to check one filesystem. Below the threshold it skips the scan
+  and returns `0`. An alert lists up to three cleanup candidates and returns `1`.
+  Errors return `2`. Add `--notify` for a desktop notification. (#83)
+- Press `b` to inspect Btrfs qgroups and shared extents on demand. Mounted snapshots also
+  appear in this view and in `--btrfs-snapshots`. Exclusive and shared sizes depend on
+  available quota data. A store's own size excludes nested snapshots. (#78, #84)
+- `--exclude` now accepts globs and ordered exceptions such as `--exclude '*.log'`
+  `--exclude '!keep.log'`. The last match wins. Plain patterns retain substring matching.
+  Excluded directories are pruned before child rules can apply. Invalid globs return `2`.
+  (#77)
 
 ### Fixed
 
-- Widened the 2-column Help modal (`?`) from 72 to 78 columns (matching the Btrfs modal) and
-  tightened shortcut copy so every row fits cleanly without clipping at `72×24`, `80×24`, and wider
-  terminals.
+- Help (`?`) now fits the shortcut descriptions at 72×24 and 80×24 without clipping. (#79)
+
+### Packaging
+
+- The Arch Linux `ghostdu-bin` recipe now supports aarch64 alongside x86_64. (#76)
 
 ---
 
