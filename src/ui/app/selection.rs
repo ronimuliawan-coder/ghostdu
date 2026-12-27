@@ -404,7 +404,7 @@ impl App {
         total_size: u64,
         action: ConfirmAction,
     ) {
-        let (has_system, has_recheck) = Self::action_safety_flags(&targets);
+        let (has_system, has_recheck) = self.action_safety_flags(&targets);
         if !has_system && !self.capture_confirmation(&targets) {
             return;
         }
@@ -412,7 +412,7 @@ impl App {
     }
 
     /// System/Recheck classification shared by every confirmation entry point.
-    pub(super) fn action_safety_flags(targets: &[PathBuf]) -> (bool, bool) {
+    pub(super) fn action_safety_flags(&self, targets: &[PathBuf]) -> (bool, bool) {
         let mut has_system = false;
         let mut has_recheck = false;
         for path in targets {
@@ -420,7 +420,14 @@ impl App {
             let safety = classify_safety(path, ghost);
             if safety == DeleteSafety::System {
                 has_system = true;
-            } else if safety == DeleteSafety::Recheck {
+            } else if safety != DeleteSafety::Safe
+                || (self.root_entry.contains_recheck()
+                    && self
+                        .find_entry(path)
+                        .is_some_and(FileEntry::contains_recheck))
+                || crate::config::match_custom_rule(path, safety, &self.config_rules)
+                    .is_some_and(|rule| rule.safety == DeleteSafety::Recheck)
+            {
                 has_recheck = true;
             }
         }

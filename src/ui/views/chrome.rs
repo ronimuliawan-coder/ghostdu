@@ -891,6 +891,75 @@ pub(super) fn render_footer(f: &mut Frame, app: &App, area: Rect) {
                 Style::default().fg(Color::Black).bg(Color::Green),
             ),
         ],
+        ActiveView::BtrfsModal => vec![
+            Span::styled(
+                " [b / q / Esc] Close Btrfs ",
+                Style::default().fg(Color::White).bg(Color::DarkGray),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                " [r] Refresh ",
+                Style::default().fg(Color::Black).bg(Color::Green),
+            ),
+        ],
+        ActiveView::TypesModal => vec![
+            Span::styled(
+                " [e / q / Esc] Close Types ",
+                Style::default().fg(Color::White).bg(Color::DarkGray),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                " [Tab] Scope ",
+                Style::default().fg(Color::Black).bg(Color::Cyan),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                " [A] Size Mode ",
+                Style::default().fg(Color::Black).bg(Color::Yellow),
+            ),
+        ],
+        ActiveView::TrashModal => vec![
+            Span::styled(
+                " [Enter/r] Restore ",
+                Style::default().fg(Color::Black).bg(Color::Green),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                " [d] Delete ",
+                Style::default().fg(Color::White).bg(Color::Red),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                " [R] Reload ",
+                Style::default().fg(Color::Black).bg(Color::Cyan),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                " [U/q/Esc] Close ",
+                Style::default().fg(Color::White).bg(Color::DarkGray),
+            ),
+        ],
+        ActiveView::DupesModal => vec![
+            Span::styled(
+                " [Space] Toggle ",
+                Style::default().fg(Color::Black).bg(Color::Cyan),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                " [a] Extras ",
+                Style::default().fg(Color::Black).bg(Color::Yellow),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                " [t/Enter] Trash ",
+                Style::default().fg(Color::Black).bg(Color::Green),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                " [f/q/Esc] Close ",
+                Style::default().fg(Color::White).bg(Color::DarkGray),
+            ),
+        ],
     };
 
     f.render_widget(Paragraph::new(Line::from(footer_spans)), area);

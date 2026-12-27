@@ -1,6 +1,6 @@
 [package]
 name = "ghostdu"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 # Minimum supported Rust version. Declared as the toolchain CI actually builds
 # and tests against (rust-toolchain.toml), not a guessed older floor: an MSRV
@@ -9,8 +9,8 @@ rust-version = "1.99.1"
 authors = ["Roni Muliawan <ronimuliawan@proton.me>"]
 license = "MIT"
 description = "Modern, native Linux disk usage & ghost file analyzer with wastebin support"
-repository = "https://github.com/ronimuliawan-coder/ghostdu"
-homepage = "https://github.com/ronimuliawan-coder/ghostdu"
+repository = "https://github.com/rons-codes/ghostdu"
+homepage = "https://github.com/rons-codes/ghostdu"
 readme = "README.md"
 keywords = ["disk-usage", "ncdu", "tui", "docker", "du"]
 categories = ["command-line-utilities"]

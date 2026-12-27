@@ -1,4 +1,5 @@
 use crate::fs::entry::{DeleteSafety, EntryName, FileEntry, PathCursor, ScannedTree};
+use crate::fs::exclude::ExcludeMatcher;
 use crate::ghost::{classify_path, classify_safety, is_virtual_fs_path};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use std::collections::{HashMap, HashSet};
@@ -23,21 +24,14 @@ pub struct ScanProgress {
     pub is_retrying: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScannerOptions {
     pub cross_mounts: bool,
-    /// Skip any scanned path containing one of these substrings.
+    /// Skip paths matching these patterns (plain substring, glob `*`/`?`/`**`/`[...]`, or `!` negation; last match wins).
     pub excludes: Vec<String>,
     /// Stop descending after N levels (1 = top level only). Totals cover scanned entries.
     pub max_depth: Option<usize>,
-}
-
-fn is_excluded(path: &Path, excludes: &[String]) -> bool {
-    if excludes.is_empty() {
-        return false;
-    }
-    let path_str = path.to_string_lossy();
-    excludes.iter().any(|p| path_str.contains(p))
 }
 
 /// Largest first, with a name tie-break so equal disk usage never inherits
@@ -105,6 +99,7 @@ fn build_file_entry(name: EntryName, path: &Path, meta: &fs::Metadata) -> FileEn
         ghost_kind,
         delete_safety,
     );
+    file_node.is_regular = Some(meta.is_file());
     let file_mtime = mtime_secs(meta);
     file_node.mtime_secs = file_mtime;
     file_node.own_mtime_secs = file_mtime;
@@ -296,6 +291,7 @@ struct RawDir {
 struct ParallelScanCtx<'a> {
     root_dev: u64,
     options: &'a ScannerOptions,
+    exclude_matcher: &'a ExcludeMatcher,
     mount_points: &'a HashSet<PathBuf>,
     seen_dirs: ShardedDirInodes,
     alias_collision: AtomicBool,
@@ -315,6 +311,7 @@ impl<'a> ParallelScanCtx<'a> {
         ScanDirCtx {
             root_dev: self.root_dev,
             options: self.options,
+            exclude_matcher: self.exclude_matcher,
             mount_points: self.mount_points,
             stop_signal: self.stop_signal,
             progress_tx: self.progress_tx,
@@ -329,6 +326,7 @@ impl<'a> ParallelScanCtx<'a> {
 struct ScanDirCtx<'a> {
     root_dev: u64,
     options: &'a ScannerOptions,
+    exclude_matcher: &'a ExcludeMatcher,
     mount_points: &'a HashSet<PathBuf>,
     stop_signal: &'a AtomicBool,
     progress_tx: &'a Option<Sender<ScanProgress>>,
@@ -407,7 +405,7 @@ fn scan_one_dir_with_hook(
         let saved = child_path.push_bytes(raw_name.as_os_str().as_encoded_bytes());
         let path = child_path.as_path();
         if !is_virtual_fs_path(path) {
-            if is_excluded(path, &ctx.options.excludes) {
+            if ctx.exclude_matcher.is_excluded(path) {
                 has_excluded = true;
             } else {
                 before_stat(&entry);
@@ -670,9 +668,46 @@ pub fn scan_subtree_with_options(
     stop_signal: Arc<AtomicBool>,
     options: ScannerOptions,
 ) -> Result<ScannedTree, String> {
+    scan_subtree(
+        root_path,
+        parent_root,
+        progress_tx,
+        stop_signal,
+        options,
+        None,
+    )
+}
+
+/// Apply the same literal store exclusion to saved and live growth scans.
+pub fn scan_growth(
+    root_path: &Path,
+    options: ScannerOptions,
+    store: &Path,
+) -> Result<ScannedTree, String> {
+    scan_subtree(
+        root_path,
+        None,
+        None,
+        Arc::new(AtomicBool::new(false)),
+        options,
+        Some(store),
+    )
+}
+
+fn scan_subtree(
+    root_path: &Path,
+    parent_root: Option<(&Path, u64)>,
+    progress_tx: Option<Sender<ScanProgress>>,
+    stop_signal: Arc<AtomicBool>,
+    options: ScannerOptions,
+    store: Option<&Path>,
+) -> Result<ScannedTree, String> {
     let canonical = root_path
         .canonicalize()
         .map_err(|e| format!("Cannot resolve path {:?}: {}", root_path, e))?;
+    if store.is_some_and(|dir| canonical.starts_with(dir)) {
+        return Err("Cannot scan the snapshot store as a growth target".into());
+    }
 
     let root_meta = fs::symlink_metadata(&canonical)
         .map_err(|e| format!("Cannot stat root path {:?}: {}", canonical, e))?;
@@ -707,6 +742,8 @@ pub fn scan_subtree_with_options(
         _ => (target_dev, false),
     };
 
+    let mut exclude_matcher = ExcludeMatcher::compile(&options.excludes)?;
+    exclude_matcher.skip_dir = store.map(Path::to_owned);
     let files_counter = AtomicU64::new(0);
     let bytes_counter = AtomicU64::new(0);
     let last_progress = Mutex::new(None);
@@ -717,6 +754,7 @@ pub fn scan_subtree_with_options(
         let ctx = ParallelScanCtx {
             root_dev,
             options: &options,
+            exclude_matcher: &exclude_matcher,
             mount_points: &mount_points,
             seen_dirs: ShardedDirInodes::new(root_dev, root_ino),
             alias_collision: AtomicBool::new(false),
@@ -903,6 +941,8 @@ pub(crate) fn rescan_entry(
     options: &ScannerOptions,
     base_depth: usize,
 ) -> std::io::Result<FileEntry> {
+    let exclude_matcher = ExcludeMatcher::compile(&options.excludes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let meta = fs::symlink_metadata(path)?;
     let name = entry_name_for_path(path);
     if !meta.is_dir() {
@@ -931,6 +971,7 @@ pub(crate) fn rescan_entry(
         let dir_ctx = ScanDirCtx {
             root_dev,
             options,
+            exclude_matcher: &exclude_matcher,
             mount_points: &mounts,
             stop_signal: &dummy_stop,
             progress_tx: &None,
@@ -995,7 +1036,7 @@ pub(crate) fn parse_mount_roots(mountinfo: &[u8]) -> HashMap<PathBuf, MountRoot>
 
 /// Decodes mountinfo octal escapes (`\040` -> space, etc.); unknown or
 /// truncated sequences stay literal so parsing never fails on odd kernels.
-fn decode_mount_path(field: &[u8]) -> PathBuf {
+pub(crate) fn decode_mount_path(field: &[u8]) -> PathBuf {
     let mut decoded = Vec::with_capacity(field.len());
     let mut i = 0;
     while i < field.len() {
@@ -1023,27 +1064,58 @@ fn decode_mount_path(field: &[u8]) -> PathBuf {
 /// Btrfs subvolume boundaries: mount path -> subvolume name, parsed from the
 /// `subvol=` super-option. Only `btrfs` filesystem lines are considered; all
 /// other lines (wrong fs type, missing option, malformed) are skipped.
-pub(crate) fn parse_btrfs_subvolumes(mountinfo: &[u8]) -> HashMap<PathBuf, String> {
-    let mut subvols = HashMap::new();
+pub fn parse_btrfs_subvolumes(mountinfo: &[u8]) -> HashMap<PathBuf, String> {
+    btrfs_mounts(mountinfo, None)
+        .into_iter()
+        .map(|(p, (name, _))| (p, name))
+        .collect()
+}
+
+/// Resolve the covering mount before restricting the inventory to its filesystem.
+/// Btrfs subvolumes can have distinct anonymous device numbers on the same source.
+pub(crate) fn btrfs_mounts(
+    mountinfo: &[u8],
+    target: Option<&Path>,
+) -> HashMap<PathBuf, (String, Option<u64>)> {
+    let mut rows = Vec::new();
+    let mut selected = None;
+    let mut depth = 0;
     for line in mountinfo.split(|&b| b == b'\n') {
         let fields: Vec<&[u8]> = line.split(|&b| b == b' ').collect();
         let Some(sep) = fields.iter().position(|f| *f == b"-") else {
             continue;
         };
-        // Layout: [..., mount point @4, ...] - fstype source super-options.
-        if fields.len() <= 4 || fields.len() < sep + 4 || fields[sep + 1] != b"btrfs" {
+        if sep <= 4 || fields.len() < sep + 4 {
             continue;
         }
-        let mount_point = decode_mount_path(fields[4]);
-        let name = fields[sep + 3]
-            .split(|&b| b == b',')
-            .find_map(|opt| opt.strip_prefix(b"subvol="))
-            .map(|name| String::from_utf8_lossy(name).into_owned());
-        if let Some(name) = name {
-            subvols.insert(mount_point, name);
+        let path = decode_mount_path(fields[4]);
+        let source = fields[sep + 2];
+        let btrfs = fields[sep + 1] == b"btrfs";
+        if target.is_some_and(|t| t.starts_with(&path)) && path.components().count() >= depth {
+            depth = path.components().count();
+            selected = btrfs.then_some(source);
+        }
+        if !btrfs {
+            continue;
+        }
+        let mut opts = fields[sep + 3].split(|&b| b == b',');
+        let id = opts
+            .clone()
+            .find_map(|opt| opt.strip_prefix(b"subvolid="))
+            .and_then(|id| std::str::from_utf8(id).ok()?.parse().ok());
+        if let Some(name) = opts.find_map(|opt| opt.strip_prefix(b"subvol=")) {
+            rows.push((
+                source,
+                path,
+                decode_mount_path(name).to_string_lossy().into_owned(),
+                id,
+            ));
         }
     }
-    subvols
+    rows.into_iter()
+        .filter(|(src, ..)| target.is_none() || selected == Some(*src))
+        .map(|(_, p, name, id)| (p, (name, id)))
+        .collect()
 }
 
 /// True when any mounted subvolume is itself a snapshot store (Snapper,
@@ -1051,20 +1123,19 @@ pub(crate) fn parse_btrfs_subvolumes(mountinfo: &[u8]) -> HashMap<PathBuf, Strin
 /// free 0 bytes while snapshots reference the extents. Matches exact path
 /// components of the subvolume name only, so unrelated paths merely
 /// containing those words (e.g. `snapper-notes`) never match.
+pub(crate) fn is_snapshot_subvol_name(name: &str) -> bool {
+    Path::new(name).iter().any(is_snapshot_store_component)
+}
+
+pub(crate) fn is_snapshot_store_component(part: &std::ffi::OsStr) -> bool {
+    matches!(
+        part.to_str(),
+        Some("@snapshots" | ".snapshots" | "snapshots" | "timeshift-btrfs")
+    )
+}
+
 pub(crate) fn has_snapshot_subvolumes(subvols: &HashMap<PathBuf, String>) -> bool {
-    use std::path::Component;
-    subvols.values().any(|name| {
-        Path::new(name).components().any(|component| {
-            matches!(
-                component,
-                Component::Normal(part)
-                    if matches!(
-                        part.to_str(),
-                        Some("@snapshots" | ".snapshots" | "snapshots" | "timeshift-btrfs")
-                    )
-            )
-        })
-    })
+    subvols.values().any(|name| is_snapshot_subvol_name(name))
 }
 
 #[cfg(test)]
@@ -1429,6 +1500,7 @@ mod coverage_tests {
         let root_meta = fs::symlink_metadata(dir.path()).unwrap();
         let mounts = HashSet::new();
         let options = ScannerOptions::default();
+        let exclude_matcher = ExcludeMatcher::default();
         let stop_sig = AtomicBool::new(false);
         let files_counter = AtomicU64::new(0);
         let bytes_counter = AtomicU64::new(0);
@@ -1436,6 +1508,7 @@ mod coverage_tests {
         let ctx = ScanDirCtx {
             root_dev: root_meta.dev(),
             options: &options,
+            exclude_matcher: &exclude_matcher,
             mount_points: &mounts,
             stop_signal: &stop_sig,
             progress_tx: &None,
@@ -1676,7 +1749,9 @@ mod race_tests {
             std::fs::write(big.join(format!("f{i}")), "x").unwrap();
         }
         let mid_stop = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = crossbeam_channel::unbounded();
+        // Rendezvous on the first progress event so a delayed receiver cannot
+        // let the entire scan finish with the cancellation still queued.
+        let (tx, rx) = crossbeam_channel::bounded(0);
         let stop_trigger = mid_stop.clone();
         let canceler = std::thread::spawn(move || {
             let _ = rx.recv();
@@ -1688,7 +1763,7 @@ mod race_tests {
         canceler.join().unwrap();
         assert!(!cancelled.is_complete);
 
-        // Excludes skip matching subtrees inside parallel scan, and serial rescan respects depth cap.
+        // Excludes skip matching subtrees inside parallel scan, and glob/negation rules apply in order.
         let excluded = scan_directory_with_options(
             dir.path(),
             None,
@@ -1704,6 +1779,37 @@ mod race_tests {
             .children
             .iter()
             .all(|c| c.name != "root_shared.bin"));
+
+        let glob_dir = tempfile::tempdir().unwrap();
+        fs::write(glob_dir.path().join("drop.log"), "x").unwrap();
+        fs::write(glob_dir.path().join("keep.log"), "x").unwrap();
+        let glob_scan = scan_directory_with_options(
+            glob_dir.path(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+            ScannerOptions {
+                excludes: vec!["*.log".to_string(), "!keep.log".to_string()],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .root;
+        assert!(glob_scan.children.iter().any(|c| c.name == "keep.log"));
+        assert!(glob_scan.children.iter().all(|c| c.name != "drop.log"));
+
+        let bad_file = glob_dir.path().join("keep.log");
+        let err = rescan_entry(
+            &bad_file,
+            fs::symlink_metadata(&bad_file).unwrap().dev(),
+            &mut HashSet::new(),
+            &ScannerOptions {
+                excludes: vec!["[bad".to_string()],
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 
         let dev = fs::symlink_metadata(&sub_a).unwrap().dev();
         let nested = sub_a.join("nested");
@@ -1788,6 +1894,7 @@ mod race_tests {
             cross_mounts: true,
             ..Default::default()
         };
+        let exclude_matcher = ExcludeMatcher::default();
         let mounts = HashSet::new();
         let files_counter = AtomicU64::new(0);
         let bytes_counter = AtomicU64::new(0);
@@ -1799,6 +1906,7 @@ mod race_tests {
         let ctx = ParallelScanCtx {
             root_dev: root_meta.dev(),
             options: &options,
+            exclude_matcher: &exclude_matcher,
             mount_points: &mounts,
             seen_dirs: ShardedDirInodes::new(root_meta.dev(), root_meta.ino()),
             alias_collision: AtomicBool::new(false),

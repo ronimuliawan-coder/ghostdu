@@ -408,18 +408,82 @@ pub fn has_target_build_marker(path: &Path) -> bool {
     })
 }
 
-/// Classifies a path and its ghost kind into a Deletion Safety Tier:
-/// - Safe: Caches, trash, crash dumps, verified log locations, marker-backed build caches
-/// - Recheck: Dependencies, models, ISOs, VM disks, snapshots, unverified `target/` or `*.log`, backups/temp files
-/// - UserData: Documents, source code, personal files, configuration (permanent loss)
-/// - System: Critical OS roots and directories (/usr, /etc, /boot, /bin, etc. — deletion blocked)
-pub fn classify_safety(path: &Path, ghost: GhostKind) -> DeleteSafety {
+/// Machine-distinguishable reason explaining why `classify_safety` assigned a
+/// particular `DeleteSafety` tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SafetyReason {
+    CriticalSystemPath,
+    HomeCacheRoot,
+    UnmarkedTargetDir,
+    MarkedTargetDir,
+    Trash,
+    BuildCache,
+    PackageCache,
+    BrowserCache,
+    CoreDump,
+    DeletedOpen,
+    SteamShaderCache,
+    GameCompatData,
+    VarLogRoot,
+    UnscopedLogPath,
+    KnownLogLocation,
+    RecheckGhostCategory,
+    SystemTempMount,
+    TempOrBackupFile,
+    PersonalOrDefault,
+}
+
+impl SafetyReason {
+    /// Short single-line explanation displayed in the Item Info modal.
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::CriticalSystemPath => "critical OS path (deletion blocked)",
+            Self::HomeCacheRoot => "home .cache root (contains mixed app data)",
+            Self::UnmarkedTargetDir => "bare target/ lacks build marker or CACHEDIR.TAG",
+            Self::MarkedTargetDir => "target/ backed by build marker or CACHEDIR.TAG",
+            Self::Trash => "FreeDesktop Trash / Wastebin",
+            Self::BuildCache => "recognized build or compiler cache",
+            Self::PackageCache => "package manager download cache",
+            Self::BrowserCache => "regenerable browser or app cache",
+            Self::CoreDump => "crash dump or coredump file",
+            Self::DeletedOpen => "unlinked file held open by a process",
+            Self::SteamShaderCache => "Steam shader cache (regenerates)",
+            Self::GameCompatData => "game compatdata or Wine prefix (may hold saves)",
+            Self::VarLogRoot => "/var/log container (inspect entries individually)",
+            Self::UnscopedLogPath => "log file/dir outside known log locations",
+            Self::KnownLogLocation => "log in /var/log, .local/state/log(s), or .npm/_logs",
+            Self::RecheckGhostCategory => "deps, model, VM/ISO, snapshot, app, or container data",
+            Self::SystemTempMount => "protected /tmp or /var/tmp mount root",
+            Self::TempOrBackupFile => "temp, swap, or editor backup file",
+            Self::PersonalOrDefault => "personal data, source code, or config",
+        }
+    }
+}
+
+/// Classifies a path and its ghost kind into a Deletion Safety Tier together
+/// with the exact `SafetyReason` that fired, so callers and UI explanations
+/// share one source of truth.
+pub fn classify_safety_with_reason(path: &Path, ghost: GhostKind) -> (DeleteSafety, SafetyReason) {
+    classify_with_directory_check(path, ghost, true)
+}
+
+/// A scanned leaf cannot be a marked target directory. In particular, explaining
+/// an imported file must never probe a similarly named directory on this host.
+pub(crate) fn file_safety_reason(path: &Path, ghost: GhostKind) -> SafetyReason {
+    classify_with_directory_check(path, ghost, false).1
+}
+
+fn classify_with_directory_check(
+    path: &Path,
+    ghost: GhostKind,
+    check_directory: bool,
+) -> (DeleteSafety, SafetyReason) {
     let p = path.as_os_str().as_encoded_bytes();
 
     // 1. Critical System Directories & contents under critical system roots (audit H1, M5).
     // /run and /dev prefixes are omitted so deleted-open cleanup under /dev/shm stays reachable.
     if is_critical_system_bytes(p) {
-        return DeleteSafety::System;
+        return (DeleteSafety::System, SafetyReason::CriticalSystemPath);
     }
 
     // The home cache root carries the CACHE badge, but sweeping the whole
@@ -428,42 +492,45 @@ pub fn classify_safety(path: &Path, ghost: GhostKind) -> DeleteSafety {
     // Recheck, like the /var/log container, while well-known units beneath
     // it stay Safe (review round 5, Qodo finding c0643b8e).
     if ghost == GhostKind::BuildCache && is_home_cache_root(path) {
-        return DeleteSafety::Recheck;
+        return (DeleteSafety::Recheck, SafetyReason::HomeCacheRoot);
     }
 
     // Bare `target/` directories lacking a build-tool or cache marker stay
     // visible as BuildCache but require Recheck so user folders named `target`
     // never enter Safe filters, Janitor, or unattended cleanup plans.
-    if ghost == GhostKind::BuildCache
-        && path.file_name() == Some(std::ffi::OsStr::new("target"))
-        && !has_target_build_marker(path)
-    {
-        return DeleteSafety::Recheck;
+    if ghost == GhostKind::BuildCache && path.file_name() == Some(std::ffi::OsStr::new("target")) {
+        return if check_directory && has_target_build_marker(path) {
+            (DeleteSafety::Safe, SafetyReason::MarkedTargetDir)
+        } else {
+            (DeleteSafety::Recheck, SafetyReason::UnmarkedTargetDir)
+        };
     }
 
     // 2. Safe to remove (Caches, Trashes, Crash Dumps, verified Logs, Ephemeral Caches)
     match ghost {
-        GhostKind::Trash
-        | GhostKind::BuildCache
-        | GhostKind::PackageCache
-        | GhostKind::BrowserCache
-        | GhostKind::CoreDump
-        | GhostKind::DeletedOpen => return DeleteSafety::Safe,
+        GhostKind::Trash => return (DeleteSafety::Safe, SafetyReason::Trash),
+        GhostKind::BuildCache => return (DeleteSafety::Safe, SafetyReason::BuildCache),
+        GhostKind::PackageCache => return (DeleteSafety::Safe, SafetyReason::PackageCache),
+        GhostKind::BrowserCache => return (DeleteSafety::Safe, SafetyReason::BrowserCache),
+        GhostKind::CoreDump => return (DeleteSafety::Safe, SafetyReason::CoreDump),
+        GhostKind::DeletedOpen => return (DeleteSafety::Safe, SafetyReason::DeletedOpen),
         // Steam shadercache is 100% safe to remove; compatdata / wine prefixes contain saves so recheck.
         GhostKind::GamingCompat => {
             return if p.windows(12).any(|w| w == b"/shadercache") {
-                DeleteSafety::Safe
+                (DeleteSafety::Safe, SafetyReason::SteamShaderCache)
             } else {
-                DeleteSafety::Recheck
+                (DeleteSafety::Recheck, SafetyReason::GameCompatData)
             };
         }
         // Only logs inside recognized log locations are Safe; `/var/log` itself
         // and name-only `*.log` files elsewhere require Recheck.
         GhostKind::LogFiles => {
-            return if p == b"/var/log" || p == b"/var/log/" || !is_known_log_path(path) {
-                DeleteSafety::Recheck
+            return if p == b"/var/log" || p == b"/var/log/" {
+                (DeleteSafety::Recheck, SafetyReason::VarLogRoot)
+            } else if !is_known_log_path(path) {
+                (DeleteSafety::Recheck, SafetyReason::UnscopedLogPath)
             } else {
-                DeleteSafety::Safe
+                (DeleteSafety::Safe, SafetyReason::KnownLogLocation)
             };
         }
         // Dependencies, AI weights, ISOs, Snapshots, Flatpak/Snap app data, Docker volumes require recheck.
@@ -478,13 +545,15 @@ pub fn classify_safety(path: &Path, ghost: GhostKind) -> DeleteSafety {
         | GhostKind::DockerVolume
         | GhostKind::DockerContainer
         | GhostKind::DockerUser
-        | GhostKind::PodmanUser => return DeleteSafety::Recheck,
+        | GhostKind::PodmanUser => {
+            return (DeleteSafety::Recheck, SafetyReason::RecheckGhostCategory);
+        }
         GhostKind::None => {}
     }
 
     // Root temp mount points are protected system directories
     if p == b"/tmp" || p == b"/var/tmp" {
-        return DeleteSafety::System;
+        return (DeleteSafety::System, SafetyReason::SystemTempMount);
     }
 
     // Ephemeral temporary files and editor backup/swap files require recheck before bulk removal
@@ -496,11 +565,20 @@ pub fn classify_safety(path: &Path, ghost: GhostKind) -> DeleteSafety {
         || file_name.ends_with("~")
         || file_name.starts_with(".#")
     {
-        return DeleteSafety::Recheck;
+        return (DeleteSafety::Recheck, SafetyReason::TempOrBackupFile);
     }
 
     // Default to UserData
-    DeleteSafety::UserData
+    (DeleteSafety::UserData, SafetyReason::PersonalOrDefault)
+}
+
+/// Classifies a path and its ghost kind into a Deletion Safety Tier:
+/// - Safe: Caches, trash, crash dumps, verified log locations, marker-backed build caches
+/// - Recheck: Dependencies, models, ISOs, VM disks, snapshots, unverified `target/` or `*.log`, backups/temp files
+/// - UserData: Documents, source code, personal files, configuration (permanent loss)
+/// - System: Critical OS roots and directories (/usr, /etc, /boot, /bin, etc. — deletion blocked)
+pub fn classify_safety(path: &Path, ghost: GhostKind) -> DeleteSafety {
+    classify_safety_with_reason(path, ghost).0
 }
 
 /// Returns true if a given path is an inherently virtual/pseudo Linux filesystem
@@ -1324,5 +1402,145 @@ mod tests {
             DeleteSafety::UserData
         );
         assert!(!is_virtual_fs_path(Path::new("rel/proc")));
+    }
+
+    #[test]
+    fn classify_safety_with_reason_explains_every_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let marked = dir.path().join("proj/target");
+        std::fs::create_dir_all(&marked).unwrap();
+        std::fs::write(dir.path().join("proj/Cargo.toml"), "[package]\n").unwrap();
+        let bare = dir.path().join("notes/target");
+        std::fs::create_dir_all(&bare).unwrap();
+
+        let cases = [
+            (
+                Path::new("/etc/hosts"),
+                GhostKind::None,
+                DeleteSafety::System,
+                SafetyReason::CriticalSystemPath,
+            ),
+            (
+                Path::new("/home/ron/.cache"),
+                GhostKind::BuildCache,
+                DeleteSafety::Recheck,
+                SafetyReason::HomeCacheRoot,
+            ),
+            (
+                bare.as_path(),
+                GhostKind::BuildCache,
+                DeleteSafety::Recheck,
+                SafetyReason::UnmarkedTargetDir,
+            ),
+            (
+                marked.as_path(),
+                GhostKind::BuildCache,
+                DeleteSafety::Safe,
+                SafetyReason::MarkedTargetDir,
+            ),
+            (
+                Path::new("/home/ron/.local/share/Trash/files/a"),
+                GhostKind::Trash,
+                DeleteSafety::Safe,
+                SafetyReason::Trash,
+            ),
+            (
+                Path::new("/home/ron/.cache/pip"),
+                GhostKind::BuildCache,
+                DeleteSafety::Safe,
+                SafetyReason::BuildCache,
+            ),
+            (
+                Path::new("/var/cache/pacman/pkg"),
+                GhostKind::PackageCache,
+                DeleteSafety::Safe,
+                SafetyReason::PackageCache,
+            ),
+            (
+                Path::new("/home/ron/.cache/google-chrome"),
+                GhostKind::BrowserCache,
+                DeleteSafety::Safe,
+                SafetyReason::BrowserCache,
+            ),
+            (
+                Path::new("/var/lib/systemd/coredump/a"),
+                GhostKind::CoreDump,
+                DeleteSafety::Safe,
+                SafetyReason::CoreDump,
+            ),
+            (
+                Path::new("/dev/shm/deleted"),
+                GhostKind::DeletedOpen,
+                DeleteSafety::Safe,
+                SafetyReason::DeletedOpen,
+            ),
+            (
+                Path::new("/home/ron/.steam/steamapps/shadercache"),
+                GhostKind::GamingCompat,
+                DeleteSafety::Safe,
+                SafetyReason::SteamShaderCache,
+            ),
+            (
+                Path::new("/home/ron/.wine"),
+                GhostKind::GamingCompat,
+                DeleteSafety::Recheck,
+                SafetyReason::GameCompatData,
+            ),
+            (
+                Path::new("/var/log"),
+                GhostKind::LogFiles,
+                DeleteSafety::Recheck,
+                SafetyReason::VarLogRoot,
+            ),
+            (
+                Path::new("/home/ron/notes/app.log"),
+                GhostKind::LogFiles,
+                DeleteSafety::Recheck,
+                SafetyReason::UnscopedLogPath,
+            ),
+            (
+                Path::new("/var/log/pacman.log"),
+                GhostKind::LogFiles,
+                DeleteSafety::Safe,
+                SafetyReason::KnownLogLocation,
+            ),
+            (
+                Path::new("/home/ron/app/node_modules"),
+                GhostKind::DependencyTree,
+                DeleteSafety::Recheck,
+                SafetyReason::RecheckGhostCategory,
+            ),
+            (
+                Path::new("/tmp"),
+                GhostKind::None,
+                DeleteSafety::System,
+                SafetyReason::SystemTempMount,
+            ),
+            (
+                Path::new("/home/ron/draft.bak"),
+                GhostKind::None,
+                DeleteSafety::Recheck,
+                SafetyReason::TempOrBackupFile,
+            ),
+            (
+                Path::new("/home/ron/notes.md"),
+                GhostKind::None,
+                DeleteSafety::UserData,
+                SafetyReason::PersonalOrDefault,
+            ),
+        ];
+
+        for (path, ghost, expected_safety, expected_reason) in cases {
+            let (safety, reason) = classify_safety_with_reason(path, ghost);
+            assert_eq!(safety, expected_safety, "{}", path.display());
+            assert_eq!(reason, expected_reason, "{}", path.display());
+            assert!(!reason.summary().is_empty(), "{}", path.display());
+            assert!(
+                reason.summary().chars().count() <= 62,
+                "reason summary too wide ({}): {}",
+                reason.summary().chars().count(),
+                reason.summary()
+            );
+        }
     }
 }

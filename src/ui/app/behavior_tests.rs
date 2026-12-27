@@ -266,9 +266,9 @@ mod prompt_branch_tests {
         assert_ne!(app.active_view, ActiveView::ConfirmModal);
         app.safe_only_filter = false;
         // Safety flags route through the shared gate (pure path logic).
-        let (system, _) = App::action_safety_flags(&[PathBuf::from("/etc/hostname")]);
+        let (system, _) = app.action_safety_flags(&[PathBuf::from("/etc/hostname")]);
         assert!(system);
-        let (_, recheck) = App::action_safety_flags(&[PathBuf::from("/proj/node_modules/pkg")]);
+        let (_, recheck) = app.action_safety_flags(&[PathBuf::from("/proj/node_modules/pkg")]);
         assert!(recheck);
         app.cancel_modal();
     }

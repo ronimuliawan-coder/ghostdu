@@ -404,7 +404,84 @@ pub enum EventResult {
     Subshell(PathBuf),
 }
 
+pub const DOUBLE_CLICK_WINDOW: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Maps terminal cell `(col, row)` inside `rect` (the rendered data-row area,
+/// excluding borders and header) to a visible row index, or `None` outside bounds.
+pub fn hit_test_table_row(
+    rect: ratatui::layout::Rect,
+    scroll_offset: usize,
+    total_items: usize,
+    col: u16,
+    row: u16,
+) -> Option<usize> {
+    if col < rect.x
+        || col >= rect.x.saturating_add(rect.width)
+        || row < rect.y
+        || row >= rect.y.saturating_add(rect.height)
+    {
+        return None;
+    }
+    let idx = scroll_offset.saturating_add((row - rect.y) as usize);
+    (idx < total_items).then_some(idx)
+}
+
+/// Safe opt-in mouse handler: wheel scrolls cursor, single left-click selects a
+/// row, and double left-click on a directory enters it. Destructive actions are
+/// never triggered by mouse clicks. Returns `true` when state changed.
+pub fn handle_mouse_event(app: &mut App, mouse: crossterm::event::MouseEvent) -> bool {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    if app.active_view != ActiveView::Filesystem {
+        return false;
+    }
+    if !matches!(
+        mouse.kind,
+        MouseEventKind::Down(MouseButton::Left)
+            | MouseEventKind::Up(MouseButton::Left)
+            | MouseEventKind::Moved
+    ) {
+        app.last_click = None;
+    }
+    match mouse.kind {
+        MouseEventKind::ScrollDown => {
+            app.cursor_down();
+            true
+        }
+        MouseEventKind::ScrollUp => {
+            app.cursor_up();
+            true
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            let total = app.visible_children().len();
+            let Some(idx) = hit_test_table_row(
+                app.last_table_rect.get(),
+                app.scroll_offset.get(),
+                total,
+                mouse.column,
+                mouse.row,
+            ) else {
+                app.last_click = None;
+                return false;
+            };
+            let is_double = app
+                .last_click
+                .is_some_and(|(prev, at)| prev == idx && at.elapsed() <= DOUBLE_CLICK_WINDOW);
+            if is_double {
+                app.last_click = None;
+                app.cursor_index = idx;
+                app.enter_selected();
+            } else {
+                app.cursor_index = idx;
+                app.last_click = Some((idx, std::time::Instant::now()));
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 pub fn handle_key_event(app: &mut App, key: KeyEvent) -> EventResult {
+    app.last_click = None;
     // Global interrupt: Ctrl+C always quits
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return EventResult::Exit;
@@ -414,6 +491,10 @@ pub fn handle_key_event(app: &mut App, key: KeyEvent) -> EventResult {
         ActiveView::ConfirmModal => handle_confirm_keys(app, key),
         ActiveView::HelpModal => handle_help_keys(app, key),
         ActiveView::ItemInfoModal => handle_item_info_keys(app, key),
+        ActiveView::BtrfsModal => handle_btrfs_keys(app, key),
+        ActiveView::TypesModal => handle_types_keys(app, key),
+        ActiveView::TrashModal => handle_trash_keys(app, key),
+        ActiveView::DupesModal => handle_dupes_keys(app, key),
         ActiveView::GhostInspector => handle_ghost_keys(app, key),
         ActiveView::TopFiles => handle_top_files_keys(app, key),
         ActiveView::Janitor => handle_janitor_keys(app, key),
@@ -538,17 +619,139 @@ fn handle_item_info_keys(app: &mut App, key: KeyEvent) -> EventResult {
     EventResult::Continue
 }
 
+fn handle_btrfs_keys(app: &mut App, key: KeyEvent) -> EventResult {
+    match key.code {
+        KeyCode::Char('r') | KeyCode::Char('R') => {
+            app.refresh_btrfs_summary();
+            app.set_status("Refreshing Btrfs summary");
+        }
+        KeyCode::Char('b')
+        | KeyCode::Char('B')
+        | KeyCode::Char('q')
+        | KeyCode::Esc
+        | KeyCode::Enter => {
+            app.active_view = app.previous_view;
+        }
+        _ => {}
+    }
+    EventResult::Continue
+}
+
+fn handle_types_keys(app: &mut App, key: KeyEvent) -> EventResult {
+    match key.code {
+        KeyCode::Tab => {
+            app.types_scope_global = !app.types_scope_global;
+        }
+        KeyCode::Char('a') | KeyCode::Char('A') => {
+            app.apparent_size = !app.apparent_size;
+        }
+        KeyCode::Char('e')
+        | KeyCode::Char('E')
+        | KeyCode::Char('q')
+        | KeyCode::Esc
+        | KeyCode::Enter => {
+            app.close_types_modal();
+        }
+        _ => {}
+    }
+    EventResult::Continue
+}
+
+fn handle_dupes_keys(app: &mut App, key: KeyEvent) -> EventResult {
+    if app.dupes_loading && !matches!(key.code, KeyCode::Char('f' | 'q') | KeyCode::Esc) {
+        return EventResult::Continue;
+    }
+    if app.dupes_confirm_all {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => app.dupes_trash_selected(true),
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                app.dupes_confirm_all = false;
+            }
+            _ => {}
+        }
+        return EventResult::Continue;
+    }
+    match key.code {
+        KeyCode::Down | KeyCode::Char('j') => {
+            let len = app.dupes_flat_rows().len();
+            if app.dupes_cursor + 1 < len {
+                app.dupes_cursor += 1;
+            }
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.dupes_cursor = app.dupes_cursor.saturating_sub(1);
+        }
+        KeyCode::Char(' ') => app.dupes_toggle_current(),
+        KeyCode::Char('a') => app.dupes_select_extras(),
+        KeyCode::Char('t') | KeyCode::Char('w') | KeyCode::Enter => {
+            app.dupes_trash_selected(false);
+        }
+        KeyCode::Char('r') | KeyCode::Char('R') => app.start_dupes_scan(),
+        KeyCode::Char('f') | KeyCode::Char('q') | KeyCode::Esc => {
+            app.cancel_dupes_scan();
+            app.active_view = app.previous_view;
+        }
+        _ => {}
+    }
+    EventResult::Continue
+}
+
+fn handle_trash_keys(app: &mut App, key: KeyEvent) -> EventResult {
+    if app.trash_confirm_delete {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => app.purge_selected_trash(),
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                app.trash_confirm_delete = false;
+            }
+            _ => {}
+        }
+        return EventResult::Continue;
+    }
+    match key.code {
+        KeyCode::Down | KeyCode::Char('j') => {
+            if app.trash_cursor + 1 < app.trash_entries.len() {
+                app.trash_cursor += 1;
+            }
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.trash_cursor = app.trash_cursor.saturating_sub(1);
+        }
+        KeyCode::Enter | KeyCode::Char('r') => app.restore_selected_trash(),
+        KeyCode::Char('d') | KeyCode::Char('D') if !app.trash_entries.is_empty() => {
+            app.trash_confirm_delete = true;
+        }
+        KeyCode::Char('R') => app.refresh_trash_entries(),
+        KeyCode::Char('U') | KeyCode::Char('q') | KeyCode::Esc => {
+            app.active_view = app.previous_view;
+        }
+        _ => {}
+    }
+    EventResult::Continue
+}
+
 fn handle_ghost_keys(app: &mut App, key: KeyEvent) -> EventResult {
     match key.code {
         KeyCode::Tab | KeyCode::Char('g') | KeyCode::Esc => {
             app.active_view = ActiveView::Filesystem;
         }
-        KeyCode::Char('1') | KeyCode::Left => {
+        KeyCode::Char('1') => {
             app.ghost_tab_index = 0;
             app.ghost_cursor_index = 0;
         }
-        KeyCode::Char('2') | KeyCode::Right => {
+        KeyCode::Char('2') => {
             app.ghost_tab_index = 1;
+            app.ghost_cursor_index = 0;
+        }
+        KeyCode::Char('3') => {
+            app.ghost_tab_index = 2;
+            app.ghost_cursor_index = 0;
+        }
+        KeyCode::Left => {
+            app.ghost_tab_index = app.ghost_tab_index.saturating_sub(1);
+            app.ghost_cursor_index = 0;
+        }
+        KeyCode::Right => {
+            app.ghost_tab_index = (app.ghost_tab_index + 1).min(2);
             app.ghost_cursor_index = 0;
         }
         KeyCode::Char('j') | KeyCode::Down => {
@@ -588,6 +791,7 @@ fn handle_ghost_keys(app: &mut App, key: KeyEvent) -> EventResult {
                 }
             }
         }
+        KeyCode::Char('r') | KeyCode::F(5) if app.ghost_tab_index == 2 => app.start_hog_scan(),
         KeyCode::Char('r') | KeyCode::F(5) => return EventResult::RefreshRequested,
         KeyCode::Char('q') => {
             app.active_view = ActiveView::Filesystem;
@@ -597,6 +801,12 @@ fn handle_ghost_keys(app: &mut App, key: KeyEvent) -> EventResult {
             app.active_view = ActiveView::HelpModal;
         }
         _ => {}
+    }
+    if app.ghost_tab_index == 2
+        && app.hidden_hogs.is_empty()
+        && matches!(key.code, KeyCode::Char('3') | KeyCode::Right)
+    {
+        app.start_hog_scan();
     }
     EventResult::Continue
 }
@@ -826,6 +1036,26 @@ fn handle_filesystem_keys(app: &mut App, key: KeyEvent) -> EventResult {
         // Utilities
         KeyCode::Char('i') | KeyCode::Char('I') => {
             app.open_item_info();
+            EventResult::Continue
+        }
+        KeyCode::Char('b') | KeyCode::Char('B') => {
+            app.open_btrfs_summary();
+            EventResult::Continue
+        }
+        KeyCode::Char('v') | KeyCode::Char('V') => {
+            app.toggle_preview();
+            EventResult::Continue
+        }
+        KeyCode::Char('e') | KeyCode::Char('E') => {
+            app.open_types_modal();
+            EventResult::Continue
+        }
+        KeyCode::Char('U') => {
+            app.open_trash_modal();
+            EventResult::Continue
+        }
+        KeyCode::Char('f') => {
+            app.open_dupes_modal();
             EventResult::Continue
         }
         KeyCode::Char('T') => {
@@ -1447,6 +1677,9 @@ mod key_view_tests {
         ));
         app.active_view = ActiveView::GhostInspector;
         for code in [
+            KeyCode::Char('1'),
+            KeyCode::Char('2'),
+            KeyCode::Char('3'),
             KeyCode::Char('1'),
             KeyCode::Char('2'),
             KeyCode::Left,
@@ -2289,5 +2522,28 @@ mod key_jump_tests {
         }
         assert!(fx.app.current_status().unwrap_or("").starts_with("Copied:"));
         assert!(fallback_marker.exists());
+    }
+
+    #[test]
+    fn btrfs_modal_key_flow() {
+        use crate::fs::entry::{DeleteSafety, FileEntry, GhostKind};
+        let dir = tempfile::tempdir().unwrap();
+        let root = FileEntry::new_dir("root", 1, 1, GhostKind::None, DeleteSafety::UserData);
+        let mut app = App::new(dir.path().to_path_buf(), root);
+        app.imported = true;
+
+        handle_key_event(&mut app, key(KeyCode::Char('b')));
+        assert_eq!(app.active_view, ActiveView::BtrfsModal);
+        handle_key_event(&mut app, key(KeyCode::Char('r')));
+        assert_eq!(app.current_status(), Some("Refreshing Btrfs summary"));
+        handle_key_event(&mut app, key(KeyCode::Char('x')));
+        assert_eq!(app.active_view, ActiveView::BtrfsModal);
+        handle_key_event(&mut app, key(KeyCode::Esc));
+        assert_eq!(app.active_view, ActiveView::Filesystem);
+
+        handle_key_event(&mut app, key(KeyCode::Char('B')));
+        assert_eq!(app.active_view, ActiveView::BtrfsModal);
+        handle_key_event(&mut app, key(KeyCode::Char('q')));
+        assert_eq!(app.active_view, ActiveView::Filesystem);
     }
 }

@@ -14,6 +14,25 @@ mod refresh_lookup_tests {
     }
 
     #[test]
+    fn duplicate_progress_redraws_only_for_new_samples_or_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = scanned(dir.path());
+        let mut app = App::new(tree.root_path, tree.root);
+        app.dupes_loading = true;
+        assert!(!app.poll_dupes());
+        app.dupes_latest.lock().unwrap().hashed = 2;
+        assert!(app.poll_dupes());
+        app.dupes_latest.lock().unwrap().full_total = 1048576;
+        assert!(app.poll_dupes());
+        for bytes in [65536, 131072] {
+            app.dupes_latest.lock().unwrap().full_bytes = bytes;
+            assert!(app.poll_dupes());
+            assert_eq!(app.dupes_progress.full_bytes, bytes);
+            assert!(!app.poll_dupes());
+        }
+    }
+
+    #[test]
     fn refresh_all_covers_root_subtree_and_modal() {
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("sub");
@@ -881,4 +900,160 @@ mod imported_snapshot_tests {
         fresh.children.push(entry);
         fresh
     }
+
+    #[test]
+    fn btrfs_summary_handles_imported_loading_and_stale_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let mut root = FileEntry::new_dir(
+            "root",
+            1,
+            1,
+            crate::fs::entry::GhostKind::None,
+            DeleteSafety::UserData,
+        );
+        root.children.push(FileEntry::new_dir(
+            "sub",
+            1,
+            2,
+            crate::fs::entry::GhostKind::None,
+            DeleteSafety::UserData,
+        ));
+        let mut app = App::new(dir.path().to_path_buf(), root);
+
+        app.imported = true;
+        app.open_btrfs_summary();
+        assert_eq!(app.active_view, ActiveView::BtrfsModal);
+        assert!(app
+            .btrfs_summary
+            .as_ref()
+            .and_then(|s| s.note.as_deref())
+            .unwrap_or("")
+            .contains("Imported snapshot"));
+
+        app.imported = false;
+        // Pre-mark in-flight so no real background thread races poll_btrfs under ptrace.
+        app.btrfs_in_flight.store(true, Ordering::Release);
+        app.refresh_btrfs_summary();
+        assert_eq!(app.current_status(), Some("Btrfs query already running"));
+        app.btrfs_in_flight.store(false, Ordering::Release);
+        app.btrfs_seq = app.btrfs_seq.wrapping_add(1);
+        app.btrfs_summary = Some(BtrfsSummary::loading(dir.path().to_path_buf()));
+        let stale_seq = app.btrfs_seq.wrapping_sub(1);
+        let cur_seq = app.btrfs_seq;
+        app.btrfs_tx
+            .send((
+                stale_seq,
+                BtrfsSummary::from_results(
+                    dir.path().to_path_buf(),
+                    Err("stale".to_string()),
+                    Err("stale".to_string()),
+                ),
+            ))
+            .unwrap();
+        assert!(!app.poll_btrfs());
+        assert!(app.btrfs_summary.as_ref().unwrap().loading);
+
+        app.btrfs_tx
+            .send((
+                cur_seq,
+                BtrfsSummary::from_results(
+                    sub.clone(),
+                    Err("perm".to_string()),
+                    Err("perm".to_string()),
+                ),
+            ))
+            .unwrap();
+        assert!(app.poll_btrfs());
+        assert!(!app.btrfs_summary.as_ref().unwrap().loading);
+        assert_eq!(app.btrfs_summary.as_ref().unwrap().target, sub);
+        // Also cover the live spawn arm cleanly (non-blocking).
+        app.refresh_btrfs_summary();
+        assert!(app.btrfs_summary.as_ref().unwrap().loading);
+    }
+}
+
+#[test]
+fn preview_rejects_stale_results_and_handles_a_disconnected_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    std::fs::write(&first, "a").unwrap();
+    std::fs::write(&second, "b").unwrap();
+    let tree =
+        crate::fs::scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+    let mut app = App::new(tree.root_path, tree.root);
+    app.show_preview = true;
+    let key = PreviewKey {
+        path: first.clone(),
+        cow: false,
+        tree_epoch: app.tree_epoch,
+    };
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    *app.preview.get_mut() = PreviewState::Loading(key.clone(), rx);
+    assert!(!app.poll_preview());
+    assert_eq!(
+        app.preview_file_info(&second).unwrap_err(),
+        "Loading metadata…"
+    );
+    tx.send(preview_metadata(&first, false)).unwrap();
+    assert!(app.poll_preview());
+    // A delayed result for the old path must not appear on the new row.
+    assert_eq!(
+        app.preview_file_info(&second).unwrap_err(),
+        "Loading metadata…"
+    );
+    app.root_entry_mut().is_complete = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !app.poll_preview() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(matches!(app.preview.get_mut(), PreviewState::Idle));
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    *app.preview.get_mut() = PreviewState::Loading(
+        PreviewKey {
+            tree_epoch: app.tree_epoch,
+            ..key
+        },
+        rx,
+    );
+    drop(tx);
+    assert!(app.poll_preview());
+    assert_eq!(
+        app.preview_file_info(&first).unwrap_err(),
+        "Unavailable on disk"
+    );
+}
+
+#[test]
+fn trash_reloads_coalesce_and_remain_closable_during_slow_io() {
+    use crate::ui::events::handle_key_event;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let dir = tempfile::tempdir().unwrap();
+    let root = FileEntry::new_dir(
+        "root",
+        0,
+        0,
+        crate::fs::entry::GhostKind::None,
+        DeleteSafety::UserData,
+    );
+    let mut app = App::new(dir.path(), root);
+    assert!(!app.poll_trash());
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    app.trash_rx = Some(rx);
+    app.open_trash_modal();
+    app.refresh_trash_entries();
+    assert!(!app.poll_trash());
+    handle_key_event(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.active_view, ActiveView::Filesystem);
+    app.open_trash_modal();
+    drop(tx);
+    assert!(app.poll_trash());
+    assert!(!app.trash_loading() && app.trash_incomplete);
+    assert!(app
+        .current_status()
+        .unwrap()
+        .contains("Trash listing failed"));
 }

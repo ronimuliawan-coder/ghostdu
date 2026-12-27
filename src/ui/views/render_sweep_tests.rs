@@ -568,6 +568,7 @@ fn confirm_modals() {
     app.cancel_modal();
     // Permanent delete confirm, safe and recheck variants.
     app.prompt_permanent_delete();
+    app.action_has_recheck = false;
     let _ = render(app, 100, 30);
     app.action_has_recheck = true;
     let _ = render(app, 100, 30);
@@ -939,4 +940,1200 @@ fn footer_chips_fit_without_clipping() {
             "ghost inspector footer clipped at width {width}: {out}"
         );
     }
+}
+
+#[test]
+fn btrfs_modal_renders_all_states() {
+    use crate::fs::btrfs::{ExtentReport, QgroupEntry, QgroupReport, QgroupStatus, SubvolInfo};
+    use crate::ui::app::BtrfsSummary;
+
+    let mut fx = fixture();
+    fx.app.active_view = ActiveView::BtrfsModal;
+    // None state returns early without panicking.
+    let _ = render(&fx.app, 90, 26);
+
+    // Imported snapshot note.
+    fx.app.imported = true;
+    fx.app.open_btrfs_summary();
+    let note_out = render(&fx.app, 90, 26);
+    assert!(note_out.contains("Imported snapshot"));
+    assert!(note_out.contains("[b / q / Esc] Close Btrfs"));
+
+    // Loading state.
+    fx.app.btrfs_summary = Some(BtrfsSummary::loading(fx.app.root_path.clone()));
+    assert!(render(&fx.app, 90, 26).contains("Querying Btrfs"));
+
+    // Empty qgroups + error extents.
+    fx.app.btrfs_summary = Some(BtrfsSummary::from_results(
+        fx.app.root_path.clone(),
+        Ok(QgroupReport {
+            subvol: SubvolInfo {
+                treeid: 256,
+                name: "@home".to_string(),
+                parent_id: 5,
+                generation: 10,
+            },
+            status: QgroupStatus {
+                is_enabled: true,
+                is_inconsistent: false,
+                is_simple_mode: false,
+            },
+            entries: Vec::new(),
+        }),
+        Err("CAP_SYS_ADMIN required".to_string()),
+    ));
+    let empty_out = render(&fx.app, 90, 26);
+    assert!(empty_out.contains("No qgroup entries reported."));
+    assert!(empty_out.contains("CAP_SYS_ADMIN required"));
+
+    // Single entry fits without truncation (exercises `entries.len() <= max_rows`).
+    fx.app.btrfs_summary = Some(BtrfsSummary::from_results(
+        fx.app.root_path.clone(),
+        Ok(QgroupReport {
+            subvol: SubvolInfo {
+                treeid: 256,
+                name: "@home".to_string(),
+                parent_id: 5,
+                generation: 10,
+            },
+            status: QgroupStatus {
+                is_enabled: true,
+                is_inconsistent: false,
+                is_simple_mode: false,
+            },
+            entries: vec![QgroupEntry {
+                qgroupid: 256,
+                level: 0,
+                subvol_id: Some(256),
+                referenced_bytes: 4096,
+                exclusive_bytes: 1024,
+                shared_bytes: Some(3072),
+            }],
+        }),
+        Err("CAP_SYS_ADMIN required".to_string()),
+    ));
+    let summary = fx.app.btrfs_summary.as_mut().unwrap();
+    summary.holders = Err("mountinfo unreadable".into());
+    assert!(render(&fx.app, 90, 26).contains("Snapshot mounts unavailable"));
+    fx.app.btrfs_summary.as_mut().unwrap().holders = Ok(["a", "b", "c"]
+        .map(|name| crate::fs::btrfs::BtrfsSnapshotHolder {
+            mount_path: format!("/.snapshots/{name}").into(),
+            subvol_name: format!("@snapshots/{name}"),
+            is_snapshot_like: true,
+            exclusive_bytes: Some(1024),
+            shared_bytes: Some(8192),
+        })
+        .to_vec());
+    let single_out = render(&fx.app, 90, 26);
+    assert!(
+        single_out.contains("0/256    rfer   4.0 KiB │ excl   1.0 KiB │ shared   3.0 KiB *"),
+        "expected full selected qgroup row with marker:\n{single_out}"
+    );
+    assert!(single_out.contains("Snapshots (read-only):"));
+    assert!(render(&fx.app, 80, 24).contains("excl 1.0 KiB, shared 8.0 KiB"));
+    assert!(single_out.contains("more snapshots"));
+    assert!(!single_out.contains("more qgroups"));
+
+    // Populated (>6 rows, inconsistent + squota + level > 0) + extents + error qgroups.
+    let mut entries = vec![QgroupEntry {
+        qgroupid: 256,
+        level: 0,
+        subvol_id: Some(256),
+        referenced_bytes: 4096,
+        exclusive_bytes: 1024,
+        shared_bytes: Some(3072),
+    }];
+    for i in 1..=6u64 {
+        entries.push(QgroupEntry {
+            qgroupid: (1u64 << 48) | i,
+            level: 1,
+            subvol_id: None,
+            referenced_bytes: 8192,
+            exclusive_bytes: 2048,
+            shared_bytes: None,
+        });
+    }
+    fx.app.btrfs_summary = Some(BtrfsSummary::from_results(
+        fx.app.root_path.clone(),
+        Ok(QgroupReport {
+            subvol: SubvolInfo {
+                treeid: 256,
+                name: "@home".to_string(),
+                parent_id: 5,
+                generation: 10,
+            },
+            status: QgroupStatus {
+                is_enabled: true,
+                is_inconsistent: true,
+                is_simple_mode: true,
+            },
+            entries,
+        }),
+        Ok(ExtentReport {
+            fs_nodesize: 16384,
+            data_extents: 10,
+            data_total_bytes: 40960,
+            data_exclusive_bytes: 20480,
+            data_shared_bytes: 20480,
+            metadata_extents: 4,
+            metadata_total_bytes: 65536,
+            metadata_exclusive_bytes: 65536,
+            metadata_shared_bytes: 0,
+            max_refs: 3,
+        }),
+    ));
+    let full_out = render(&fx.app, 90, 26);
+    assert!(full_out.contains("inconsistent, squota"));
+    assert!(full_out.contains("0/256"));
+    assert!(full_out.contains("(+3 more qgroups)"));
+    assert!(full_out.contains("Data: 10 extents"));
+    assert!(full_out.contains("Max refs: 3"));
+
+    // 7 level-0 qgroups where selected subvol (treeid=306) is 7th: still rendered with `*`.
+    let many_l0: Vec<_> = (300..=306u64)
+        .map(|id| QgroupEntry {
+            qgroupid: id,
+            level: 0,
+            subvol_id: Some(id),
+            referenced_bytes: 1024,
+            exclusive_bytes: 512,
+            shared_bytes: Some(512),
+        })
+        .collect();
+    fx.app.btrfs_summary = Some(BtrfsSummary::from_results(
+        fx.app.root_path.clone(),
+        Ok(QgroupReport {
+            subvol: SubvolInfo {
+                treeid: 306,
+                name: "subvol-306".to_string(),
+                parent_id: 5,
+                generation: 10,
+            },
+            status: QgroupStatus {
+                is_enabled: true,
+                is_inconsistent: false,
+                is_simple_mode: false,
+            },
+            entries: many_l0,
+        }),
+        Ok(ExtentReport {
+            fs_nodesize: 16384,
+            data_extents: 2,
+            data_total_bytes: 8192,
+            data_exclusive_bytes: 4096,
+            data_shared_bytes: 4096,
+            metadata_extents: 1,
+            metadata_total_bytes: 16384,
+            metadata_exclusive_bytes: 16384,
+            metadata_shared_bytes: 0,
+            max_refs: 2,
+        }),
+    ));
+    let short_out = render(&fx.app, 80, 20);
+    assert!(short_out.contains("0/306"));
+    assert!(short_out.contains("Data: 2 extents"));
+
+    // Wide help modal at 80x24 keeps `m` and `q` visible.
+    fx.app.active_view = ActiveView::HelpModal;
+    let help_out = render(&fx.app, 80, 24);
+    assert!(
+        help_out.contains("Stale-only (🧊≥180d)"),
+        "missing stale filter row in help modal:\n{help_out}"
+    );
+    assert!(
+        help_out.contains("q / Ctrl+C"),
+        "missing quit row in help modal:\n{help_out}"
+    );
+    assert!(help_out.contains("i / b"));
+    fx.app.active_view = ActiveView::BtrfsModal;
+
+    fx.app.btrfs_summary = Some(BtrfsSummary::from_results(
+        fx.app.root_path.clone(),
+        Err("quotas disabled".to_string()),
+        Err("not btrfs".to_string()),
+    ));
+    assert!(render(&fx.app, 90, 26).contains("quotas disabled"));
+}
+
+#[test]
+fn item_info_shows_safety_reason_and_reclaimable_notes() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path().join("proj");
+    let marked = proj.join("target");
+    std::fs::create_dir_all(&marked).unwrap();
+    std::fs::write(proj.join("Cargo.toml"), "[package]\n").unwrap();
+    let artifact = marked.join("app.bin");
+    std::fs::write(&artifact, vec![1u8; 4096]).unwrap();
+
+    let original = dir.path().join("orig.bin");
+    std::fs::write(&original, vec![2u8; 4096]).unwrap();
+    let hardlink = dir.path().join("link.bin");
+    std::fs::hard_link(&original, &hardlink).unwrap();
+
+    let scanned = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+    let mut app = App::new(scanned.root_path, scanned.root);
+
+    let proj_idx = app
+        .visible_children()
+        .iter()
+        .position(|e| e.name == "proj")
+        .expect("proj visible");
+    app.cursor_index = proj_idx;
+    app.open_item_info();
+    let dir_out = render(&app, 80, 24);
+    assert!(dir_out.contains("Reason:"), "missing Reason:\n{dir_out}");
+    assert!(
+        dir_out.contains("personal data, source code, or config"),
+        "missing dir safety reason:\n{dir_out}"
+    );
+    assert!(
+        dir_out.contains("Safe Reclaim:"),
+        "missing dir Safe Reclaim line:\n{dir_out}"
+    );
+    assert!(
+        dir_out.contains("unique 🟢 Safe bytes; no dir blocks/hardlinks"),
+        "missing Safe payload explanation:\n{dir_out}"
+    );
+    app.cancel_modal();
+
+    let link_idx = app
+        .visible_children()
+        .iter()
+        .position(|e| e.name == "link.bin")
+        .expect("link.bin visible");
+    app.cursor_index = link_idx;
+    app.open_item_info();
+    let link_out = render(&app, 80, 24);
+    assert!(
+        link_out.contains("hardlinked ×2; excluded from 🟢 Safe total"),
+        "missing hardlink Safe Reclaim note:\n{link_out}"
+    );
+    app.cancel_modal();
+}
+
+#[test]
+fn wide_help_modal_fits_all_rows_without_clipping() {
+    let mut fx = fixture();
+    fx.app.active_view = ActiveView::HelpModal;
+    let expected_rows = [
+        "NAVIGATION & BROWSING",
+        "j / Down    Cursor down",
+        "k / Up      Cursor up",
+        "PgDn/PgUp   Page down / up",
+        "Enter / l   Enter folder",
+        "Bksp / h    Parent folder",
+        "\\  /  ~     Root / Home",
+        "Home / End  Top / Bottom",
+        "i / b       Item info / Btrfs",
+        "T / J       Top 50 / Janitor",
+        "! / o / y   Shell / Open / Copy",
+        "s           Cycle sort order",
+        "A           Apparent size",
+        "c           Safe-only (🟢)",
+        "m           Stale-only (🧊≥180d)",
+        "/           Live search / filter",
+        "q / Ctrl+C  Quit ghostdu",
+        "SELECTION & REMOVAL",
+        "Space       Select / deselect",
+        "a           Select all visible",
+        "t / w       Move to Wastebin",
+        "d / D       Permanent delete",
+        "SAFETY TIERS & GHOST",
+        "🟢 Safe     Caches, Trash, Dumps",
+        "🟡 Recheck  Deps, AI, ISOs",
+        "⚪ User     Code, personal",
+        "🔴 System   Protected (locked)",
+        "Tab / g     Ghost / Docker",
+        "v           Preview pane (wide)",
+        "e           File types modal",
+        "U           Trash restore",
+        "f           Duplicate finder",
+        "?           Toggle this help",
+    ];
+    for width in [72, 80, 100] {
+        let out = render(&fx.app, width, 24);
+        assert!(
+            out.contains("ghostdu Keyboard Shortcuts (? or Esc to close)"),
+            "title clipped at width {width}:\n{out}"
+        );
+        for row in expected_rows {
+            assert!(
+                out.contains(row),
+                "wide help modal missing or clipped '{row}' at width {width}:\n{out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn preview_pane_renders_directory_file_and_breakpoints() {
+    use crate::fs::entry::{FileEntry, GhostKind};
+    use crate::ui::events::handle_key_event;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("alpha");
+    std::fs::create_dir_all(&sub).unwrap();
+    for i in 0..10 {
+        std::fs::write(sub.join(format!("f{i}.bin")), vec![0u8; (i + 1) * 512]).unwrap();
+    }
+    let empty_sub = dir.path().join("empty");
+    std::fs::create_dir_all(&empty_sub).unwrap();
+    let file_path = dir.path().join("notes.log");
+    std::fs::write(&file_path, vec![1u8; 4096]).unwrap();
+    std::os::unix::fs::symlink(&file_path, dir.path().join("notes.link")).unwrap();
+
+    let scanned = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+    let mut app = App::new(scanned.root_path, scanned.root);
+
+    // Default off at wide terminal.
+    assert!(!app.show_preview);
+    assert!(!render(&app, 120, 24).contains(" Preview ─"));
+
+    // Toggle on via `v` key; auto-hides below 110 cols.
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+    );
+    assert!(app.show_preview);
+    assert!(!render(&app, 109, 24).contains(" Preview ─"));
+
+    // Directory preview at exact threshold (110 cols): top 8 + overflow note.
+    let alpha_idx = app
+        .visible_children()
+        .iter()
+        .position(|e| e.name == "alpha")
+        .unwrap();
+    app.cursor_index = alpha_idx;
+    let dir_out = render(&app, 110, 24);
+    assert!(
+        dir_out.contains(" Preview ─"),
+        "missing preview:\n{dir_out}"
+    );
+    assert!(dir_out.contains("Top entries:"));
+    assert!(dir_out.contains("f9.bin"));
+    assert!(
+        dir_out.contains("(+2 more)"),
+        "missing overflow:\n{dir_out}"
+    );
+
+    // Empty subdirectory.
+    let empty_idx = app
+        .visible_children()
+        .iter()
+        .position(|e| e.name == "empty")
+        .unwrap();
+    app.cursor_index = empty_idx;
+    let empty_sub_out = render(&app, 120, 24);
+    assert!(empty_sub_out.contains("(empty directory)"));
+    app.root_entry_mut()
+        .children
+        .iter_mut()
+        .find(|c| c.name == "empty")
+        .unwrap()
+        .is_complete = false;
+    let partial = render(&app, 120, 24);
+    assert!(
+        partial.contains("Partial directory listing") && !partial.contains("(empty directory)")
+    );
+
+    // File preview (live + cache hit + CoW line seeded on non-Btrfs CI).
+    let file_idx = app
+        .visible_children()
+        .iter()
+        .position(|e| e.name == "notes.log")
+        .unwrap();
+    app.cursor_index = file_idx;
+    let wait_for_preview = |app: &mut App| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !app.poll_preview() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    };
+    assert!(render(&app, 130, 24).contains("Loading metadata"));
+    wait_for_preview(&mut app);
+    let file_out = render(&app, 130, 24);
+    assert!(file_out.contains("Disk:"));
+    assert!(file_out.contains("Apparent:"));
+    assert!(file_out.contains("Age:"));
+    assert!(file_out.contains("Mode:"));
+    assert!(file_out.contains("Owner:"));
+    assert!(file_out.contains("Reason:"));
+    // Second render hits preview cache.
+    assert!(render(&app, 130, 24).contains("Owner:"));
+
+    // Seed CoW sharing + ghost badge & verify CoW line renders.
+    let mut cow_info = crate::fs::mount_info::preview_metadata(&file_path, false).unwrap();
+    cow_info.cow_sharing = Some((2048, 2048));
+    app.seed_preview_file_info(file_path.clone(), cow_info);
+    let cow_out = render(&app, 130, 24);
+    assert!(cow_out.contains("CoW:"), "missing CoW line:\n{cow_out}");
+    assert!(cow_out.contains("shared /"));
+
+    // Imported snapshot skips live disk metadata.
+    app.imported = true;
+    let imported_out = render(&app, 130, 24);
+    assert!(imported_out.contains("Snapshot (read-only)"));
+    assert!(imported_out.contains("Reason:"));
+
+    // Missing live file degrades cleanly.
+    app.imported = false;
+    std::fs::remove_file(&file_path).unwrap();
+    app.cow = true;
+    assert!(render(&app, 130, 24).contains("Loading metadata"));
+    wait_for_preview(&mut app);
+    let vanished_out = render(&app, 130, 24);
+    assert!(vanished_out.contains("Unavailable on disk"));
+
+    // Age formatting covers Unknown, today, 1d ago, and old files.
+    let now = 2_000_000_000i64;
+    assert_eq!(super::filesystem::format_preview_age(0, now), "Unknown");
+    assert!(super::filesystem::format_preview_age(now - 60, now).contains("today"));
+    assert!(super::filesystem::format_preview_age(now - 90_000, now).contains("1d ago"));
+    assert!(super::filesystem::format_preview_age(now - 40 * 86_400, now).contains("40d ago"));
+
+    // Symlink preview renders symlink icon and hits metadata.
+    let link_idx = app
+        .visible_children()
+        .iter()
+        .position(|e| e.name == "notes.link")
+        .unwrap();
+    app.cursor_index = link_idx;
+    assert!(render(&app, 120, 24).contains("notes.link"));
+    wait_for_preview(&mut app);
+    assert!(render(&app, 120, 24).contains("Owner:"));
+
+    // Empty parent directory renders empty preview message.
+    let empty_root = FileEntry::new_dir("empty", 0, 0, GhostKind::None, DeleteSafety::UserData);
+    let mut empty_app = App::new(dir.path().to_path_buf(), empty_root);
+    empty_app.show_preview = true;
+    assert!(render(&empty_app, 120, 24).contains("(empty directory)"));
+
+    // Safe and System safety color arms in preview pane.
+    let mut tier_root = FileEntry::new_dir("tiers", 0, 0, GhostKind::None, DeleteSafety::UserData);
+    tier_root.children.push(FileEntry::new_file(
+        "safe.bin",
+        10,
+        10,
+        false,
+        1,
+        1,
+        GhostKind::BuildCache,
+        DeleteSafety::Safe,
+    ));
+    tier_root.children.push(FileEntry::new_file(
+        "sys.bin",
+        10,
+        10,
+        false,
+        1,
+        2,
+        GhostKind::None,
+        DeleteSafety::System,
+    ));
+    let mut tier_app = App::new(dir.path().to_path_buf(), tier_root);
+    tier_app.show_preview = true;
+    tier_app.imported = true;
+    tier_app.cursor_index = tier_app
+        .visible_children()
+        .iter()
+        .position(|e| e.name == "safe.bin")
+        .unwrap();
+    let safe_out = render(&tier_app, 120, 24);
+    assert!(
+        safe_out.contains("🟢"),
+        "missing Safe glyph in preview:\n{safe_out}"
+    );
+    tier_app.cursor_index = tier_app
+        .visible_children()
+        .iter()
+        .position(|e| e.name == "sys.bin")
+        .unwrap();
+    let sys_out = render(&tier_app, 120, 24);
+    assert!(
+        sys_out.contains("🔴"),
+        "missing System glyph in preview:\n{sys_out}"
+    );
+
+    // Toggle off clears preview.
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+    );
+    assert!(!app.show_preview);
+    assert!(!render(&app, 120, 24).contains(" Preview ─"));
+}
+
+#[test]
+fn types_modal_toggles_scope_size_mode_and_renders_empty_and_other() {
+    use crate::ui::events::handle_key_event;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    for i in 0..16 {
+        std::fs::write(sub.join(format!("item.{i:02}")), vec![0u8; (i + 1) * 128]).unwrap();
+    }
+    let scanned = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+    let mut app = App::new(scanned.root_path, scanned.root);
+
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+    );
+    assert_eq!(app.active_view, ActiveView::TypesModal);
+    // Walk nested files, preserving the chosen scope's completeness.
+    let wide = render(&app, 80, 24);
+    assert!(wide.contains("File Types / Extensions"));
+    assert!(wide.contains("Current folder"));
+    assert!(wide.contains("Other ("));
+    assert!(!wide.contains("Partial scan"));
+    let cached = app.types_breakdown(14);
+    let _ = render(&app, 80, 24);
+    assert!(Arc::ptr_eq(&cached, &app.types_breakdown(14)));
+    app.root_entry_mut().is_complete = false;
+    assert!(render(&app, 80, 24).contains("Partial scan"));
+    assert!(!Arc::ptr_eq(&cached, &app.types_breakdown(14)));
+    app.path_stack.push(0);
+    assert!(!render(&app, 80, 24).contains("Partial scan"));
+
+    // Toggle scope and size mode.
+    handle_key_event(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert!(app.types_scope_global);
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT),
+    );
+    assert!(app.apparent_size);
+    let global = render(&app, 80, 24);
+    assert!(global.contains("Whole scan"));
+    assert!(global.contains("Partial scan"));
+    assert!(global.contains("apparent"));
+    let resized = app.types_breakdown(5);
+    assert_eq!(resized.rows.len(), 5);
+    assert!(render(&app, 60, 12).contains("Partial scan"));
+    assert!(Arc::ptr_eq(&resized, &app.types_breakdown(5)));
+
+    // Close via Esc.
+    handle_key_event(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.active_view, ActiveView::Filesystem);
+    assert_eq!(Arc::strong_count(&resized), 1);
+
+    // Empty dir message.
+    let empty_root = crate::fs::entry::FileEntry::new_dir(
+        "empty",
+        0,
+        0,
+        crate::fs::entry::GhostKind::None,
+        DeleteSafety::UserData,
+    );
+    let mut empty_app = App::new(dir.path().to_path_buf(), empty_root);
+    empty_app.open_types_modal();
+    assert!(render(&empty_app, 80, 24).contains("No regular files found."));
+}
+
+#[test]
+fn custom_config_rule_overrides_reason_in_info_and_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("custom.cache");
+    std::fs::write(&target, vec![1u8; 2048]).unwrap();
+    let cfg = crate::config::parse_config(
+        "[[rules]]\npattern = \"*.cache\"\nsafety = \"safe\"\nlabel = \"my temp\"\n",
+    )
+    .unwrap();
+    let scanned = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+    let mut app = App::new(scanned.root_path, scanned.root);
+    app.config_rules = cfg.rules;
+    app.cursor_index = 0;
+
+    app.open_item_info();
+    let info_out = render(&app, 80, 24);
+    assert!(
+        info_out.contains("config rule: my temp"),
+        "missing custom reason in info modal:\n{info_out}"
+    );
+    app.cancel_modal();
+
+    app.show_preview = true;
+    let preview_out = render(&app, 120, 24);
+    assert!(
+        preview_out.contains("config rule: my temp"),
+        "missing custom reason in preview pane:\n{preview_out}"
+    );
+}
+
+#[test]
+fn trash_modal_navigates_restores_and_confirms_purge() {
+    use crate::ui::events::handle_key_event;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let trash = dir.path().join("Trash");
+    for sub in [trash.clone(), trash.join("files"), trash.join("info")] {
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let dest_dir = dir.path().join("dest");
+    std::fs::create_dir_all(&dest_dir).unwrap();
+    std::fs::write(trash.join("files/a.txt"), "hello").unwrap();
+    std::fs::write(
+        trash.join("info/a.txt.trashinfo"),
+        format!(
+            "[Trash Info]\nPath={}\nDeletionDate=2026-12-26T00:00:00\n",
+            dest_dir.join("a.txt").display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        trash.join("info/b.txt.trashinfo"),
+        format!(
+            "[Trash Info]\nPath={}\nDeletionDate=2026-12-25T00:00:00\n",
+            dest_dir.join("b.txt").display()
+        ),
+    )
+    .unwrap();
+    // Colliding destination triggers [EXISTS] badge and restore error branch.
+    std::fs::write(trash.join("files/c.txt"), "trashed").unwrap();
+    std::fs::write(dest_dir.join("c.txt"), "live").unwrap();
+    std::fs::write(
+        trash.join("info/c.txt.trashinfo"),
+        format!(
+            "[Trash Info]\nPath={}\nDeletionDate=2026-12-24T00:00:00\n",
+            dest_dir.join("c.txt").display()
+        ),
+    )
+    .unwrap();
+    let _xdg = crate::XdgGuard::set(dir.path());
+
+    let root = crate::fs::entry::FileEntry::new_dir(
+        "root",
+        0,
+        0,
+        crate::fs::entry::GhostKind::None,
+        DeleteSafety::UserData,
+    );
+    let mut app = App::new(dir.path().to_path_buf(), root);
+
+    let finish_listing = |app: &mut App| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !app.poll_trash() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    };
+
+    // Imported snapshot refuses.
+    app.imported = true;
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('U'), KeyModifiers::SHIFT),
+    );
+    assert_eq!(app.active_view, ActiveView::Filesystem);
+
+    // Open live browser and render TrashModal footer chips (no status message).
+    app.imported = false;
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('U'), KeyModifiers::SHIFT),
+    );
+    assert_eq!(app.active_view, ActiveView::TrashModal);
+    let loading = render(&app, 80, 24);
+    assert!(loading.contains("Loading Trash") && !loading.contains("Trash is empty"));
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+    );
+    assert!(!app.trash_confirm_delete);
+    finish_listing(&mut app);
+    app.trash_incomplete = true;
+    let size = app.trash_entries[0].size.take();
+    assert!(render(&app, 80, 24).contains("Unknown"));
+    app.trash_entries[0].size = size;
+    let count = app.trash_entries.len();
+    app.trash_entries.resize(16, app.trash_entries[0].clone());
+    app.trash_confirm_delete = true;
+    let partial = render(&app, 80, 24);
+    assert!(partial.contains("Partial listing") && partial.contains("[y] Yes"));
+    app.trash_entries.truncate(count);
+    app.trash_confirm_delete = false;
+    app.trash_incomplete = false;
+    app.status_message = None;
+    let out = render(&app, 80, 24);
+    assert!(out.contains("Trash Restore / Browser"));
+    assert!(out.contains("[ORPHAN]"));
+    assert!(out.contains("[EXISTS]"));
+    assert!(out.contains("[Enter/r] Restore"));
+
+    // Move down to orphan, confirm cancel, then confirm purge.
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+    );
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+    );
+    assert!(render(&app, 80, 24).contains("Permanently delete selected"));
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+    );
+    assert!(!app.trash_confirm_delete);
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+    );
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+    );
+    finish_listing(&mut app);
+    assert_eq!(app.trash_entries.len(), 2);
+
+    // Navigate to colliding entry (index 1) and verify restore error status.
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+    );
+    handle_key_event(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app
+        .status_message
+        .as_ref()
+        .map(|(s, _)| s.as_str())
+        .unwrap_or("")
+        .contains("Restore failed:"));
+
+    // Move back up, reload, purge colliding entry after breaking metadata to hit error arm.
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
+    );
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT),
+    );
+    finish_listing(&mut app);
+    // Restore first entry (a.txt).
+    handle_key_event(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    finish_listing(&mut app);
+    assert!(dest_dir.join("a.txt").exists());
+    // Trigger purge error arm on remaining entry by removing its payload before confirming.
+    std::fs::remove_file(trash.join("files/c.txt")).unwrap();
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+    );
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+    );
+    assert!(app
+        .status_message
+        .as_ref()
+        .map(|(s, _)| s.as_str())
+        .unwrap_or("")
+        .contains("Delete failed:"));
+    // Reload shows it as orphan now; purge it cleanly, then exercise empty restore/purge.
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT),
+    );
+    finish_listing(&mut app);
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+    );
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+    );
+    finish_listing(&mut app);
+    assert!(render(&app, 80, 24).contains("Trash is empty."));
+    app.restore_selected_trash();
+    app.purge_selected_trash();
+
+    // Close modal.
+    handle_key_event(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.active_view, ActiveView::Filesystem);
+}
+
+#[test]
+fn duplicate_finder_restarts_if_reopened_before_cancel_is_polled() {
+    use crate::ui::events::handle_key_event;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let mut fx = fixture();
+    let app = &mut fx.app;
+    for key in [KeyCode::Char('f'), KeyCode::Esc, KeyCode::Char('f')] {
+        handle_key_event(app, KeyEvent::new(key, KeyModifiers::NONE));
+    }
+    assert_eq!(app.active_view, ActiveView::DupesModal);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.dupes_loading {
+        app.poll_dupes();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(app.dupes_report.is_some());
+}
+
+#[test]
+fn duplicate_finder_displays_sampling_and_streamed_bytes() {
+    let mut fx = fixture();
+    let app = &mut fx.app;
+    app.active_view = ActiveView::DupesModal;
+    app.dupes_loading = true;
+    app.dupes_progress.candidates = 3;
+    app.dupes_progress.hashed = 2;
+    assert!(render(app, 80, 24).contains("Sampling files — 2 / 3"));
+    app.dupes_progress.full_total = 1 << 20;
+    app.dupes_progress.full_bytes = 1 << 16;
+    assert!(render(app, 80, 24).contains("Verifying full files — 64.0 KiB / 1.0 MiB"));
+}
+
+#[test]
+fn duplicate_finder_explains_incomplete_tree_and_hash_skips_separately() {
+    let mut fx = fixture();
+    let app = &mut fx.app;
+    app.active_view = ActiveView::DupesModal;
+    app.dupes_report = Some(crate::ops::DuplicateReport::default());
+    for complete in [false, true] {
+        app.root_entry_mut().is_complete = complete;
+        for skipped in [0, 2] {
+            app.dupes_report.as_mut().unwrap().skipped = skipped;
+            let out = render(app, 80, 24);
+            assert_eq!(out.contains("directory scan was incomplete"), !complete);
+            assert_eq!(out.contains("skipped during hashing"), skipped > 0);
+            assert!(!out.contains("0 files skipped"));
+        }
+    }
+}
+
+#[test]
+fn dupes_modal_navigates_guards_all_copies_and_trashes() {
+    use crate::ui::events::handle_key_event;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = tempfile::tempdir().unwrap();
+    let _xdg = crate::XdgGuard::set(xdg.path());
+    std::fs::write(dir.path().join("d1.bin"), vec![0xab; 4096]).unwrap();
+    std::fs::write(dir.path().join("d2.bin"), vec![0xab; 4096]).unwrap();
+    let scanned = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+    let mut app = App::new(scanned.root_path, scanned.root);
+    app.dupes_min_bytes = 128;
+
+    // Imported snapshot refuses.
+    app.imported = true;
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+    );
+    assert_eq!(app.active_view, ActiveView::Filesystem);
+
+    // Live scan opens modal, renders loading state, and delivers report.
+    app.imported = false;
+    // Single-flight guard rejects stacked rescan deterministically.
+    app.set_dupes_in_flight_for_test(true);
+    app.start_dupes_scan();
+    assert!(app
+        .status_message
+        .as_ref()
+        .map(|(s, _)| s.as_str())
+        .unwrap_or("")
+        .contains("already running"));
+    app.set_dupes_in_flight_for_test(false);
+    // Now run the live background scan and deliver its report.
+    app.dupes_report = None;
+    assert!(app.dupes_flat_rows().is_empty());
+    app.dupes_loading = false;
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+    );
+    assert_eq!(app.active_view, ActiveView::DupesModal);
+    handle_key_event(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.dupes_report.is_none());
+    let _ = render(&app, 80, 24);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.dupes_loading {
+        app.poll_dupes();
+        assert!(std::time::Instant::now() < deadline, "dupes scan timed out");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!app.dupes_loading);
+    if let Some(ref mut rep) = app.dupes_report {
+        rep.has_btrfs_warning = true;
+        rep.skipped = 1;
+    }
+    app.status_message = None;
+    let list_out = render(&app, 80, 24);
+    assert!(list_out.contains("Duplicate File Finder"));
+    assert!(list_out.contains("Btrfs reflinks/snapshots"));
+    assert!(list_out.contains("d1.bin"));
+    assert!(list_out.contains("Partial scan"));
+
+    // Trash with nothing selected prompts user.
+    handle_key_event(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app
+        .status_message
+        .as_ref()
+        .map(|(s, _)| s.as_str())
+        .unwrap_or("")
+        .contains("Select duplicate copies"));
+
+    // Select both copies to hit all-copies confirmation guard, cancel with 'n'.
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+    );
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+    );
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+    );
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
+    );
+    assert!(app.dupes_confirm_all);
+    assert!(render(&app, 80, 24).contains("Delete ALL copies"));
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+    );
+    assert!(!app.dupes_confirm_all);
+
+    // Move up, press 'a' to select extra copies only, trash cleanly.
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
+    );
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+    );
+    let old_report = app.dupes_report.clone().unwrap();
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE),
+    );
+    assert!(dir.path().join("d1.bin").exists());
+    assert!(!dir.path().join("d2.bin").exists());
+    assert_eq!(app.root_entry.children.len(), 1);
+    assert!(render(&app, 80, 24).contains("No duplicate files found."));
+
+    // Exercise confirm-all 'y' path directly with a fresh synthetic single-copy group.
+    app.dupes_report = Some(crate::ops::DuplicateReport {
+        groups: vec![crate::ops::DuplicateGroup {
+            size: 16,
+            digest: [0u8; 32],
+            files: vec![crate::ops::DuplicateFile {
+                path: dir.path().join("missing.bin"),
+                stamp: None,
+                size: 16,
+                reclaimable: 0,
+                dev: 0,
+                ino: 0,
+                selected: true,
+            }],
+        }],
+        ..Default::default()
+    });
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
+    );
+    assert!(app.dupes_confirm_all);
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+    );
+    assert!(!app.dupes_confirm_all);
+
+    assert!(app.dupes_report.is_none());
+    // Reject the old report before the missing file can trigger an ordinary move failure.
+    app.dupes_report = Some(old_report);
+    app.root_entry_mut().is_complete = false;
+    app.dupes_trash_selected(false);
+    assert!(app.dupes_report.is_none());
+    assert_eq!(
+        app.current_status(),
+        Some("Duplicate files changed. Press r to rescan before moving copies")
+    );
+    // Restart scan via 'r' then close via Esc.
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+    );
+    handle_key_event(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.active_view, ActiveView::Filesystem);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.dupes_loading {
+        app.poll_dupes();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!app.dupes_loading && app.dupes_report.is_none());
+}
+
+#[test]
+fn ghost_inspector_hogs_tab_renders_empty_populated_and_navigation() {
+    use crate::ui::events::handle_key_event;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let mut fx = fixture();
+    let app = &mut fx.app;
+    app.active_view = ActiveView::GhostInspector;
+    app.ghost_tab_index = 2;
+    app.ghost_cursor_index = 0;
+    assert!(render(app, 100, 24).contains("No Linux hidden-hog data"));
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    app.hogs_rx = Some(rx);
+    handle_key_event(app, KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(!app.poll_hogs());
+    assert!(render(app, 100, 24).contains("Inspecting system hogs"));
+    drop(tx);
+    assert!(app.poll_hogs());
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    app.hogs_rx = Some(rx);
+    tx.send(vec![
+        crate::ghost::HiddenHogEntry {
+            source: "Podman",
+            status: "not installed".to_string(),
+            size_bytes: None,
+            reclaimable_bytes: None,
+            details: "absent".to_string(),
+        },
+        crate::ghost::HiddenHogEntry {
+            source: "Pacman / AUR",
+            status: "read-only".to_string(),
+            size_bytes: Some(8 * 1024 * 1024),
+            reclaimable_bytes: Some(2 * 1024 * 1024),
+            details: "cache \u{1b}[31mevil".to_string(),
+        },
+    ])
+    .unwrap();
+    assert!(app.poll_hogs());
+    let out = render(app, 100, 24);
+    assert!(out.contains("System Hogs"));
+    assert!(out.contains("Pacman / AUR"));
+    assert!(out.contains("Read-only"));
+    assert!(!out.contains('\u{1b}'));
+
+    // Tab 2 cursor down & end.
+    handle_key_event(app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.ghost_cursor_index, 1);
+    handle_key_event(app, KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+    assert_eq!(app.ghost_cursor_index, 1);
+    let _ = render(app, 80, 24);
+}
+
+#[test]
+fn mouse_hit_testing_scroll_single_and_double_click() {
+    use crate::ui::events::{handle_mouse_event, hit_test_table_row};
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("folder");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("inside.txt"), vec![1u8; 16384]).unwrap();
+    std::fs::write(dir.path().join("file.txt"), vec![2u8; 1024]).unwrap();
+    let scanned = scan_directory(dir.path(), None, Arc::new(AtomicBool::new(false))).unwrap();
+    let mut app = App::new(scanned.root_path, scanned.root);
+
+    // Render populates tracked data-row Rect.
+    let _ = render(&app, 80, 24);
+    let rect = app.last_table_rect.get();
+    assert!(rect.height > 0);
+    assert_eq!((rect.x, rect.width), (1, 78));
+    assert_eq!(hit_test_table_row(rect, 0, 2, rect.x, rect.y), Some(0));
+    assert_eq!(hit_test_table_row(rect, 0, 2, rect.x, rect.y + 1), Some(1));
+    assert_eq!(hit_test_table_row(rect, 0, 2, rect.x, rect.y + 5), None);
+    assert_eq!(
+        hit_test_table_row(rect, 0, 2, rect.x + rect.width, rect.y),
+        None
+    );
+    assert_eq!(hit_test_table_row(rect, 0, 2, rect.x, rect.y - 1), None);
+
+    let ev = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    app.active_view = ActiveView::ConfirmModal;
+    assert!(!handle_mouse_event(
+        &mut app,
+        ev(MouseEventKind::ScrollDown, rect.x, rect.y)
+    ));
+    assert_eq!(app.cursor_index, 0);
+    app.active_view = ActiveView::Filesystem;
+    // Wheel scrolls cursor down/up safely.
+    assert!(handle_mouse_event(
+        &mut app,
+        ev(MouseEventKind::ScrollDown, rect.x, rect.y)
+    ));
+    assert_eq!(app.cursor_index, 1);
+    assert!(handle_mouse_event(
+        &mut app,
+        ev(MouseEventKind::ScrollUp, rect.x, rect.y)
+    ));
+    assert_eq!(app.cursor_index, 0);
+
+    // Short borderless tables use the full width. A too-small terminal
+    // clears old targets, even though no filesystem view is drawn.
+    let _ = render(&app, 80, 6);
+    assert_eq!(app.last_table_rect.get().width, 80);
+    let _ = render(&app, 8, 2);
+    assert_eq!(app.last_table_rect.get(), Rect::default());
+    let _ = render(&app, 80, 24);
+
+    // Outside click and right-click are ignored (never destructive).
+    for col in [0, 79] {
+        for _ in 0..2 {
+            assert!(!handle_mouse_event(
+                &mut app,
+                ev(MouseEventKind::Down(MouseButton::Left), col, rect.y)
+            ));
+        }
+    }
+    assert!(app.path_stack.is_empty());
+    assert!(!handle_mouse_event(
+        &mut app,
+        ev(MouseEventKind::Down(MouseButton::Left), rect.x, rect.y + 9)
+    ));
+    assert!(!handle_mouse_event(
+        &mut app,
+        ev(MouseEventKind::Down(MouseButton::Right), rect.x, rect.y)
+    ));
+
+    // Single-click selects row 1 (never deletes), then double-click enters row 0 ("folder").
+    assert!(handle_mouse_event(
+        &mut app,
+        ev(MouseEventKind::Down(MouseButton::Left), rect.x, rect.y + 1)
+    ));
+    assert_eq!(app.cursor_index, 1);
+    assert!(dir.path().join("file.txt").exists());
+    assert!(handle_mouse_event(
+        &mut app,
+        ev(MouseEventKind::Down(MouseButton::Left), rect.x, rect.y)
+    ));
+    assert_eq!(app.cursor_index, 0);
+    assert!(!handle_mouse_event(
+        &mut app,
+        ev(MouseEventKind::Moved, rect.x + 1, rect.y)
+    ));
+    assert!(handle_mouse_event(
+        &mut app,
+        ev(MouseEventKind::Down(MouseButton::Left), rect.x + 1, rect.y)
+    ));
+    assert_eq!(app.path_stack.len(), 1);
 }

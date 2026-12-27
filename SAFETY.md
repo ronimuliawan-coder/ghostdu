@@ -91,6 +91,13 @@ socket permissions, elevate privileges, or switch to the Docker CLI's configured
 
 ## Trash interruption and recovery
 
+The **`U`** browser requires an absolute restore path in home Trash and a relative path
+in mount-local Trash. It rejects decoded traversal components and opens the destination
+parent without following symlinks. Restore rechecks both the payload and metadata names
+against pinned handles immediately before the no-overwrite rename. The concurrent-writer
+limit described above still applies. If the destination identity no longer matches after
+the move, ghostdu preserves the metadata and reports a cleanup warning.
+
 Restore metadata (`.trashinfo`) is written and synced before the source is renamed into
 `Trash/files` using an atomic rename between pinned directories. For process termination (with the
 filesystem still running), the recoverable states are:

@@ -139,6 +139,8 @@ pub fn render_scan_progress(
 }
 
 pub fn render_ui(f: &mut Frame, app: &App) {
+    // Never reuse hit targets from a previous frame after a resize or view change.
+    app.last_table_rect.set(Rect::default());
     let size = f.area();
     if size.width < 10 || size.height < 3 {
         f.render_widget(Paragraph::new("Terminal too small"), size);
@@ -198,6 +200,22 @@ pub fn render_ui(f: &mut Frame, app: &App) {
         ActiveView::ItemInfoModal => {
             filesystem::render_filesystem_view(f, app, chunks[1]);
             modals::render_item_info_modal(f, app, size);
+        }
+        ActiveView::BtrfsModal => {
+            filesystem::render_filesystem_view(f, app, chunks[1]);
+            modals::render_btrfs_modal(f, app, size);
+        }
+        ActiveView::TypesModal => {
+            filesystem::render_filesystem_view(f, app, chunks[1]);
+            modals::render_types_modal(f, app, size);
+        }
+        ActiveView::TrashModal => {
+            filesystem::render_filesystem_view(f, app, chunks[1]);
+            modals::render_trash_modal(f, app, size);
+        }
+        ActiveView::DupesModal => {
+            filesystem::render_filesystem_view(f, app, chunks[1]);
+            modals::render_dupes_modal(f, app, size);
         }
     }
 

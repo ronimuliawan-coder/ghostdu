@@ -159,6 +159,9 @@ pub fn collect_cleanable_groups_with_options(
         groups: &mut [Vec<CleanableItem>; 4],
         loose: &mut HashMap<(PathBuf, usize, Option<&'static str>), LooseBucket>,
     ) {
+        if node.rule_recheck() {
+            return;
+        }
         if allow_self && node.delete_safety == DeleteSafety::Safe {
             if let Some(category) = PlanCategory::classify(node.ghost_kind) {
                 let slot = category.slot();
@@ -172,6 +175,7 @@ pub fn collect_cleanable_groups_with_options(
                     && !node.is_symlink
                     && !is_container
                     && !node.has_excluded_descendant()
+                    && !node.contains_recheck()
                 {
                     let node_path = cursor.as_path().to_path_buf();
                     let skip_reason = unattended_skip_reason(&node_path, node.ghost_kind);

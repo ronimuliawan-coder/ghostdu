@@ -1,14 +1,30 @@
 pub mod delete;
+pub mod dupes;
 pub mod plan;
+pub mod stale;
 pub mod trash;
+pub mod trash_restore;
 
 pub use delete::{permanently_delete, permanently_delete_verified};
+pub use dupes::{
+    find_duplicates, format_duplicates_report, selected_groups_losing_all_copies,
+    trash_duplicate_files, DuplicateFile, DuplicateGroup, DuplicateProgress, DuplicateReport,
+    Sha256, DEFAULT_MIN_DUPE_BYTES,
+};
 pub use plan::{
     collect_cleanable_groups, collect_cleanable_groups_with_options, collect_delete_targets,
     collect_trash_targets, unattended_skip_reason, CleanableGroup, CleanableItem, PlanCategory,
     SkippedPlanItem, TrashPlanItem,
 };
+pub use stale::{
+    collect_stale_dev_artifacts, format_stale_artifacts_report, is_dev_artifact_dir,
+    StaleDevArtifact, DEFAULT_STALE_DAYS,
+};
 pub use trash::{move_to_trash, move_verified_to_trash};
+pub use trash_restore::{
+    collect_trash_entries_in, decode_trash_path, delete_trash_entry_permanently,
+    list_trash_entries, parse_trashinfo, restore_trash_entry, TrashEntry, MAX_TRASHINFO_BYTES,
+};
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -16,6 +32,28 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// A bounded listing fingerprint. Reopen and pin before performing an action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    len: u64,
+    changed: (i64, i64),
+}
+
+impl FileStamp {
+    fn from_meta(m: &std::fs::Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            mode: m.mode(),
+            len: m.len(),
+            changed: (m.ctime(), m.ctime_nsec()),
+        }
+    }
+}
 
 /// Holding the inode open prevents reuse while a selection or confirmation is live.
 #[derive(Clone, Debug)]

@@ -220,14 +220,18 @@ impl App {
             .collect()
     }
 
+    fn ghost_tab_len(&self) -> usize {
+        match self.ghost_tab_index {
+            0 => self.docker_info.items.len(),
+            1 => self.deleted_open_files.len(),
+            _ => self.hidden_hogs.len(),
+        }
+    }
+
     /// Move cursor down
     pub fn cursor_down(&mut self) {
         if self.active_view == ActiveView::GhostInspector {
-            let max = if self.ghost_tab_index == 0 {
-                self.docker_info.items.len()
-            } else {
-                self.deleted_open_files.len()
-            };
+            let max = self.ghost_tab_len();
             if max > 0 && self.ghost_cursor_index + 1 < max {
                 self.ghost_cursor_index += 1;
             }
@@ -257,11 +261,7 @@ impl App {
     /// Page down
     pub fn page_down(&mut self, step: usize) {
         if self.active_view == ActiveView::GhostInspector {
-            let max = if self.ghost_tab_index == 0 {
-                self.docker_info.items.len()
-            } else {
-                self.deleted_open_files.len()
-            };
+            let max = self.ghost_tab_len();
             if max > 0 {
                 self.ghost_cursor_index = (self.ghost_cursor_index + step).min(max - 1);
             }
@@ -296,11 +296,7 @@ impl App {
     /// Jump to end / bottom
     pub fn cursor_to_end(&mut self) {
         if self.active_view == ActiveView::GhostInspector {
-            let max = if self.ghost_tab_index == 0 {
-                self.docker_info.items.len()
-            } else {
-                self.deleted_open_files.len()
-            };
+            let max = self.ghost_tab_len();
             if max > 0 {
                 self.ghost_cursor_index = max - 1;
             }
@@ -357,7 +353,7 @@ impl App {
     }
 
     pub(super) fn load_selected_item_info(&mut self) -> bool {
-        let Some((name, items_count, disk_usage, is_complete)) = self
+        let Some((name, items_count, disk_usage, is_complete, safe_reclaimable_bytes)) = self
             .visible_children()
             .get(self.cursor_index)
             .map(|target| {
@@ -366,6 +362,7 @@ impl App {
                     target.items_count,
                     target.disk_usage,
                     target.is_complete,
+                    target.safe_reclaimable_bytes(),
                 )
             })
         else {
@@ -380,6 +377,13 @@ impl App {
         )
         .map(|mut info| {
             info.is_complete = is_complete;
+            info.safe_reclaimable_bytes = Some(safe_reclaimable_bytes);
+            if let Some(rule) =
+                crate::config::match_custom_rule(&path, info.delete_safety, &self.config_rules)
+            {
+                info.delete_safety = rule.safety;
+                info.custom_safety_reason = Some(rule.display_reason());
+            }
             info
         });
         true

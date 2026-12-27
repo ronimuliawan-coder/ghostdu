@@ -17,6 +17,66 @@ request as the change (and keep the local developer QA checklist in sync).
 
 ---
 
+## [0.4.0] — 2026-12-27
+
+Find what grew, compare duplicate files and recover items from Trash without leaving the
+terminal. The CLI JSON contract stays at `schema_version: 1`.
+
+### Added
+
+- Save a scan with `--snapshot-save`. All roots share ten recent and weekly saves.
+  `--since 7d` compares the current scan with the newest matching snapshot at least a week
+  old and shows its actual age. Both commands keep their output and return `3` for partial
+  scans. Use `--diff-tui BEFORE AFTER` to browse changes between two exports. (#84)
+- Press `f` to find duplicate files or run `--dupes` for a read-only report. Matches are
+  verified with SHA-256. The default minimum size is 1 MiB, adjustable with `--min-size`.
+  Press `a` to select the extras. Changed copies require a rescan, and moving every copy
+  to Trash requires confirmation. Shared extents can reduce actual savings. (#82)
+- Press `U` to browse Trash in your home directory and on accessible local volumes.
+  Press `Enter` to restore an item without overwriting existing paths. Ghostdu flags
+  orphaned entries and name conflicts and asks before permanently removing an item. (#81)
+- Use `--stale-artifacts` or open System Janitor with `J` to find build and dependency
+  directories in idle projects. The default threshold is 90 days, adjustable with
+  `--stale-days`. Select stale items individually in Janitor. (#80)
+- Set scan defaults, exclusions and safety rules in `~/.config/ghostdu/config.toml`.
+  Use `--config FILE` to choose a file or `--no-config` to skip it. A `recheck` rule
+  protects matching paths and their descendants from unattended cleanup. A `safe` rule
+  cannot override system protection or expand unattended cleanup. (#80)
+- Press `i` to see why a path received its safety rating and which bytes count toward
+  safe reclaim. Press `v` in terminals at least 110 columns wide to preview file details
+  or the eight largest entries in a directory. (#79)
+- Press `e` or run `--types` to see space by file extension. Switch scope with `Tab` and
+  size mode with `A`. Older snapshots show entry counts when file kinds are unavailable.
+  The CLI returns `3` for a partial scan. (#79)
+- Enable `--mouse` to scroll, select a row or double-click to open a directory. Mouse
+  capture is off by default so terminal text selection still works. (#79)
+- Press `g`, then `3`, for a read-only breakdown of Podman storage, package caches,
+  systemd journal usage and Flatpak data. These checks run on demand. (#83)
+- Run `--check-usage PCT` to check one filesystem. Below the threshold it skips the scan
+  and returns `0`. An alert lists up to three cleanup candidates and returns `1`.
+  Errors return `2`. Add `--notify` for a desktop notification. (#83)
+- Press `b` to inspect Btrfs qgroups and shared extents on demand. Mounted snapshots also
+  appear in this view and in `--btrfs-snapshots`. Exclusive and shared sizes depend on
+  available quota data. A store's own size excludes nested snapshots. (#78, #84)
+- `--exclude` now accepts globs and ordered exceptions such as `--exclude '*.log'`
+  `--exclude '!keep.log'`. The last match wins. Plain patterns retain substring matching.
+  Excluded directories are pruned before child rules can apply. Invalid globs return `2`.
+  (#77)
+
+### Fixed
+
+- Piping a report into a reader that exits early, such as `head`, no longer causes
+  a panic. Scan failures, partial reports and refused operations keep their exit
+  codes. If output fails, `--notify` still attempts delivery and `--snapshot-save`
+  still applies the retention limit. (#87)
+- Help (`?`) now fits the shortcut descriptions at 72×24 and 80×24 without clipping. (#79)
+
+### Packaging
+
+- The Arch Linux `ghostdu-bin` recipe now supports aarch64 alongside x86_64. (#76)
+
+---
+
 ## [0.3.0] — 2026-12-25
 
 Automation CLI (`--json`, `--plan`, `--trash --yes`, `--delete --yes`), frozen `schema_version: 1`
@@ -284,4 +344,5 @@ Known and tracked, not bugs to re-report.
 
 - Snapshot export, import, and streaming `diff` are each capped at 128 MiB per input (`diff` retains
   only a compact path-to-size map for the `before` snapshot while streaming `after`).
-- `--exclude` matches substrings only, with no glob or negation support.
+- Excluded parent directories are pruned immediately without descending for later `!PATTERN`
+  negation rules (matching `.gitignore` semantics).
